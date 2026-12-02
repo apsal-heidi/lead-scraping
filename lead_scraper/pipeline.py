@@ -78,7 +78,7 @@ def step_sample_priority(db, batch, tag, size):
     from lead_scraper.discovery import MGMT_TERM_RX, fold
     members = {r['lead_id'] for r in core.rows(db, "SELECT DISTINCT lead_id FROM facts WHERE pass='directory'")}
     pool = core.rows(db, "SELECT id, name, category FROM leads WHERE batch=? AND excluded IS NULL "
-                         "AND research_status='not_started' AND sample IS NULL AND crm_match IS NULL ORDER BY id", (batch,))
+                         "AND research_status='not_started' AND sample IS NULL ORDER BY id", (batch,))
     def rank(r):
         if r['id'] in members:
             return 0
@@ -226,14 +226,15 @@ def _ids(db, batch):
     return [l['id'] for l in _leads(db, batch)] if SAMPLE else None
 
 
-def top_tier_leads(db, batch, ids, tiers, n):
+def top_tier_leads(db, batch, ids, tiers, n, exclude_crm=False):
     """Leads of the given tiers only, best first (tier order, then Fit, Access), at most n.
-    Leads already in the monday CRM (leads.crm_match) are left out."""
+    exclude_crm: leave out leads already in monday (sales-test sheets: no double calling). Otherwise
+    they stay and are merged with their monday item (crm.merge_rows)."""
     from lead_scraper import export
     pick = []
     for lid in ids if ids is not None else [l['id'] for l in _leads(db, batch)]:
         an = export._view(db, lid, None)
-        if an['score']['tier'] in tiers and not an['lead'].get('crm_match'):   # sales already has it (monday)
+        if an['score']['tier'] in tiers and not (exclude_crm and an['lead'].get('crm_match')):
             pick.append((tiers.index(an['score']['tier']), -(an['score']['fit'] or 0),
                          -(an['score']['access'] or 0), lid))
     # one row per company: Overture has several records per company (branches, old sites), which
@@ -254,12 +255,12 @@ def top_tier_leads(db, batch, ids, tiers, n):
     return out
 
 
-def step_export(db, batch, n=40, tiers=None):
+def step_export(db, batch, n=40, tiers=None, exclude_crm=False):
     """CSVs: sales view = the sales-test leads only (sales columns), full view = every lead.
     `tiers` (e.g. ['A', 'B']): sales view holds only those tiers, best first, instead of the A/B/C test mix."""
     from lead_scraper import export
     ids = _ids(db, batch)
-    test = top_tier_leads(db, batch, ids, tiers, n) if tiers else export.select_test_leads(db, batch, n=n, lead_ids=ids)
+    test = top_tier_leads(db, batch, ids, tiers, n, exclude_crm) if tiers else export.select_test_leads(db, batch, n=n, lead_ids=ids)
     sales = export.export_batch(db, batch, sales_lead_ids=test, lead_ids=ids,
                                 tag=f"{batch}-{SAMPLE.replace(',', '+')}" if SAMPLE else None)
     return {'sales_rows': len(sales) - 1, 'tag': f"{batch}-{SAMPLE.replace(',', '+')}" if SAMPLE else batch}
@@ -299,6 +300,7 @@ def main(argv=None):
     p.add_argument('--batch', default='hamburg')
     p.add_argument('--sample', help='research sample tag (leads.sample)')
     p.add_argument('--size', type=int, default=150, help='sample: number of leads')
+    p.add_argument('--exclude-crm', action='store_true', help='export: leave out leads already in monday')
     p.add_argument('--tiers', help='export: only these tiers in the sales view, e.g. A,B')
     p.add_argument('--priority', action='store_true', help='sample: members, then housing companies, then managers')
     p.add_argument('--limit', type=int)
@@ -329,7 +331,7 @@ def main(argv=None):
     elif a.step == 'reviews':
         r = step_reviews(db, a.batch, a.test_leads, a.max_requests, a.dry_run)
     elif a.step == 'export':
-        r = step_export(db, a.batch, a.test_leads, a.tiers.split(',') if a.tiers else None)
+        r = step_export(db, a.batch, a.test_leads, a.tiers.split(',') if a.tiers else None, a.exclude_crm)
     else:
         r = step_report(db, a.batch)
     print(json.dumps(r, ensure_ascii=False, indent=2, default=str) if not isinstance(r, int) else r)

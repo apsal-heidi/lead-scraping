@@ -102,8 +102,8 @@ def run(db, path, batch: str, samples: list[str] | None = None) -> dict:
         n += 1
         m = match_lead(db, lead, idx)
         db.execute('UPDATE leads SET crm_match=? WHERE id=?',
-                   (core.jdump({'monday_id': m[0]['id'], 'rule': m[1], 'status': m[0]['status']}) if m else None,
-                    lead['id']))
+                   (core.jdump({'monday_id': m[0]['id'], 'rule': m[1], 'status': m[0]['status'],
+                                'owner': m[0]['owner'], 'name': m[0]['name']}) if m else None, lead['id']))
         if m:
             hits.append({'lead': lead['id'], 'rule': m[1]})
     db.commit()
@@ -114,13 +114,69 @@ def run(db, path, batch: str, samples: list[str] | None = None) -> dict:
     return {'leads_checked': n, 'matched': len(hits), 'by_rule': rules}
 
 
+# monday column <- new value; monday's current value is shown next to the new one
+MERGE_FIELDS = [('Ansprechpartner', 'Ansprechpartner'), ('Funktion', 'Rolle'), ('Telefon', 'Telefon direkt'),
+                ('Anzahl Nutzeinheiten', 'Wohnungen'), ('Aktueller Messdienstanbieter', None),
+                ('Kündigungsfrist aktueller Messdienst', None)]
+
+
+def merge_rows(db, path, lead_ids) -> list[list]:
+    """One row per researched lead that matches a monday item: monday id + current values, then the
+    newly researched details (tier, scores, KPIs, notes, sources), for writing back into monday."""
+    from lead_scraper import export
+    recs = {str(r.get('Item ID (auto generated)')): r for r in load_export(path)}
+    hdr = export.SALES_HEADER
+    col = {h: i for i, h in enumerate(hdr)}
+    head = ['monday Item ID', 'monday Name', 'monday Status', 'monday Owner', 'Match']
+    for mcol, _ in MERGE_FIELDS:
+        head += [f'monday: {mcol}', f'neu: {mcol}']
+    head += ['neu: Tier', 'neu: Fit', 'neu: Access', 'neu: Segment', 'neu: Zuständigkeit', 'neu: Ablesung',
+             'neu: Abrechnung', 'neu: Gesprächsnotizen', 'neu: Fragen', 'neu: Website', 'neu: Quellen']
+    out = [head]
+    for lid in lead_ids:
+        an = export._view(db, lid, None)
+        lead = an['lead']
+        if not lead.get('crm_match') or lead.get('research_status') == 'not_started':
+            continue
+        m = json.loads(lead['crm_match'])
+        r = recs.get(m['monday_id'], {})
+        if not lead.get('website'):
+            an['lead'] = lead = {**lead, 'website': export.site_guess(db, lid)}
+        row = export.sales_row(an)
+        kv = lambda k: export.kpi_cell(an, k)[0]
+        new = {'Aktueller Messdienstanbieter': kv(6), 'Kündigungsfrist aktueller Messdienst': kv(7)}
+        line = [m['monday_id'], r.get('Name') or m.get('name'), r.get('Status'), r.get('Owner'), m['rule']]
+        for mcol, scol in MERGE_FIELDS:
+            line += [r.get(mcol) if r.get(mcol) is not None else '', row[col[scol]] if scol else new[mcol]]
+        line += [row[col['Tier']], row[col['Fit']], row[col['Access']], row[col['Segment']], row[col['Zuständigkeit']],
+                 kv(5), kv(8), row[col['Gesprächsnotizen']], row[col['Fragen']], row[col['Website']], row[col['Quellen']]]
+        out.append(line)
+    return out
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog='lead_scraper.crm')
     p.add_argument('export')
     p.add_argument('--batch', default='hamburg')
     p.add_argument('--sample', help='comma-separated sample tags')
+    p.add_argument('--merge-file', action='store_true',
+                   help='also write data/exports/monday-merge-<batch>.csv (monday items + new details)')
     a = p.parse_args(argv)
-    print(json.dumps(run(core.connect(), a.export, a.batch, a.sample.split(',') if a.sample else None), indent=2))
+    db = core.connect()
+    samples = a.sample.split(',') if a.sample else None
+    print(json.dumps(run(db, a.export, a.batch, samples), indent=2))
+    if a.merge_file:
+        import csv
+        sql, args = 'SELECT id FROM leads WHERE batch=? AND crm_match IS NOT NULL AND excluded IS NULL', [a.batch]
+        if samples:
+            sql += f" AND sample IN ({','.join('?' * len(samples))})"
+            args += samples
+        out = core.DATA / 'exports' / f'monday-merge-{a.batch}.csv'
+        out.parent.mkdir(parents=True, exist_ok=True)
+        rows_ = merge_rows(db, a.export, [r['id'] for r in core.rows(db, sql, args)])
+        with out.open('w', newline='', encoding='utf-8') as f:
+            csv.writer(f).writerows(rows_)
+        print(f'merge file: {out} ({len(rows_) - 1} rows)')
     return 0
 
 
