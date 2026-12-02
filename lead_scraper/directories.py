@@ -4,7 +4,7 @@ Fetches public member lists per city, parses them into candidates, matches candi
 (registrable domain -> phone key -> normalised name + postcode), writes KPI-10 facts for matches,
 and computes the recall of discovery against the directories.
 
-Usage (from lead-scraper/):
+Usage (from the repo root):
     python -m lead_scraper.directories hamburg            # toy fetch/parse (<= 2 pages, 10 entries per source)
     python -m lead_scraper.directories hamburg --match    # + match to leads, facts, reports
     python -m lead_scraper.directories hamburg --full     # full member lists (all pages, all entries)

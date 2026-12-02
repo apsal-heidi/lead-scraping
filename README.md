@@ -6,9 +6,8 @@ the Criteria-sheet KPIs, with evidence (URL + quote) for every fact. Plan: [PLAN
 ## Setup
 
 ```bash
-cd lead-scraper
 uv venv .venv --python 3.12 && uv pip install -p .venv/bin/python -r requirements.txt
-# keys (git-ignored, never printed): ../openai.key and ./google_places.key
+# keys (git-ignored, never printed): ./openai.key and ./google_places.key
 ```
 
 ## Run (SQLite is the master copy; every step is resumable; `--sample TAG` limits research steps to one sample)

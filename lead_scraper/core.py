@@ -15,11 +15,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
-ROOT = Path(__file__).resolve().parent.parent          # lead-scraper/
+ROOT = Path(__file__).resolve().parent.parent          # repo root
 DATA = ROOT / 'data'                                     # git-ignored
 CACHE = DATA / 'cache'
 DB_PATH = Path(os.environ.get('LEAD_DB', DATA / 'leads.sqlite'))
-OPENAI_KEY_FILE = Path(os.environ.get('OPENAI_KEY_FILE', ROOT.parent / 'openai.key'))
+OPENAI_KEY_FILE = Path(os.environ.get('OPENAI_KEY_FILE', ROOT / 'openai.key'))
 GOOGLE_KEY_FILE = Path(os.environ.get('GOOGLE_PLACES_KEY_FILE', ROOT / 'google_places.key'))
 
 # Models are config values (PLAN 5.2).

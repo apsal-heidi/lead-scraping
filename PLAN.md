@@ -42,14 +42,14 @@ Work runs in two stages, in this order:
 
 | Topic | Decision |
 |---|---|
-| Code base | Fresh rewrite in `lead-scraper/`; the case study is used as a reference only |
+| Code base | Fresh rewrite in this repo (`lead-scraping`); the case study is used as a reference only |
 | Destination | Google Sheet |
 | Rollout | Top cities first (~80 cities over 100k inhabitants), then the rest of Germany |
 | Paid contact/data enrichment | Decide after the pilot, based on measured coverage gaps |
 | Discovery source | **Overture Maps Places** (free bulk data) instead of Google Places Text Search |
 | Tenant concerns source | Google Places reviews for the **30–50 sales-test leads only** (M3b), paid from the remaining free credits, to see how often reviews exist and mention metering. Decide after. |
 | monday.com CRM | Ignored for now; merged later (section 9) |
-| Model provider | **OpenAI API** for web search and fact extraction. Key file `../openai.key` (git-ignored). |
+| Model provider | **OpenAI API** for web search and fact extraction. Key file `openai.key` in the repo root (git-ignored). |
 | Priority | Higher-quality leads with a higher chance of conversion over number of leads or KPI coverage. Nothing dropped for quality: sales filters by scores. |
 | Conversion | **Demo booked** |
 | Exclusions | One list, used everywhere (4.3): brokers (Makler only), metering competitors, cleaning firms, commercial-only managers, closed businesses, and businesses that are not property managers at all (e.g. a fashion showroom filed under real estate). Managers with both apartments and commercial property are kept. Caretakers are kept and flagged, decided case by case. |
@@ -517,7 +517,7 @@ scores, and sales decides whom to filter.
 
 ### 5.2 OpenAI setup
 
-- Key read from the file path in config (`OPENAI_KEY_FILE=../openai.key`), never printed, never
+- Key read from the file path in config (`OPENAI_KEY_FILE=openai.key`), never printed, never
   logged, never committed. `.gitignore` already covers `*.key`. Set a **monthly budget limit** on
   the OpenAI project; the old pipeline once routed a batch to an unfunded account through a stray
   environment variable.
