@@ -8,3 +8,4 @@ tldextract
 pydantic
 pytest
 # System tools: pdftotext (poppler), tesseract (deu) for PDF text/OCR
+openpyxl>=3.1

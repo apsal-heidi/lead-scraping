@@ -78,7 +78,7 @@ def step_sample_priority(db, batch, tag, size):
     from lead_scraper.discovery import MGMT_TERM_RX, fold
     members = {r['lead_id'] for r in core.rows(db, "SELECT DISTINCT lead_id FROM facts WHERE pass='directory'")}
     pool = core.rows(db, "SELECT id, name, category FROM leads WHERE batch=? AND excluded IS NULL "
-                         "AND research_status='not_started' AND sample IS NULL ORDER BY id", (batch,))
+                         "AND research_status='not_started' AND sample IS NULL AND crm_match IS NULL ORDER BY id", (batch,))
     def rank(r):
         if r['id'] in members:
             return 0
@@ -227,12 +227,13 @@ def _ids(db, batch):
 
 
 def top_tier_leads(db, batch, ids, tiers, n):
-    """Leads of the given tiers only, best first (tier order, then Fit, Access), at most n."""
+    """Leads of the given tiers only, best first (tier order, then Fit, Access), at most n.
+    Leads already in the monday CRM (leads.crm_match) are left out."""
     from lead_scraper import export
     pick = []
     for lid in ids if ids is not None else [l['id'] for l in _leads(db, batch)]:
         an = export._view(db, lid, None)
-        if an['score']['tier'] in tiers:
+        if an['score']['tier'] in tiers and not an['lead'].get('crm_match'):   # sales already has it (monday)
             pick.append((tiers.index(an['score']['tier']), -(an['score']['fit'] or 0),
                          -(an['score']['access'] or 0), lid))
     # one row per company: Overture has several records per company (branches, old sites), which

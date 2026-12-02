@@ -63,6 +63,7 @@ CREATE TABLE IF NOT EXISTS leads (
   wave TEXT, batch TEXT,
   name_label TEXT,                 -- name classifier (PLAN 4.4)
   sample TEXT,                     -- research sample tag (e.g. pilot1); NULL = whole batch
+  crm_match TEXT,                  -- JSON {monday_id, rule, status} if sales already has it (PLAN 9)
   raw_json TEXT,
   updated_at TEXT
 );
@@ -189,7 +190,7 @@ def connect(path: Path | str = DB_PATH) -> sqlite3.Connection:
     if 'tool_calls' not in cols:
         db.execute('ALTER TABLE usage ADD COLUMN tool_calls INTEGER DEFAULT 0')
     lcols = {r[1] for r in db.execute('PRAGMA table_info(leads)')}
-    for col in ('name_label', 'sample'):          # name classifier label (4.4); research sample tag
+    for col in ('name_label', 'sample', 'crm_match'):          # name classifier label (4.4); research sample tag
         if col not in lcols:
             db.execute(f'ALTER TABLE leads ADD COLUMN {col} TEXT')
     db.commit()

@@ -21,7 +21,9 @@ python -m lead_scraper.pipeline qualify --batch hamburg [--sample pilot1] [--lim
 python -m lead_scraper.pipeline deep --batch hamburg [--limit N]      # web-search gap pass for KPIs 5/7/8 + contacts
 python -m lead_scraper.pipeline score --batch hamburg                 # Fit, Access, tier, gaps, call notes
 python -m lead_scraper.pipeline reviews --batch hamburg --test-leads 40 --max-requests 60 [--dry-run]
-python -m lead_scraper.pipeline export --batch hamburg [--sample pilot1]   # CSVs: sales view (test leads) + full view
+python -m lead_scraper.crm data/crm/monday-export.xlsx --batch hamburg   # mark leads sales already has (monday)
+python -m lead_scraper.pipeline sample --batch hamburg --sample pilot3 --size 150 --priority   # members > housing > managers, skips monday leads
+python -m lead_scraper.pipeline export --batch hamburg [--sample pilot1,pilot2] [--tiers A,B]   # CSVs: sales view + full view
 python -m lead_scraper.pipeline report --batch hamburg
 python -m pytest -q                                                   # offline tests
 ```
@@ -34,6 +36,7 @@ python -m pytest -q                                                   # offline 
 | `discovery.py` | Overture Maps Places extract, relevance filter, dedup, non-target rules (PLAN 4) |
 | `directories.py` | association member lists, KPI 10 facts, recall check |
 | `classify.py` | name classifier for borderline names, with code guards (PLAN 4.4) |
+| `crm.py` | match leads against the monday export (domain, phone, name + postcode/city); matched leads stay out of sales sheets |
 | `crawl.py` | own-site crawl into numbered text blocks (PLAN 5.1 step 2) |
 | `prompts.py`, `extract.py`, `checks.py` | structured extraction + code checks, no model reviewer (steps 3–6) |
 | `search.py` | OpenAI web search: website finder, gap URLs, discovery gap fill (steps 1, 7) |
