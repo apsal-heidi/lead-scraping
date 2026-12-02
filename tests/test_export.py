@@ -10,7 +10,7 @@ SALES_COLS = ['Tier', 'Firma', 'Bezirk/PLZ', 'Website', 'Segment', 'Wohnungen', 
               'Zuständigkeit', 'Telefon direkt', 'Telefon Zentrale', 'E-Mail', 'Gesprächsnotizen', 'Fragen',
               'Fit', 'Access', 'Quellen', 'Angerufen am', 'Richtige Person erreicht? (ja/nein)',
               'Lead wie beschrieben? (ja/nein)', 'Demo gebucht? (ja/nein)',
-              'Welcher Punkt hat das Gespräch geöffnet?', 'Falsche Angaben', 'Notizen']
+              'Notizen']
 
 
 @pytest.fixture

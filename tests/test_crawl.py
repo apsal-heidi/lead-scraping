@@ -557,3 +557,11 @@ def test_long_card_kept_whole_up_to_cap():
     t = _texts(C.html_to_blocks(html))
     assert len(t) == 1 and t[0].startswith('Frank Phi · ') and t[0].endswith(' · Tel. 040 999 88-7')
     assert C.MAX_BLOCK_WORDS < len(t[0].split()) <= C.CARD_MAX_WORDS
+
+
+def test_url_date_from_path():
+    from lead_scraper.crawl import url_date
+    assert url_date('https://x.de/wp-content/uploads/2018/11/SUED_BU_2018_04_web.pdf', 2026) == '2018-11'
+    assert url_date('https://x.de/files/Mieterzeitung_2025_03.pdf', 2026) == '2025-03'
+    assert url_date('https://x.de/kontakt/', 2026) is None
+    assert url_date('https://x.de/a/2099/01/x.pdf', 2026) is None

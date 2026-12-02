@@ -24,9 +24,9 @@ SALES_HEADER = [
     'Fit', 'Access', 'Quellen',
     # feedback, filled in by sales
     'Angerufen am', 'Richtige Person erreicht? (ja/nein)', 'Lead wie beschrieben? (ja/nein)',
-    'Demo gebucht? (ja/nein)', 'Welcher Punkt hat das Gespräch geöffnet?', 'Falsche Angaben', 'Notizen',
+    'Demo gebucht? (ja/nein)', 'Notizen',
 ]
-FEEDBACK_COLS = 7
+FEEDBACK_COLS = 5
 SEGMENT_DE = {'WEG': 'WEG', 'rental': 'Miete', 'own_stock': 'Eigenbestand'}
 SOURCE_KPI_ORDER = (5, 7, 8, 1, 6, 9, 10, 2)
 

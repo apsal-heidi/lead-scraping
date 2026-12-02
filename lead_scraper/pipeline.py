@@ -33,9 +33,10 @@ SAMPLE = None   # set from --sample in main()
 def _leads(db, batch, status=None, limit=None, with_website=None):
     sql = 'SELECT * FROM leads WHERE excluded IS NULL AND batch=?'
     args = [batch]
-    if SAMPLE:
-        sql += ' AND sample=?'
-        args.append(SAMPLE)
+    if SAMPLE:      # one tag or several, comma-separated (export across samples)
+        tags = SAMPLE.split(',')
+        sql += f" AND sample IN ({','.join('?' * len(tags))})"
+        args.extend(tags)
     if status:
         sql += ' AND research_status=?'
         args.append(status)
@@ -65,6 +66,34 @@ def step_classify(db, batch, limit=None, dry_run=False):
 
 
 PRIORITY_CATEGORIES = ('property_management', 'housing_cooperative')
+
+
+HOUSING_RX = r'genossenschaft|wohnungsbau|wohnungsunternehmen|baugesellschaft|bauverein'
+
+
+def step_sample_priority(db, batch, tag, size):
+    """Tag a sample of unresearched leads most likely to reach tier A/B: association members first,
+    then cooperatives / housing companies, then property-management category or name."""
+    import re
+    from lead_scraper.discovery import MGMT_TERM_RX, fold
+    members = {r['lead_id'] for r in core.rows(db, "SELECT DISTINCT lead_id FROM facts WHERE pass='directory'")}
+    pool = core.rows(db, "SELECT id, name, category FROM leads WHERE batch=? AND excluded IS NULL "
+                         "AND research_status='not_started' AND sample IS NULL ORDER BY id", (batch,))
+    def rank(r):
+        if r['id'] in members:
+            return 0
+        if r['category'] == 'housing_cooperative' or re.search(HOUSING_RX, fold(r['name'])):
+            return 1
+        if r['category'] == 'property_management' or MGMT_TERM_RX.search(fold(r['name'])):
+            return 2
+        return 3
+    ranked = sorted((r for r in pool if rank(r) < 3), key=lambda r: (rank(r), r['id']))[:size]
+    db.executemany('UPDATE leads SET sample=? WHERE id=?', [(tag, r['id']) for r in ranked])
+    db.commit()
+    by = {}
+    for r in ranked:
+        by[rank(r)] = by.get(rank(r), 0) + 1
+    return {'sample': tag, 'size': len(ranked), 'members': by.get(0, 0), 'housing': by.get(1, 0), 'pm': by.get(2, 0)}
 
 
 def step_sample(db, batch, tag, size, seed=1):
@@ -197,14 +226,42 @@ def _ids(db, batch):
     return [l['id'] for l in _leads(db, batch)] if SAMPLE else None
 
 
-def step_export(db, batch, n=40):
-    """CSVs: sales view = the sales-test leads only (sales columns), full view = every lead."""
+def top_tier_leads(db, batch, ids, tiers, n):
+    """Leads of the given tiers only, best first (tier order, then Fit, Access), at most n."""
+    from lead_scraper import export
+    pick = []
+    for lid in ids if ids is not None else [l['id'] for l in _leads(db, batch)]:
+        an = export._view(db, lid, None)
+        if an['score']['tier'] in tiers:
+            pick.append((tiers.index(an['score']['tier']), -(an['score']['fit'] or 0),
+                         -(an['score']['access'] or 0), lid))
+    # one row per company: Overture has several records per company (branches, old sites), which
+    # discovery dedup can miss when the website field differs or is empty
+    import re
+    from lead_scraper.discovery import fold, registrable
+    out, seen = [], set()
+    for *_, lid in sorted(pick):
+        lead = core.rows(db, 'SELECT name, website FROM leads WHERE id=?', (lid,))[0]
+        keys = {registrable(lead['website'] or export.site_guess(db, lid)) or lid,
+                'name:' + re.sub(r'[^a-z]', '', fold(lead['name']).replace(' eg', ''))}
+        if keys & seen:
+            continue
+        seen |= keys
+        out.append(lid)
+        if len(out) >= n:
+            break
+    return out
+
+
+def step_export(db, batch, n=40, tiers=None):
+    """CSVs: sales view = the sales-test leads only (sales columns), full view = every lead.
+    `tiers` (e.g. ['A', 'B']): sales view holds only those tiers, best first, instead of the A/B/C test mix."""
     from lead_scraper import export
     ids = _ids(db, batch)
-    test = export.select_test_leads(db, batch, n=n, lead_ids=ids)
+    test = top_tier_leads(db, batch, ids, tiers, n) if tiers else export.select_test_leads(db, batch, n=n, lead_ids=ids)
     sales = export.export_batch(db, batch, sales_lead_ids=test, lead_ids=ids,
-                                tag=f'{batch}-{SAMPLE}' if SAMPLE else None)
-    return {'sales_rows': len(sales) - 1, 'tag': f'{batch}-{SAMPLE}' if SAMPLE else batch}
+                                tag=f"{batch}-{SAMPLE.replace(',', '+')}" if SAMPLE else None)
+    return {'sales_rows': len(sales) - 1, 'tag': f"{batch}-{SAMPLE.replace(',', '+')}" if SAMPLE else batch}
 
 
 def step_report(db, batch):
@@ -241,6 +298,8 @@ def main(argv=None):
     p.add_argument('--batch', default='hamburg')
     p.add_argument('--sample', help='research sample tag (leads.sample)')
     p.add_argument('--size', type=int, default=150, help='sample: number of leads')
+    p.add_argument('--tiers', help='export: only these tiers in the sales view, e.g. A,B')
+    p.add_argument('--priority', action='store_true', help='sample: members, then housing companies, then managers')
     p.add_argument('--limit', type=int)
     p.add_argument('--workers', type=int, default=8)
     p.add_argument('--test-leads', type=int, default=40)
@@ -259,7 +318,7 @@ def main(argv=None):
     elif a.step == 'classify':
         r = step_classify(db, a.batch, a.limit, a.dry_run)
     elif a.step == 'sample':
-        r = step_sample(db, a.batch, a.sample or 'pilot1', a.size)
+        r = (step_sample_priority if a.priority else step_sample)(db, a.batch, a.sample or 'pilot1', a.size)
     elif a.step == 'qualify':
         r = step_qualify(db, a.batch, a.limit, a.workers)
     elif a.step == 'deep':
@@ -269,7 +328,7 @@ def main(argv=None):
     elif a.step == 'reviews':
         r = step_reviews(db, a.batch, a.test_leads, a.max_requests, a.dry_run)
     elif a.step == 'export':
-        r = step_export(db, a.batch, a.test_leads)
+        r = step_export(db, a.batch, a.test_leads, a.tiers.split(',') if a.tiers else None)
     else:
         r = step_report(db, a.batch)
     print(json.dumps(r, ensure_ascii=False, indent=2, default=str) if not isinstance(r, int) else r)

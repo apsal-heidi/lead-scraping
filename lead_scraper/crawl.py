@@ -1420,10 +1420,26 @@ class _Crawl:
 
 # ============================================================== storage
 
+_URL_DATE = re.compile(r'/((?:19|20)\d{2})/(0[1-9]|1[0-2])/|[/_\-]((?:19|20)\d{2})[_\-](0[1-9]|1[0-2])?')
+
+
+def url_date(url: str | None, today_year: int | None = None) -> str | None:
+    """Publication date from the URL path (/2018/11/, _2018_04), as YYYY-MM or YYYY; None if absent.
+    Used only when the page itself prints no date (PDF newsletters in WordPress uploads)."""
+    today_year = today_year or int(core.now()[:4])
+    m = _URL_DATE.search(urlsplit(url or '').path)
+    if not m:
+        return None
+    year, month = (m.group(1), m.group(2)) if m.group(1) else (m.group(3), m.group(4))
+    if not (1990 <= int(year) <= today_year):
+        return None
+    return f'{year}-{month}' if month else year
+
+
 def store_pages(db: sqlite3.Connection, lead_id: str, pages: list[Page]) -> int:
     """Upsert pages (idempotent: id = ident(lead_id, url)). One short transaction."""
     rows_ = [(core.ident(lead_id, p.url), lead_id, p.url, p.kind, p.fetched_at, p.status, p.content_hash,
-              p.page_date, core.jdump(p.blocks)) for p in pages]
+              p.page_date or url_date(p.url), core.jdump(p.blocks)) for p in pages]
     if not rows_:
         return 0
     with db:
