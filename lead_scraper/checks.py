@@ -273,6 +273,7 @@ GROUP_TERMS = r'unternehmensgruppe|firmengruppe|\bgruppe\b|konzern|holding|tocht
 REGION_TERMS = r'mitgliedsunternehmen|mitgliedunternehmen|bundesweit|deutschlandweit|standorten|niederlassungen|in der region|unserer mitglieder|alle mitglieder'
 OWNER_WORDS = r'inhaber|geschäftsführ|eigentümer|gründer|vorstand'
 MANAGER_WORDS = r'verwalter|objektbetreu|bestandsbetreu|kundenbetreu|hausbewirtschaft|ansprechpartner|betreut'
+CONDITIONAL = r'\bsofern\b|\bfalls\b|\bsoweit\b|\bwenn\b|\bbei denen\b|\bsobald\b|\bverpflichtet\b|\bmüssen\b.*\bverordnung|heizkostenverordnung|\bhkvo\b'
 PERSONAL_LINE_WORDS = r'durchwahl|direktwahl|\bdirekt\b|tel\.?\s*direkt|direct|persönlich|mobil|handy'
 
 PROVIDERS = {  # alias regex -> canonical name
@@ -645,6 +646,9 @@ def check_fact(item: dict, ctx: Ctx) -> dict:
         if on_privacy or example:
             status = 'found_indirect'
             note = 'provider only in privacy notice' if on_privacy else 'provider only in an example list'
+    # conditional or legal wording ("sofern Funkzähler verbaut sind") is not a fact about the buildings
+    if kpi == 5 and status == 'found' and has(CONDITIONAL, q):
+        status, note = 'found_indirect', 'conditional or legal wording, not a statement about the buildings'
 
     out['value'] = value
     if is_historical(ctx, a.page):

@@ -6,6 +6,8 @@ points; the "Fragen" line from the research gaps is the last one and counts with
 """
 from __future__ import annotations
 
+import re
+
 from datetime import date
 
 from .core import norm
@@ -30,6 +32,7 @@ PHRASES = {
     'billing_external_provider': 'Abrechnung durch {provider} ({src})',
     'billing_external': 'Abrechnung durch externen Dienstleister ({src})',
     'billing_in_house': 'Heizkostenabrechnung in Eigenregie ({src})',
+    'billing_in_house_utility': 'Betriebskostenabrechnung in Eigenregie ({src})',
     'billing_mixed': 'Abrechnung teils intern, teils extern ({src})',
     'provider': 'Messdienst: {provider} ({src})',
     'provider_in_house': 'Messdienst in Eigenregie ({src})',
@@ -107,7 +110,8 @@ def build_notes(an: dict) -> str:
         elif b == 'mixed':
             points.append((3, _p('billing_mixed', src=src)))
         else:
-            points.append((3, _p('billing_in_house', src=src)))
+            heat = re.search(r'heiz|wärme|warmwasser', (f.get('quote') or '').lower())
+            points.append((3, _p('billing_in_house' if heat else 'billing_in_house_utility', src=src)))
 
     # 4. Tenant metering complaints (KPI 9)
     f = _best(valid.get(9, []), [lambda f: (f['v'].get('metering_reviews') or 0) >= 1])

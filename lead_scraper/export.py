@@ -12,7 +12,7 @@ import json
 from datetime import date
 from pathlib import Path
 
-from .core import DATA, KPI_NAMES, SEGMENTS, norm, phone_key, rows
+from .core import DATA, KPI_NAMES, SEGMENTS, domain, norm, phone_key, rows
 from .score import (ROLE_LABEL, TIER_ORDER, TYPE_LABEL, _personal_phone, analyse, fact_date,
                     fmt_int, score_lead, units_text)
 
@@ -124,15 +124,30 @@ def sales_row(an: dict) -> list:
         norm(c.get('phone')) if c and _personal_phone(c, lead) else '',
         _office_phones(lead, c),
         lead.get('general_email') or '',          # personal e-mail is not in the sheet (PLAN 3)
-        s.get('call_notes') or '',
+        '\n'.join(l for l in (s.get('call_notes') or '').splitlines() if not l.lstrip('• ').startswith('Fragen:')),
         gaps,
         s['fit'], s['access'],
         '\n'.join(_source_urls(an)),
     ] + [''] * FEEDBACK_COLS
 
 
+def site_guess(db, lead_id: str) -> str:
+    """Website for a lead without one: the most common non-directory host among its fetched pages."""
+    from collections import Counter
+    from .search import DIRECTORY_HOSTS
+    hosts = Counter()
+    for r in rows(db, 'SELECT url FROM pages WHERE lead_id=?', (lead_id,)):
+        h = domain(r['url'])
+        if h and not any(d in h for d in DIRECTORY_HOSTS):
+            hosts[h] += 1
+    return f'https://{hosts.most_common(1)[0][0]}' if hosts else ''
+
+
 def sales_rows(db, batch: str | None = None, lead_ids=None, today: date | None = None) -> list[list]:
     views = sorted((_view(db, r['id'], today) for r in _leads(db, batch, lead_ids)), key=_sort_key)
+    for an in views:
+        if not an['lead'].get('website'):
+            an['lead'] = {**an['lead'], 'website': site_guess(db, an['lead']['id'])}
     return [list(SALES_HEADER)] + [sales_row(an) for an in views]
 
 
@@ -297,8 +312,9 @@ TEST_SHARE = (('A', 0.6), ('B', 0.3), ('C', 0.1))
 def select_test_leads(db, batch: str | None, n: int = 40, today: date | None = None, lead_ids=None) -> list[str]:
     """Pick `n` sales-test leads: ~60% A, ~30% B, ~10% C as control when available.
 
-    Shortfalls in one tier are filled from B, then A, then C. Within a tier, leads with a named
-    contact and a phone come first, then by Fit, Access and id, so the pick is deterministic.
+    Shortfalls in one tier are filled from B, then A, then C. Within a tier, confirmed residential
+    managers (segment or building manager found) come first, then leads with a named contact and a
+    phone, then by Fit, Access and id, so the pick is deterministic.
     """
     pools: dict[str, list] = {'A': [], 'B': [], 'C': []}
     for r in _leads(db, batch, lead_ids):
@@ -307,7 +323,9 @@ def select_test_leads(db, batch: str | None, n: int = 40, today: date | None = N
         named = bool(c and norm(c.get('person')))
         personal = bool(named and _personal_phone(c, lead))
         phone = personal or bool(norm(lead.get('main_phone')) or (c and norm(c.get('phone'))))
-        key = (-(named and phone), -personal, -named, -phone, -(an['score']['fit'] or 0),
+        # a confirmed residential manager first (segment found on the site, or a building manager named)
+        confirmed = bool(an['segments']) or bool(an['score'].get('building_manager_found'))
+        key = (-confirmed, -(named and phone), -personal, -named, -phone, -(an['score']['fit'] or 0),
                -(an['score']['access'] or 0), lead['id'])
         pools.setdefault(an['score']['tier'], []).append((key, lead['id']))
     for t in pools:

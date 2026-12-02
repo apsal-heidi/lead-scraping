@@ -93,11 +93,17 @@ def test_contract_phrases(fx):
 
 
 def test_billing_and_provider_phrases(fx):
-    fx.billing('in_house')
+    fx.billing('in_house', quote='Wir erstellen die Heizkostenabrechnung selbst.')
     fx.provider('Brunata-Metrona')
     text = notes.call_notes(fx.db, 'L1', TODAY)
     assert '• Heizkostenabrechnung in Eigenregie (Website)' in text
     assert '• Messdienst: Brunata-Metrona (Website)' in text
+
+
+def test_billing_in_house_wording_follows_quote(fx):
+    fx.billing('in_house', quote='Erstellung der Betriebskostenabrechnung')
+    text = notes.call_notes(fx.db, 'L1', TODAY)
+    assert '• Betriebskostenabrechnung in Eigenregie (Website)' in text and 'Heizkosten' not in text
 
 
 def test_provider_not_repeated_when_billing_names_it(fx):
