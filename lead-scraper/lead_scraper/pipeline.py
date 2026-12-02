@@ -109,11 +109,30 @@ def step_qualify(db, batch, limit=None, workers=8):
             crawl.fetch_urls(db, lead, [r['url'] for r in results[:4]], kind='search')
     todo = _leads(db, batch, status='not_started', limit=limit)
     # step 2: crawl own sites
-    crawl.crawl_many(db, [l for l in todo if l['website']], workers=workers)
+    reports = crawl.crawl_many(db, [l for l in todo if l['website']], workers=workers)
+    # dead own site (DNS error, nothing reachable): Overture's URL is stale -> search for the current one
+    dead = {r['lead_id'] for r in reports or [] if r.get('dead_site') or not r.get('pages_total')}
+    replaced = 0
+    for lead in [l for l in todo if l['id'] in dead]:
+        results = search.find_website(db, lead)
+        site = search.best_website(results)
+        if site and core.domain(site) != core.domain(lead['website']):
+            db.execute('UPDATE leads SET website=? WHERE id=?', (site, lead['id']))
+            db.commit()
+            crawl.crawl_many(db, [{**lead, 'website': site}], workers=1)
+            replaced += 1
+        elif results:
+            crawl.fetch_urls(db, lead, [r['url'] for r in results[:4]], kind='search')
     # steps 3-6: extract + checks + non-target check + associations
     ids = [l['id'] for l in todo if core.rows(db, 'SELECT 1 FROM pages WHERE lead_id=? LIMIT 1', (l['id'],))]
     extract.extract_many(db, ids, workers=max(1, workers // 2))
-    return {'qualify_candidates': len(todo), 'extracted': len(ids)}
+    # no page at all: nothing to read on the web yet; the Deep pass still searches for these
+    none = [l['id'] for l in todo if l['id'] not in set(ids)]
+    db.executemany("UPDATE leads SET research_status='qualify_done' WHERE id=? AND research_status='not_started'",
+                   [(i,) for i in none])
+    db.commit()
+    return {'qualify_candidates': len(todo), 'extracted': len(ids), 'dead_sites': len(dead),
+            'dead_site_replaced': replaced, 'no_pages': len(none)}
 
 
 def missing_kpis(db, lead_id):
@@ -125,26 +144,41 @@ def missing_kpis(db, lead_id):
     return miss
 
 
-def step_deep(db, batch, limit=None, workers=8):
-    """Deep pass (PLAN 5.1 step 7) for qualified, non-excluded leads, in batch order."""
+def deep_lead(lead):
+    """Deep pass for one lead, on its own connection (safe in a worker thread)."""
     from lead_scraper import crawl, extract, search
-    todo = _leads(db, batch, status='qualify_done', limit=limit)
-    done = 0
-    for lead in todo:
+    db = core.connect()
+    try:
         miss = missing_kpis(db, lead['id'])
+        new = []
         if miss:
             urls = search.gap_urls(db, lead, miss)
             urls = [u['url'] if isinstance(u, dict) else u for u in urls]
             before = {r['id'] for r in core.rows(db, 'SELECT id FROM pages WHERE lead_id=?', (lead['id'],))}
             if urls:
                 crawl.fetch_urls(db, lead, urls, kind='search')
-            new = [r['id'] for r in core.rows(db, 'SELECT id FROM pages WHERE lead_id=?', (lead['id'],)) if r['id'] not in before]
+            new = [r['id'] for r in core.rows(db, 'SELECT id FROM pages WHERE lead_id=?', (lead['id'],))
+                   if r['id'] not in before]
             if new:
                 extract.extract_lead(db, lead['id'], page_ids=new, pass_='deep')
         db.execute("UPDATE leads SET research_status='deep_done' WHERE id=?", (lead['id'],))
         db.commit()
-        done += 1
-    return {'deep_done': done}
+        return {'id': lead['id'], 'missing': miss, 'new_pages': len(new)}
+    except Exception as e:  # noqa: BLE001 - one lead must not stop the batch; it stays qualify_done
+        return {'id': lead['id'], 'error': f'{type(e).__name__}: {e}'}
+    finally:
+        db.close()
+
+
+def step_deep(db, batch, limit=None, workers=8):
+    """Deep pass (PLAN 5.1 step 7) for qualified, non-excluded leads, in batch order."""
+    from concurrent.futures import ThreadPoolExecutor
+    todo = _leads(db, batch, status='qualify_done', limit=limit)
+    with ThreadPoolExecutor(max(1, workers // 2)) as ex:
+        res = list(ex.map(deep_lead, todo))
+    errors = [r for r in res if 'error' in r]
+    return {'deep_done': len(res) - len(errors), 'errors': errors[:10],
+            'with_new_pages': sum(1 for r in res if r.get('new_pages'))}
 
 
 def step_score(db, batch):
@@ -186,7 +220,7 @@ def step_report(db, batch):
         'facts_found_by_kpi': {r['kpi']: r['n'] for r in q("SELECT f.kpi, count(DISTINCT f.lead_id) n FROM facts f JOIN leads l ON l.id=f.lead_id WHERE l.batch=? AND f.status='found' GROUP BY 1", (batch,))},
         'facts_rejected': q("SELECT count(*) n FROM facts f JOIN leads l ON l.id=f.lead_id WHERE l.batch=? AND f.status='rejected'", (batch,))[0]['n'],
         'leads_with_building_manager': q("SELECT count(DISTINCT c.lead_id) n FROM contacts c JOIN leads l ON l.id=c.lead_id WHERE l.batch=? AND c.role='building_manager'", (batch,))[0]['n'],
-        'leads_with_personal_number': q("SELECT count(DISTINCT c.lead_id) n FROM contacts c JOIN leads l ON l.id=c.lead_id WHERE l.batch=? AND c.phone IS NOT NULL AND c.phone!=''", (batch,))[0]['n'],
+        'leads_with_personal_number': q("SELECT count(DISTINCT c.lead_id) n FROM contacts c JOIN leads l ON l.id=c.lead_id WHERE l.batch=? AND c.phone IS NOT NULL AND c.phone!='' AND c.phone_type IN ('mobile','direct_dial')", (batch,))[0]['n'],
         'usage_by_step': q('SELECT step, model, count(*) calls, sum(input_tokens) inp, sum(output_tokens) out FROM usage GROUP BY step, model'),
     }
     rep['usage_by_step'] = q('SELECT step, model, count(*) calls, sum(input_tokens) inp, sum(output_tokens) out, '

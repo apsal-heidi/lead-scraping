@@ -343,3 +343,32 @@ def test_not_property_manager_exclusion():
                              'contacts': [],
                              'website_check': wc('not_property_manager', 'p1:b1', 'Showroom Hamburg: Mode für Damen und Herren')}, c)
     assert not [a for a in acc if a['type'] == 'website']
+
+
+def test_contact_quote_joined_across_card_blocks():
+    p = page('p1', kind='team', url='https://x.de/team', b0='Michelle Temps', b1='Objektbetreuerin WEG',
+             b2='Telefon: +49 40 899792-11', b3='mt@x.de', b4='Siegmund Lorenscheit')
+    c = ctx(p)
+    c.names = ['Michelle Temps', 'Siegmund Lorenscheit']
+    r = check_contact(contact('Michelle Temps', 'p1:b0', 'Michelle Temps · Objektbetreuerin WEG · +49 40 899792-11',
+                              role_text='Objektbetreuerin WEG', phone='+49 40 899792-11'), c)
+    assert r['reason'] is None and r['role'] == 'building_manager'
+    assert r['phone'] == '+49 40 899792-11' and 'Lorenscheit' not in r['quote']
+
+
+def test_website_exclusion_guards():
+    own = page('p1', kind='home', url='https://x.de/', b0='Diese Domain ist bereits bei IONOS registriert.',
+               b1='Ihr Allrounder für Bau, Garten & Montage')
+    search_pg = page('p2', kind='search', url='https://dir.de/x', b0='Immobilienmakler / Tonndorf')
+    c = ctx(own, search_pg)
+    c.lead.update(category='real_estate_agent', name='X Immobilien')
+    _, rej = check_output({'facts': [], 'contacts': [], 'website_check': wc('not_property_manager', 'p1:b0',
+                          'Diese Domain ist bereits bei IONOS registriert')}, c)
+    assert 'parked' in rej[0]['reason']
+    _, rej = check_output({'facts': [], 'contacts': [], 'website_check': wc('broker_only', 'p2:b0',
+                          'Immobilienmakler / Tonndorf')}, c)
+    assert 'own site' in rej[0]['reason']
+    c.lead.update(category='property_management', name='Kalamo')
+    acc, rej = check_output({'facts': [], 'contacts': [], 'website_check': wc('not_property_manager', 'p1:b1',
+                             'Ihr Allrounder für Bau, Garten & Montage')}, c)
+    assert not [a for a in acc if a['type'] == 'website'] and 'category or name' in rej[0]['reason']

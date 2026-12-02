@@ -263,6 +263,11 @@ NONTARGET_TERMS = {
     # no wording rule (any business); guarded by the residential check: no segment, no building manager
     'not_property_manager': None,
 }
+MANAGER_CATEGORIES = {'property_management', 'housing_cooperative'}
+MGMT_NAME_TERMS = r'verwalt|management|bewirtschaft|property|wohnungsbau|genossenschaft|wohnungsunternehmen|wohnungsgesellschaft|objektbetreu'
+PARKED_SITE = (r'domain (ist )?(bereits )?(bei \w+ )?registriert|automatisch erstellt|private seite|'
+               r'under construction|im aufbau|coming soon|domain (steht )?zum verkauf|this domain|'
+               r'baustelle|wartungsarbeiten|parked|website ist in arbeit')
 CARETAKER_TERMS = r'hausmeister|hauswart|hausbetreuung|objektservice|objektbetreuung|facility|gebäudeservice'
 GROUP_TERMS = r'unternehmensgruppe|firmengruppe|\bgruppe\b|konzern|holding|tochtergesellschaft|tochterunternehmen|schwestergesellschaft|verbund'
 REGION_TERMS = r'mitgliedsunternehmen|mitgliedunternehmen|bundesweit|deutschlandweit|standorten|niederlassungen|in der region|unserer mitglieder|alle mitglieder'
@@ -389,6 +394,22 @@ class Anchor:
     end: int = 0
 
 
+def _locate_parts(text: str, quote: str) -> tuple[int, int, str] | None:
+    """Quote written as 'part · part · part': every part found exactly, in order -> span of all."""
+    parts = [p for p in (x.strip() for x in quote.split('·')) if p]
+    if len(parts) < 2:
+        return None
+    start, pos = None, 0
+    for p in parts:
+        loc = locate(text[pos:], p)
+        if loc is None or loc[2] != 'exact':
+            return None
+        s, e = loc[0] + pos, loc[1] + pos
+        start = s if start is None else start
+        pos = e
+    return start, pos, 'parts'
+
+
 def anchor(ctx: Ctx, ref: str | None, model_quote: str | None) -> tuple[Anchor | None, str | None]:
     m = re.match(r'^\s*\[?(p\d+)\s*:\s*(b\w+)\]?\s*$', ref or '')
     if not m:
@@ -401,6 +422,16 @@ def anchor(ctx: Ctx, ref: str | None, model_quote: str | None) -> tuple[Anchor |
         return None, f'unknown block {ref}'
     # kind='search' pages are full pages fetched from search-result URLs, not snippets (PLAN 6 row 16)
     loc = locate(block, model_quote or '')
+    if loc is None:
+        # Team grids: name, role, phone and e-mail are separate elements (blocks) of one card and
+        # the model quotes them joined. Try the ref block joined with up to 4 following blocks.
+        nxt = page.next_blocks(m.group(2), 4)
+        for k in range(1, len(nxt) + 1):
+            joined = ' · '.join([block, *nxt[:k]])
+            loc = locate(joined, model_quote or '') or _locate_parts(joined, model_quote or '')
+            if loc is not None:
+                block = joined
+                break
     if loc is None:
         return None, 'quote not found in block'
     s, e, method = loc
@@ -799,8 +830,17 @@ def check_website(wc: dict | None, ctx: Ctx, facts_ok: list[dict], contacts_ok: 
         a, err = anchor(ctx, wc.get('ref'), wc.get('quote'))
         residential = any(f['kpi'] == 2 and f['status'] == 'found' for f in facts_ok) or \
             any(c['role'] == 'building_manager' for c in contacts_ok)
+        lead = ctx.lead
+        named_manager = lead.get('category') in MANAGER_CATEGORIES or has(MGMT_NAME_TERMS, lead.get('name') or '')
         if not a:
             rej.append({**item, 'reason': err})
+        elif a.page.kind == 'search':
+            rej.append({**item, 'quote': a.quote, 'reason': 'exclusion needs the lead\'s own site, not a search/directory page'})
+        elif has(PARKED_SITE, a.quote):
+            rej.append({**item, 'quote': a.quote, 'reason': 'parked or placeholder site: not evidence of the business'})
+        elif svc == 'not_property_manager' and named_manager:
+            rej.append({**item, 'quote': a.quote,
+                        'reason': 'category or name says property manager: kept (website may be wrong or partial)'})
         elif NONTARGET_TERMS[svc] and not has(NONTARGET_TERMS[svc], a.quote):
             rej.append({**item, 'quote': a.quote, 'reason': f'no {svc} wording in quote'})
         elif svc != 'metering_service' and residential:

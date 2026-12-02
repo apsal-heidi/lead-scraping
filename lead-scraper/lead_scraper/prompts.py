@@ -42,8 +42,9 @@ FACTS (kpi):
 "Unsere Kunden"/references are never facts about this company's customers or providers.
 
 CONTACTS: every named person working for the company. person = name as printed (must be in
-the quote). role: building_manager (Verwalter, Objektbetreuer, Bestandsbetreuer,
-Kundenbetreuer, Hausbewirtschafter), billing_staff (Betriebs-/Heizkostenabrechnung,
+the quote). role: building_manager (Verwalter, Immobilienverwalter, WEG-/Mietverwalter,
+Objektbetreuer, Bestandsbetreuer, Kundenbetreuer, Mieterbetreuer/Mieterbetreuung, Hausbewirtschafter,
+Sachbearbeiter WEG-/Mietverwaltung, a person listed under a "Verwaltung" team), billing_staff (Betriebs-/Heizkostenabrechnung,
 Hausgeld), head_of_department (Leiter WEG/Miet-/Bestandsverwaltung, Technik), CEO_owner
 (Geschäftsführer, Inhaber, Vorstand), staff (anyone else). role_text as written. mgmt_type
 WEG/rental/own_stock only if stated. responsibility: buildings, addresses or districts as
@@ -54,9 +55,11 @@ page says the owner/Geschäftsführer is also the Verwalter/Objektbetreuer.
 WEBSITE CHECK: services = what the company does: residential_management (manages flats; also
 if it sells/lets as well), broker_only (only Verkauf/Vermietung/Makler, no Verwaltung),
 commercial_only (only Gewerbe/Büro), cleaning_only (Gebäudereinigung only), metering_service
-(it IS a Messdienst/Ablesefirma), not_property_manager (no real-estate management at all: shop,
-showroom, architect, lawyer, developer/builder only, financing, software, ...), unclear. For anything
-but residential_management/unclear give ref+quote showing what the company does. caretaker_firm = Hausmeisterservice/Hausbetreuung firm; then caretaker_role:
+(it IS a Messdienst/Ablesefirma), not_property_manager (another business with no real-estate
+management at all: shop, showroom, trade, lawyer, insurer, nursing home, software, ...), unclear.
+Developers/Bauträger, investors and holdings = unclear (they may manage what they built or own).
+Parked, placeholder, empty or private sites, or pages about a different company = unclear.
+For anything but residential_management/unclear give ref+quote showing what the company does. caretaker_firm = Hausmeisterservice/Hausbetreuung firm; then caretaker_role:
 manages (also manages buildings), meter_access (coordinates meter reading access), neither;
 with ref+quote."""
 
