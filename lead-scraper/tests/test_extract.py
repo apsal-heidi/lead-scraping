@@ -1,0 +1,241 @@
+"""Offline tests for lead_scraper.extract with faked model responses (no network)."""
+import json
+from datetime import date
+from types import SimpleNamespace
+
+import pytest
+
+from lead_scraper import core, extract
+from lead_scraper.prompts import OUTPUT_SCHEMA
+
+TODAY = date(2026, 12, 2)
+
+
+class FakeClient:
+    def __init__(self, outputs):
+        self.outputs = outputs if isinstance(outputs, list) else [outputs]
+        self.calls = []
+        self.responses = self
+
+    def create(self, **body):
+        self.calls.append(body)
+        out = self.outputs[min(len(self.calls), len(self.outputs)) - 1]
+        return SimpleNamespace(output_text=json.dumps(out), status='completed', incomplete_details=None,
+                               usage=SimpleNamespace(input_tokens=1000, output_tokens=200))
+
+
+@pytest.fixture
+def db(tmp_path):
+    d = core.connect(tmp_path / 't.sqlite')
+    yield d
+    d.close()
+
+
+def add_lead(db, lid='L1', main_phone='040 123456-0', caretaker=None):
+    db.execute('INSERT INTO leads(id,name,website,main_phone,city,caretaker_check) VALUES(?,?,?,?,?,?)',
+               (lid, 'Muster Hausverwaltung GmbH', 'https://muster.de', main_phone, 'Hamburg', caretaker))
+
+
+def add_page(db, lid, kind, url, blocks, page_date=None):
+    pid = core.ident(lid, url)
+    db.execute('INSERT INTO pages(id,lead_id,url,kind,page_date,blocks_json) VALUES(?,?,?,?,?,?)',
+               (pid, lid, url, kind, page_date,
+                json.dumps([{'id': f'b{i}', 'text': t} for i, t in enumerate(blocks)], ensure_ascii=False)))
+    return pid
+
+
+def seed(db, lid='L1'):
+    add_lead(db, lid)
+    add_page(db, lid, 'home', 'https://muster.de/', ['Willkommen bei Muster.'])
+    add_page(db, lid, 'services', 'https://muster.de/leistungen',
+             ['Wir verwalten ca. 1.200 Wohneinheiten in Hamburg.',
+              'Die Heizkostenabrechnung erfolgt durch Techem.',
+              'WEG-Verwaltung und Mietverwaltung aus einer Hand.',
+              'Wir sind Mitglied im VDIV Hamburg.'])
+    add_page(db, lid, 'impressum', 'https://muster.de/impressum',
+             ['Muster Hausverwaltung GmbH, Hauptstr. 1, 20095 Hamburg', 'Telefon: 040 123456-0',
+              'Geschäftsführer: Max Muster'])
+    add_page(db, lid, 'tenant', 'https://muster.de/mieter', ['Der Ableser kommt am 10.03.2026. Bitte ermöglichen Sie den Zutritt.'],
+             page_date='2026-02-01')
+    add_page(db, lid, 'search', 'https://google.example/q', ['Snippet: Muster verwaltet 9.999 Wohnungen'])
+    db.commit()
+
+
+def ref_of(prep, kind):
+    return next(r for r, p in prep.ctx.pages.items() if p.kind == kind)
+
+
+def fact(kpi, ref, quote, **kw):
+    base = dict(kpi=kpi, ref=ref, quote=quote, number=None, qualifier=None, unit_type=None, scope=None,
+                geography=None, segment=None, setup=None, building_group=None, provider=None, signal=None,
+                date=None, billing=None, association=None)
+    base.update(kw)
+    return base
+
+
+def model_output(prep, website=None):
+    s, i, t = ref_of(prep, 'services'), ref_of(prep, 'impressum'), ref_of(prep, 'tenant')
+    return {
+        'facts': [
+            fact(1, f'{s}:b0', 'ca. 1.200 Wohneinheiten', number=1200, qualifier='approx', scope='company'),
+            fact(8, f'{s}:b1', 'Heizkostenabrechnung erfolgt durch Techem', billing='external_provider', provider='Techem'),
+            fact(2, f'{s}:b2', 'WEG-Verwaltung und Mietverwaltung', segment='WEG'),
+            fact(10, f'{s}:b3', 'Mitglied im VDIV Hamburg', association='VDIV'),
+            fact(5, f'{t}:b0', 'Der Ableser kommt am 10.03.2026', setup='not_remote_readable'),
+            fact(1, f'{s}:b0', 'ca. 1.500 Wohneinheiten', number=1500, qualifier='approx', scope='company'),  # invented
+            fact(1, f'{s}:b0', 'ca. 1.200 Wohneinheiten', number=1500, qualifier='approx', scope='company'),  # wrong number
+        ],
+        'contacts': [dict(person='Max Muster', role='CEO_owner', role_text='Geschäftsführer', mgmt_type=None,
+                          responsibility=None, phone='040 123456-0', phone_type='other', email=None,
+                          owner_is_manager=False, ref=f'{i}:b2', quote='Geschäftsführer: Max Muster')],
+        'website_check': website or dict(services='residential_management', ref=None, quote=None, caretaker_firm=False,
+                                         caretaker_role=None, caretaker_ref=None, caretaker_quote=None),
+    }
+
+
+def test_schema_is_strict():
+    def walk(s):
+        if s.get('type') == 'object':
+            assert s['additionalProperties'] is False and set(s['required']) == set(s['properties'])
+            for v in s['properties'].values():
+                walk(v)
+        if s.get('type') == 'array':
+            walk(s['items'])
+    walk(OUTPUT_SCHEMA)
+
+
+def test_input_numbering_priority_and_no_snippets(db):
+    seed(db)
+    prep = extract.prepare(db, 'L1', today=TODAY)
+    kinds = [p.kind for p in prep.ctx.pages.values()]
+    assert kinds == ['impressum', 'services', 'tenant', 'home', 'search']  # priority order; fetched search-result pages are evidence too
+    assert '[p1:b2] Geschäftsführer: Max Muster' in prep.input_text
+    assert '9.999' in prep.input_text                                        # search page text is sent
+    body = extract.request_body(prep)
+    assert body['text']['format']['strict'] is True and body['model'] == core.EXTRACT_MODEL
+
+
+def test_budget_truncates_low_priority_pages(db):
+    add_lead(db)
+    add_page(db, 'L1', 'other', 'https://muster.de/blog', ['Blogtext ' * 200] * 100)
+    add_page(db, 'L1', 'impressum', 'https://muster.de/impressum', ['Geschäftsführer: Max Muster'])
+    db.commit()
+    prep = extract.prepare(db, 'L1', today=TODAY)
+    text, _ = extract.build_input(prep.lead, extract.load_pages(db, 'L1'), token_budget=3000)
+    assert 'Geschäftsführer: Max Muster' in text and '[... gekürzt]' in text
+    assert len(text) < 3000 * extract.CHARS_PER_TOKEN
+
+
+def test_extract_lead_writes_facts_contacts_and_status(db):
+    seed(db)
+    prep = extract.prepare(db, 'L1', today=TODAY)
+    client = FakeClient(model_output(prep))
+    res = extract.extract_lead(db, 'L1', client=client, today=TODAY)
+    facts = core.rows(db, 'SELECT * FROM facts WHERE lead_id=?', ('L1',))
+    found = {(f['kpi'], f['status']) for f in facts}
+    assert {(1, 'found'), (8, 'found'), (2, 'found'), (10, 'found'), (5, 'found')} <= found
+    rej = [f for f in facts if f['status'] == 'rejected']
+    assert any(f['kpi'] == 1 and f['reason'] == 'number not in quote' for f in rej)
+    assert any(f['kpi'] == 1 and f['reason'] == 'quote not found in block' for f in rej)
+    assert any(f['kpi'] == 3 and f['reason'] == 'phone not in the same quote as the name' for f in rej)
+    c = core.rows(db, 'SELECT * FROM contacts WHERE lead_id=?', ('L1',))
+    assert len(c) == 1 and c[0]['role'] == 'CEO_owner' and c[0]['phone'] is None
+    assert c[0]['id'].startswith('qualify:')
+    lead = core.rows(db, 'SELECT * FROM leads WHERE id=?', ('L1',))[0]
+    assert lead['research_status'] == 'qualify_done' and lead['excluded'] is None
+    u = core.rows(db, 'SELECT * FROM usage')
+    assert u[0]['input_tokens'] == 1000 and u[0]['step'] == 'extract_qualify'
+    assert res['facts_found'] == 5
+
+
+def test_idempotent_rerun(db):
+    seed(db)
+    prep = extract.prepare(db, 'L1', today=TODAY)
+    out = model_output(prep)
+    for _ in range(2):
+        extract.extract_lead(db, 'L1', client=FakeClient(out), today=TODAY)
+    n1 = db.execute('SELECT count(*) FROM facts').fetchone()[0]
+    nc = db.execute('SELECT count(*) FROM contacts').fetchone()[0]
+    extract.extract_lead(db, 'L1', client=FakeClient(out), today=TODAY)
+    assert db.execute('SELECT count(*) FROM facts').fetchone()[0] == n1
+    assert db.execute('SELECT count(*) FROM contacts').fetchone()[0] == nc == 1
+    # a deep pass keeps the qualify facts and does not downgrade the status later
+    extract.extract_lead(db, 'L1', pass_='deep', client=FakeClient({'facts': [], 'contacts': [],
+                                                                       'website_check': out['website_check']}), today=TODAY)
+    assert db.execute("SELECT count(*) FROM facts WHERE pass='qualify'").fetchone()[0] == n1
+    extract.extract_lead(db, 'L1', client=FakeClient(out), today=TODAY)
+    assert db.execute("SELECT research_status FROM leads").fetchone()[0] == 'deep_done'
+
+
+def test_exclusion_set_and_cleared(db):
+    seed(db)
+    add_page(db, 'L1', 'about', 'https://muster.de/ueber', ['Wir sind Ihr Makler für Verkauf und Vermietung von Eigentumswohnungen.'])
+    db.commit()
+    prep = extract.prepare(db, 'L1', today=TODAY)
+    a = ref_of(prep, 'about')
+    out = {'facts': [], 'contacts': [], 'website_check': dict(
+        services='broker_only', ref=f'{a}:b0', quote='Makler für Verkauf und Vermietung', caretaker_firm=False,
+        caretaker_role=None, caretaker_ref=None, caretaker_quote=None)}
+    extract.extract_lead(db, 'L1', client=FakeClient(out), today=TODAY)
+    lead = core.rows(db, 'SELECT * FROM leads')[0]
+    assert lead['excluded'] == 'broker_only'
+    assert 'Makler für Verkauf und Vermietung' in lead['exclusion_evidence'] and 'muster.de/ueber' in lead['exclusion_evidence']
+    # re-run where the model finds WEG management: the website exclusion is lifted
+    extract.extract_lead(db, 'L1', client=FakeClient(model_output(prep)), today=TODAY)
+    assert core.rows(db, 'SELECT excluded FROM leads')[0]['excluded'] is None
+
+
+def test_caretaker_flag(db):
+    add_lead(db, caretaker='flag')
+    add_page(db, 'L1', 'services', 'https://h.de/l', ['Hausmeisterservice: Wir übernehmen auch die Hausverwaltung kleiner Wohnanlagen.'])
+    db.commit()
+    out = {'facts': [], 'contacts': [], 'website_check': dict(
+        services='residential_management', ref=None, quote=None, caretaker_firm=True, caretaker_role='manages',
+        caretaker_ref='p1:b0', caretaker_quote='Wir übernehmen auch die Hausverwaltung kleiner Wohnanlagen')}
+    extract.extract_lead(db, 'L1', client=FakeClient(out), today=TODAY)
+    assert core.rows(db, 'SELECT caretaker_check FROM leads')[0]['caretaker_check'] == 'manages'
+
+
+def test_lead_without_pages_marked_done_without_call(db):
+    add_lead(db)
+    db.commit()
+    client = FakeClient({})
+    extract.extract_lead(db, 'L1', client=client, today=TODAY)
+    assert client.calls == []
+    assert core.rows(db, 'SELECT research_status FROM leads')[0]['research_status'] == 'qualify_done'
+
+
+def test_extract_many_and_errors(db):
+    seed(db, 'L1')
+    seed(db, 'L2')
+
+    class Flaky(FakeClient):
+        def create(self, **body):
+            if 'Muster' in body['input'] and len(self.calls) == 0:
+                self.calls.append(body)
+                raise RuntimeError('boom')
+            return super().create(**body)
+
+    prep = extract.prepare(db, 'L1', today=TODAY)
+    res = extract.extract_many(db, ['L1', 'L2', 'nope'], workers=1, client=Flaky(model_output(prep)), today=TODAY)
+    assert sum('error' in r for r in res) == 2                      # one call failed + unknown lead
+    assert sum(r.get('facts_found', 0) == 5 for r in res) == 1
+
+
+def test_batch_roundtrip(db, tmp_path, monkeypatch):
+    monkeypatch.setattr(extract, 'BATCH_DIR', tmp_path / 'batches')
+    seed(db)
+    path = extract.build_batch_requests(db, ['L1'])
+    req = json.loads(path.read_text().splitlines()[0])
+    assert req['url'] == '/v1/responses' and req['custom_id'] == 'L1|qualify'
+    assert req['body']['text']['format']['type'] == 'json_schema'
+    prep = extract.prepare(db, 'L1', today=TODAY)
+    body = {'status': 'completed', 'model': 'm', 'usage': {'input_tokens': 900, 'output_tokens': 100},
+            'output': [{'type': 'reasoning'}, {'type': 'message', 'content': [
+                {'type': 'output_text', 'text': json.dumps(model_output(prep))}]}]}
+    res_path = tmp_path / 'out.jsonl'
+    res_path.write_text(json.dumps({'custom_id': 'L1|qualify', 'response': {'status_code': 200, 'body': body},
+                                    'error': None}) + '\n')
+    res = extract.ingest_batch_results(db, res_path, today=TODAY)
+    assert res[0]['facts_found'] == 5
+    assert core.rows(db, 'SELECT step FROM usage')[0]['step'] == 'extract_qualify_batch'

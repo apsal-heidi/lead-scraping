@@ -1,0 +1,176 @@
+"""Pipeline orchestrator: runs the stages in PLAN order, resumable per lead.
+
+    python -m lead_scraper.pipeline discover hamburg
+    python -m lead_scraper.pipeline directories hamburg
+    python -m lead_scraper.pipeline qualify --batch hamburg [--limit N] [--workers 8]
+    python -m lead_scraper.pipeline deep --batch hamburg [--limit N]
+    python -m lead_scraper.pipeline score --batch hamburg
+    python -m lead_scraper.pipeline reviews --batch hamburg --test-leads 40 --max-requests 60 [--dry-run]
+    python -m lead_scraper.pipeline export --batch hamburg
+    python -m lead_scraper.pipeline report --batch hamburg
+
+Every step only touches leads that still need it (research_status), so an interrupted run
+continues where it stopped.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from lead_scraper import core
+
+PRIORITY_KPIS = (5, 7, 8)
+
+
+def _leads(db, batch, status=None, limit=None, with_website=None):
+    sql = 'SELECT * FROM leads WHERE excluded IS NULL AND batch=?'
+    args = [batch]
+    if status:
+        sql += ' AND research_status=?'
+        args.append(status)
+    if with_website is True:
+        sql += " AND website IS NOT NULL AND website!=''"
+    elif with_website is False:
+        sql += " AND (website IS NULL OR website='')"
+    sql += ' ORDER BY id'
+    if limit:
+        sql += f' LIMIT {int(limit)}'
+    return core.rows(db, sql, args)
+
+
+def step_discover(db, city, toy=False):
+    from lead_scraper import discovery
+    return discovery.main([city] + (['--toy'] if toy else []))
+
+
+def step_directories(db, city, full=False):
+    from lead_scraper import directories
+    return directories.main([city, '--match'] + (['--full'] if full else []))
+
+
+def step_qualify(db, batch, limit=None, workers=8):
+    """Qualify pass (PLAN 5.1 steps 1-6) for leads not yet qualified."""
+    from lead_scraper import crawl, extract, search
+    todo = _leads(db, batch, status='not_started', limit=limit)
+    # step 1: find a website for leads without one
+    for lead in [l for l in todo if not l['website']]:
+        results = search.find_website(db, lead)
+        site = search.best_website(results)
+        if site:
+            db.execute('UPDATE leads SET website=? WHERE id=?', (site, lead['id']))
+            db.commit()
+        elif results:
+            crawl.fetch_urls(db, lead, [r['url'] for r in results[:4]], kind='search')
+    todo = _leads(db, batch, status='not_started', limit=limit)
+    # step 2: crawl own sites
+    crawl.crawl_many(db, [l for l in todo if l['website']], workers=workers)
+    # steps 3-6: extract + checks + non-target check + associations
+    ids = [l['id'] for l in todo if core.rows(db, 'SELECT 1 FROM pages WHERE lead_id=? LIMIT 1', (l['id'],))]
+    extract.extract_many(db, ids, workers=max(1, workers // 2))
+    return {'qualify_candidates': len(todo), 'extracted': len(ids)}
+
+
+def missing_kpis(db, lead_id):
+    found = {r['kpi'] for r in core.rows(db, "SELECT kpi FROM facts WHERE lead_id=? AND status='found'", (lead_id,))}
+    miss = [k for k in PRIORITY_KPIS if k not in found]
+    bm = core.rows(db, "SELECT 1 FROM contacts WHERE lead_id=? AND role='building_manager' AND status='found' LIMIT 1", (lead_id,))
+    if not bm:
+        miss.append(4)
+    return miss
+
+
+def step_deep(db, batch, limit=None, workers=8):
+    """Deep pass (PLAN 5.1 step 7) for qualified, non-excluded leads, in batch order."""
+    from lead_scraper import crawl, extract, search
+    todo = _leads(db, batch, status='qualify_done', limit=limit)
+    done = 0
+    for lead in todo:
+        miss = missing_kpis(db, lead['id'])
+        if miss:
+            urls = search.gap_urls(db, lead, miss)
+            urls = [u['url'] if isinstance(u, dict) else u for u in urls]
+            before = {r['id'] for r in core.rows(db, 'SELECT id FROM pages WHERE lead_id=?', (lead['id'],))}
+            if urls:
+                crawl.fetch_urls(db, lead, urls, kind='search')
+            new = [r['id'] for r in core.rows(db, 'SELECT id FROM pages WHERE lead_id=?', (lead['id'],)) if r['id'] not in before]
+            if new:
+                extract.extract_lead(db, lead['id'], page_ids=new, pass_='deep')
+        db.execute("UPDATE leads SET research_status='deep_done' WHERE id=?", (lead['id'],))
+        db.commit()
+        done += 1
+    return {'deep_done': done}
+
+
+def step_score(db, batch):
+    from lead_scraper import score
+    return score.score_all(db, batch=batch)  # writes Fit, Access, tier, gaps and call notes
+
+
+def step_reviews(db, batch, n, max_requests, dry_run=False):
+    from lead_scraper import export, reviews
+    test = export.select_test_leads(db, batch, n=n)
+    leads = [core.rows(db, 'SELECT * FROM leads WHERE id=?', (lid,))[0] for lid in test]
+    return reviews.fetch_reviews(db, leads, max_requests=max_requests, dry_run=dry_run)
+
+
+def step_export(db, batch):
+    from lead_scraper import export
+    return export.export_batch(db, batch)
+
+
+def step_report(db, batch):
+    q = lambda sql, a=(): core.rows(db, sql, a)
+    rep = {
+        'leads': q('SELECT count(*) n FROM leads WHERE batch=?', (batch,))[0]['n'],
+        'excluded': {r['reason']: r['n'] for r in q("SELECT CASE WHEN excluded LIKE 'duplicate%' THEN 'duplicate' ELSE excluded END reason, count(*) n FROM leads WHERE batch=? AND excluded IS NOT NULL GROUP BY 1", (batch,))},
+        'research_status': {r['research_status']: r['n'] for r in q("SELECT research_status, count(*) n FROM leads WHERE batch=? AND excluded IS NULL GROUP BY 1", (batch,))},
+        'tiers': {r['tier']: r['n'] for r in q("SELECT s.tier, count(*) n FROM scores s JOIN leads l ON l.id=s.lead_id WHERE l.batch=? AND l.excluded IS NULL GROUP BY 1", (batch,))},
+        'facts_found_by_kpi': {r['kpi']: r['n'] for r in q("SELECT f.kpi, count(DISTINCT f.lead_id) n FROM facts f JOIN leads l ON l.id=f.lead_id WHERE l.batch=? AND f.status='found' GROUP BY 1", (batch,))},
+        'facts_rejected': q("SELECT count(*) n FROM facts f JOIN leads l ON l.id=f.lead_id WHERE l.batch=? AND f.status='rejected'", (batch,))[0]['n'],
+        'leads_with_building_manager': q("SELECT count(DISTINCT c.lead_id) n FROM contacts c JOIN leads l ON l.id=c.lead_id WHERE l.batch=? AND c.role='building_manager'", (batch,))[0]['n'],
+        'leads_with_personal_number': q("SELECT count(DISTINCT c.lead_id) n FROM contacts c JOIN leads l ON l.id=c.lead_id WHERE l.batch=? AND c.phone IS NOT NULL AND c.phone!=''", (batch,))[0]['n'],
+        'usage_by_step': q('SELECT step, model, count(*) calls, sum(input_tokens) inp, sum(output_tokens) out FROM usage GROUP BY step, model'),
+    }
+    out = core.DATA / 'reports' / f'pipeline-{batch}.json'
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(rep, ensure_ascii=False, indent=2))
+    return rep
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog='lead_scraper.pipeline')
+    p.add_argument('step', choices=['discover', 'directories', 'qualify', 'deep', 'score', 'reviews', 'export', 'report'])
+    p.add_argument('city', nargs='?')
+    p.add_argument('--batch', default='hamburg')
+    p.add_argument('--limit', type=int)
+    p.add_argument('--workers', type=int, default=8)
+    p.add_argument('--test-leads', type=int, default=40)
+    p.add_argument('--max-requests', type=int, default=60)
+    p.add_argument('--dry-run', action='store_true')
+    p.add_argument('--toy', action='store_true', help='discover: small bbox to validate the code')
+    p.add_argument('--full', action='store_true', help='directories: complete member lists')
+    a = p.parse_args(argv)
+    db = core.connect()
+    if a.step == 'discover':
+        r = step_discover(db, a.city or 'hamburg', a.toy)
+    elif a.step == 'directories':
+        r = step_directories(db, a.city or 'hamburg', a.full)
+    elif a.step == 'qualify':
+        r = step_qualify(db, a.batch, a.limit, a.workers)
+    elif a.step == 'deep':
+        r = step_deep(db, a.batch, a.limit, a.workers)
+    elif a.step == 'score':
+        r = step_score(db, a.batch)
+    elif a.step == 'reviews':
+        r = step_reviews(db, a.batch, a.test_leads, a.max_requests, a.dry_run)
+    elif a.step == 'export':
+        r = step_export(db, a.batch)
+    else:
+        r = step_report(db, a.batch)
+    print(json.dumps(r, ensure_ascii=False, indent=2, default=str) if not isinstance(r, int) else r)
+
+
+if __name__ == '__main__':
+    sys.exit(main())

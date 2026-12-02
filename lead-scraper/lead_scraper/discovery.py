@@ -1,0 +1,659 @@
+"""Stage 1 discovery (PLAN 4.1-4.5): Overture Places -> relevance filter -> leads -> dedup -> exclusion.
+
+    python -m lead_scraper.discovery hamburg [--toy] [--refresh]
+
+`--toy` uses a small bbox (one district) so the code can be validated on a few dozen rows.
+Everything here is plain code on Overture data: no model calls, no hand-entered facts.
+Downloaded Overture data is treated as untrusted (only parsed, never executed).
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import random
+import re
+import sys
+import time
+import unicodedata
+from dataclasses import dataclass, field
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from lead_scraper import core
+
+RELEASE = '2026-11-18.0'
+S3_PLACES = f's3://overturemaps-us-west-2/release/{RELEASE}/theme=places/type=place/*'
+OVERTURE_DIR = core.DATA / 'overture'
+REPORT_DIR = core.DATA / 'reports'
+
+
+# ---------------------------------------------------------------- city config
+@dataclass(frozen=True)
+class City:
+    key: str
+    name: str
+    state: str
+    bbox: tuple[float, float, float, float]          # lon_min, lat_min, lon_max, lat_max
+    postcode_ranges: tuple[tuple[int, int], ...]
+    region: str = ''                                  # ISO 3166-2 code used by Overture addresses
+    districts: tuple[str, ...] = ()                   # localities that count as the city
+    toy_bbox: tuple[float, float, float, float] | None = None
+    wave: str = 'pilot'
+
+
+HAMBURG_DISTRICTS = (
+    # Bezirke
+    'Hamburg-Mitte', 'Altona', 'Eimsbüttel', 'Hamburg-Nord', 'Wandsbek', 'Bergedorf', 'Harburg',
+    # Stadtteile
+    'Hamburg-Altstadt', 'HafenCity', 'Überseequartier', 'Neustadt', 'St. Pauli', 'St. Georg', 'Hammerbrook',
+    'Borgfelde', 'Hamm', 'Horn', 'Billstedt', 'Billbrook', 'Rothenburgsort', 'Veddel', 'Wilhelmsburg',
+    'Kleiner Grasbrook', 'Steinwerder', 'Waltershof', 'Finkenwerder', 'Neuwerk', 'Altona-Altstadt',
+    'Sternschanze', 'Altona-Nord', 'Ottensen', 'Bahrenfeld', 'Groß Flottbek', 'Othmarschen', 'Lurup',
+    'Osdorf', 'Nienstedten', 'Blankenese', 'Iserbrook', 'Sülldorf', 'Rissen', 'Rotherbaum',
+    'Harvestehude', 'Hoheluft-West', 'Lokstedt', 'Niendorf', 'Schnelsen', 'Eidelstedt', 'Stellingen',
+    'Hoheluft-Ost', 'Eppendorf', 'Groß Borstel', 'Alsterdorf', 'Winterhude', 'Uhlenhorst', 'Hohenfelde',
+    'Barmbek-Süd', 'Dulsberg', 'Barmbek-Nord', 'Ohlsdorf', 'Fuhlsbüttel', 'Langenhorn', 'Eilbek',
+    'Marienthal', 'Jenfeld', 'Tonndorf', 'Farmsen-Berne', 'Bramfeld', 'Steilshoop', 'Wellingsbüttel',
+    'Sasel', 'Poppenbüttel', 'Hummelsbüttel', 'Lemsahl-Mellingstedt', 'Duvenstedt', 'Wohldorf-Ohlstedt',
+    'Bergstedt', 'Volksdorf', 'Rahlstedt', 'Lohbrügge', 'Curslack', 'Altengamme', 'Neuengamme',
+    'Kirchwerder', 'Ochsenwerder', 'Reitbrook', 'Allermöhe', 'Billwerder', 'Moorfleet', 'Tatenberg',
+    'Spadenland', 'Neuallermöhe', 'Neuland', 'Gut Moor', 'Wilstorf', 'Rönneburg', 'Langenbek',
+    'Sinstorf', 'Marmstorf', 'Eißendorf', 'Heimfeld', 'Moorburg', 'Altenwerder', 'Hausbruch',
+    'Neugraben-Fischbek', 'Francop', 'Neuenfelde', 'Cranz',
+)
+
+CITIES = {
+    'hamburg': City(
+        key='hamburg', name='Hamburg', state='Hamburg', region='DE-HH',
+        bbox=(9.73, 53.39, 10.33, 53.74),
+        # 21150-21999 and 22800+ are Niedersachsen / Schleswig-Holstein; 27499 = Neuwerk.
+        postcode_ranges=((20000, 21149), (22000, 22799), (27499, 27499)),
+        districts=HAMBURG_DISTRICTS,
+        toy_bbox=(9.90, 53.54, 9.96, 53.57),           # Altona
+    ),
+}
+
+
+# ---------------------------------------------------------------- 1. Overture extract
+def overture_path(city: City, toy: bool = False) -> Path:
+    return OVERTURE_DIR / f'{city.key}{"-toy" if toy else ""}.parquet'
+
+
+def fetch_overture(city: City, toy: bool = False, refresh: bool = False) -> Path:
+    """Copy the Overture places inside the bbox to a local Parquet file (cached)."""
+    out = overture_path(city, toy)
+    if out.exists() and not refresh:
+        return out
+    import duckdb
+    x0, y0, x1, y1 = city.toy_bbox if toy else city.bbox
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_suffix('.tmp.parquet')
+    c = duckdb.connect()
+    c.execute("INSTALL httpfs; LOAD httpfs; SET s3_region='us-west-2';")
+    c.execute(f"""COPY (
+        SELECT * EXCLUDE (geometry)
+        FROM read_parquet('{S3_PLACES}', hive_partitioning=1)
+        WHERE bbox.xmin >= {float(x0)} AND bbox.xmax <= {float(x1)}
+          AND bbox.ymin >= {float(y0)} AND bbox.ymax <= {float(y1)}
+    ) TO '{tmp}' (FORMAT parquet)""")
+    tmp.replace(out)
+    return out
+
+
+def load_records(path: Path) -> list[dict]:
+    import duckdb
+    c = duckdb.connect()
+    cur = c.execute('SELECT * FROM read_parquet(?)', [str(path)])
+    cols = [d[0] for d in cur.description]
+    return [dict(zip(cols, r)) for r in cur.fetchall()]
+
+
+# ---------------------------------------------------------------- text helpers
+def fold(s: str | None) -> str:
+    """Lower-case, NFKC, umlauts transliterated, single spaces."""
+    s = core.norm(s).lower()
+    for a, b in (('ä', 'ae'), ('ö', 'oe'), ('ü', 'ue'), ('ß', 'ss')):
+        s = s.replace(a, b)
+    s = unicodedata.normalize('NFKD', s)
+    return ''.join(ch for ch in s if not unicodedata.combining(ch))
+
+
+def _rx(*parts: str) -> re.Pattern:
+    return re.compile('|'.join(parts))
+
+
+# Names are matched after fold(): umlauts are ae/oe/ue, ß is ss.
+MGMT_NAME_RX = _rx(  # relevance by name (PLAN 4.2)
+    r'(haus|immobilien|weg|miet|grundstuecks|grundbesitz|objekt|liegenschafts|wohnungs|wohnungseigentums|zinshaus)[\s\-]?verwalt',
+    r'hausverwalter',
+    r'(haus|immobilien|objekt)[\s\-]?bewirtschaftung',
+    r'immobilien[\s\-]?management', r'property[\s\-]?management', r'real estate management',
+    r'wohnungsbau', r'wohnungsunternehmen', r'wohnungsgesellschaft', r'wohnungswirtschaft',
+    r'(wohn\w*|bau|siedlungs)genossenschaft', r'genossenschaft\w*\b.*\bwohn', r'\bbauverein\b',
+)
+MGMT_TERM_RX = _rx(r'verwalt', r'management', r'bewirtschaftung', r'property', r'wohnungsbau',
+                   r'genossenschaft', r'wohnungsunternehmen', r'wohnungsgesellschaft')
+RESIDENTIAL_RX = _rx(r'wohn', r'residential', r'hausverwalt', r'\bweg\b', r'miet', r'privat')
+BROKER_RX = _rx(r'makler', r'immobilienvermittlung', r'real estate agent',
+                # pure brokerage franchises (name alone is clear)
+                r'engel\s*&\s*voelkers', r'von poll', r're/?max\b', r'century\s?21', r'dahler',
+                r'mcmakler', r'homeday')
+METERING_BRAND_RX = re.compile(
+    r'\b(ista|techem|brunata|metrona|minol|kalo|kalorimeta|qundis|engelmann|zenner|sontex)\b')
+METERING_TERM_RX = _rx(r'messdienst', r'waermemess', r'heizkostenabrechn', r'heizkostenverteil',
+                       r'ablesedienst')
+CLEANING_RX = _rx(r'reinigung', r'cleaning', r'putzservice', r'putzdienst')
+COMMERCIAL_RX = _rx(r'gewerbeimmobilien', r'bueroimmobilien', r'buerof?laechen', r'logistikimmobilien',
+                    r'einzelhandelsimmobilien', r'\bretail\b', r'commercial', r'\boffice\b')
+CARETAKER_RX = _rx(r'hausmeister', r'hauswart')
+
+TARGET_CATEGORIES = {'property_management', 'housing_cooperative', 'real_estate_agent',
+                     'real_estate_service', 'home_developer'}
+# Hierarchy: 'real_estate_service' is the parent of every real-estate leaf (also surveying,
+# escrow, commercial_real_estate ...), so in the hierarchy only the specific leaves count.
+TARGET_HIERARCHY = TARGET_CATEGORIES - {'real_estate_service'}
+
+OWNED_REASONS = {'broker', 'metering_competitor', 'cleaning', 'commercial_only', 'closed'}
+
+
+# ---------------------------------------------------------------- 2. relevance + city filter
+def relevance(rec: dict) -> str | None:
+    """'category' | 'name' | None (PLAN 4.2)."""
+    tax = rec.get('taxonomy') or {}
+    if tax.get('primary') in TARGET_CATEGORIES:
+        return 'category'
+    if set(tax.get('alternates') or ()) & TARGET_CATEGORIES:
+        return 'category'
+    if set(tax.get('hierarchy') or ()) & TARGET_HIERARCHY:
+        return 'category'
+    name = fold((rec.get('names') or {}).get('primary'))
+    if name and MGMT_NAME_RX.search(name):
+        return 'name'
+    return None
+
+
+def _loc_key(s: str | None) -> str:
+    s = fold(s).replace('sankt ', 'st. ')
+    return re.sub(r'[^a-z0-9]', '', s)
+
+
+def first_address(rec: dict) -> dict:
+    a = rec.get('addresses') or []
+    return a[0] if a and a[0] else {}
+
+
+def in_city(rec: dict, city: City) -> bool:
+    """German address in the city: locality is the city / one of its districts, postcode in range."""
+    a = first_address(rec)
+    if (a.get('country') or '').upper() != 'DE':
+        return False
+    loc = _loc_key(a.get('locality'))
+    cname = _loc_key(city.name)
+    pc = (a.get('postcode') or '').strip()
+    pc_ok = None
+    if re.fullmatch(r'\d{5}', pc):
+        n = int(pc)
+        pc_ok = any(lo <= n <= hi for lo, hi in city.postcode_ranges)
+    if pc_ok is False:
+        return False
+    loc_is_city = bool(loc) and (loc.startswith(cname) or loc in {_loc_key(d) for d in city.districts})
+    if loc_is_city:
+        return True
+    if not loc and pc_ok:  # no locality: trust a valid postcode only with the state code
+        return (a.get('region') or '').upper() in {city.region, ''}
+    return False
+
+
+# ---------------------------------------------------------------- websites / domains
+SOCIAL_HOSTS = {  # not a company website: website left empty, URL kept in raw_json
+    'facebook.com', 'fb.com', 'fb.me', 'instagram.com', 'linkedin.com', 'xing.com', 'twitter.com',
+    'x.com', 'youtube.com', 'tiktok.com', 'google.com', 'google.de', 'goo.gl', 'g.page', 'yelp.de',
+    'yelp.com', 'immobilienscout24.de', 'is24.de', 'immowelt.de', 'immonet.de', 'kleinanzeigen.de',
+    'ebay-kleinanzeigen.de', 'gelbeseiten.de', 'dasoertliche.de', '11880.com', 'meinestadt.de',
+    'golocal.de', 'wa.me', 'linktr.ee', 't.me', 'tripadvisor.de', 'tripadvisor.com', 'pinterest.com',
+    # directories / generated listing pages (often one subdomain per listing) and city portals
+    'placestars.com', 'eatbu.com', 'eze.network', 'cylex.de', 'cylex-branchenbuch.de', 'firmania.de',
+    'werkenntdenbesten.de', 'stadtbranchenbuch.com', 'branchenbuch.de', 'yellowmap.de', 'hotfrog.de',
+    'hamburg.de', 'berlin.de',
+}
+SHARED_HOSTS = {  # real site, but the registrable domain is shared: never matched in dedup
+    'jimdo.com', 'jimdosite.com', 'jimdofree.com', 'wix.com', 'wixsite.com', 'business.site',
+    'wordpress.com', 'blogspot.com', 't-online.de', 'gmx.de', 'gmx.net', 'web.de', 'webnode.de',
+    'webnode.com', 'site123.me', 'weebly.com', 'strikingly.com', 'squarespace.com', 'beepworld.de',
+    'npage.de', 'de.tl', 'carrd.co', 'godaddysites.com', 'webador.de', 'hpage.com', 'tumblr.com',
+    'ionos.de', 'one.com', 'mozellosite.com', 'page.link',
+}
+FREEMAIL = {
+    'gmx.de', 'gmx.net', 'gmx.at', 'web.de', 't-online.de', 'gmail.com', 'googlemail.com', 'yahoo.de',
+    'yahoo.com', 'hotmail.de', 'hotmail.com', 'outlook.de', 'outlook.com', 'live.de', 'icloud.com',
+    'me.com', 'aol.com', 'aol.de', 'freenet.de', 'arcor.de', 'posteo.de', 'mail.de', 'online.de',
+    'email.de', 'kabelmail.de', 'vodafone.de', 'versanet.de', 'alice.de', 'hamburg.de', '1und1.de',
+    'ewetel.net', 'htp-tel.de', 'wtnet.de', 'mailbox.org', 'protonmail.com', 'proton.me', 'msn.com',
+}
+PLATFORMS = SOCIAL_HOSTS | SHARED_HOSTS
+
+_tld = None
+
+
+def registrable(host_or_url: str | None) -> str:
+    global _tld
+    h = core.domain(host_or_url)
+    if not h:
+        return ''
+    if _tld is None:
+        import tldextract
+        _tld = tldextract.TLDExtract(suffix_list_urls=(), cache_dir=None)  # bundled PSL, no network
+    ext = _tld(h)
+    return (getattr(ext, 'top_domain_under_public_suffix', None) or ext.registered_domain or h).lower()
+
+
+def normalise_website(url: str | None) -> str | None:
+    """scheme://host, lower-case; None for empty or social/portal URLs."""
+    u = (url or '').strip()
+    if not u:
+        return None
+    if re.match(r'^(mailto|tel|javascript|data):', u, re.I):
+        return None
+    if '://' not in u:
+        u = 'https://' + u
+    try:
+        parts = urlsplit(u)
+        host = (parts.hostname or '').rstrip('.')
+    except ValueError:
+        return None
+    scheme = parts.scheme.lower()
+    if scheme not in ('http', 'https') or parts.username or '.' not in host:
+        return None
+    if registrable(host) in SOCIAL_HOSTS:
+        return None
+    return f'{scheme}://{host}'
+
+
+def pick_website(websites) -> str | None:
+    for w in websites or ():
+        n = normalise_website(w)
+        if n:
+            return n
+    return None
+
+
+def domain_keys(website: str | None, email: str | None) -> set[str]:
+    """Registrable domains usable for dedup (platform hosts and freemail never count)."""
+    keys = set()
+    if website:
+        d = registrable(website)
+        if d and d not in PLATFORMS:
+            keys.add(d)
+    if email and '@' in email:
+        d = registrable(email.rsplit('@', 1)[1].strip().lower())
+        if d and d not in PLATFORMS and d not in FREEMAIL:
+            keys.add(d)
+    return keys
+
+
+# ---------------------------------------------------------------- 3. Overture record -> lead
+def to_lead(rec: dict, city: City, batch: str) -> dict:
+    a = first_address(rec)
+    bb = rec.get('bbox') or {}
+    lat = (bb['ymin'] + bb['ymax']) / 2 if bb.get('ymin') is not None else None
+    lon = (bb['xmin'] + bb['xmax']) / 2 if bb.get('xmin') is not None else None
+    tax = rec.get('taxonomy') or {}
+    phones = [p for p in (rec.get('phones') or []) if p]
+    emails = [e.strip().lower() for e in (rec.get('emails') or []) if e and '@' in e]
+    oid = rec['id']
+    return {
+        'id': core.ident('overture', oid),
+        'name': core.norm((rec.get('names') or {}).get('primary')),
+        'street': core.norm(a.get('freeform')) or None,
+        'postcode': (a.get('postcode') or '').strip() or None,
+        'city': city.name,
+        'state': city.state,
+        'website': pick_website(rec.get('websites')),
+        'main_phone': phones[0] if phones else None,
+        'general_email': emails[0] if emails else None,
+        'lat': lat, 'lon': lon,
+        'category': tax.get('primary') or rec.get('basic_category'),
+        'source': 'overture',
+        'source_ids': core.jdump([{'source': 'overture', 'id': oid, 'release': RELEASE}]),
+        'raw_json': json.dumps(rec, ensure_ascii=False, default=str, sort_keys=True),
+        'wave': city.wave, 'batch': batch,
+    }
+
+
+LEAD_COLS = ('id', 'name', 'street', 'postcode', 'city', 'state', 'website', 'main_phone', 'general_email',
+             'lat', 'lon', 'category', 'source', 'source_ids', 'raw_json', 'wave', 'batch')
+
+
+def upsert_leads(db, leads: list[dict]) -> tuple[int, int]:
+    """Insert or refresh base fields; never touches research fields. Returns (inserted, updated)."""
+    existing = {r['id'] for r in core.rows(db, 'SELECT id FROM leads WHERE source = ?', ('overture',))}
+    cols = LEAD_COLS + ('updated_at',)
+    sets = ', '.join(f'{c} = excluded.{c}' for c in cols if c != 'id')
+    sql = (f'INSERT INTO leads ({", ".join(cols)}) VALUES ({", ".join("?" * len(cols))}) '
+           f'ON CONFLICT(id) DO UPDATE SET {sets}')
+    ts = core.now()
+    db.executemany(sql, [tuple(l[c] for c in LEAD_COLS) + (ts,) for l in leads])
+    db.commit()
+    ins = sum(1 for l in leads if l['id'] not in existing)
+    return ins, len(leads) - ins
+
+
+# ---------------------------------------------------------------- 5. exclusion keyword rule
+def classify(name: str | None, category: str | None = None, operating_status: str | None = None) -> tuple[str | None, bool]:
+    """(exclusion reason or None, caretaker flag). Conservative: only when the name is clear."""
+    n = fold(name)
+    caretaker = bool(CARETAKER_RX.search(n))
+    mgmt = bool(MGMT_TERM_RX.search(n))
+    if operating_status and operating_status != 'open':
+        return 'closed', caretaker
+    if METERING_TERM_RX.search(n) or (METERING_BRAND_RX.search(n) and not mgmt):
+        return 'metering_competitor', caretaker
+    if CLEANING_RX.search(n) and not mgmt and not caretaker:
+        return 'cleaning', caretaker
+    if COMMERCIAL_RX.search(n) and not RESIDENTIAL_RX.search(n) and not mgmt:
+        return 'commercial_only', caretaker
+    if BROKER_RX.search(n) and not mgmt:
+        return 'broker', caretaker
+    return None, caretaker
+
+
+def _operating_status(row: dict) -> str | None:
+    try:
+        return json.loads(row.get('raw_json') or '{}').get('operating_status')
+    except (ValueError, AttributeError):
+        return None
+
+
+# ---------------------------------------------------------------- 4. dedup
+LEGAL_TOKENS = {'gmbh', 'mbh', 'co', 'kg', 'ag', 'ug', 'eg', 'ek', 'e', 'k', 'v', 'ev', 'ohg', 'gbr', 'kgaa',
+                'se', 'partg', 'mbb', 'haftungsbeschraenkt', 'inh', 'inhaber', 'und', 'gesellschaft', 'ges'}
+GENERIC_TOKENS = LEGAL_TOKENS | {
+    'hausverwaltung', 'hausverwaltungen', 'immobilien', 'immobilienverwaltung', 'verwaltung', 'verwaltungs',
+    'verwaltungsgesellschaft', 'hamburg', 'hamburger', 'management', 'property', 'service', 'services',
+    'the', 'der', 'die', 'das', 'fuer', 'von', 'real', 'estate', 'weg', 'makler', 'immobilienmakler',
+    'gruppe', 'group', 'holding', 'consulting', 'partner', 'wohnungsbau', 'wohnungsbaugesellschaft',
+    'wohnungsbaugenossenschaft', 'baugenossenschaft', 'genossenschaft', 'grundstuecksverwaltung',
+    'mietverwaltung', 'objektverwaltung', 'haus', 'grund', 'invest', 'immo', 'home', 'homes', 'wohnen',
+    'facility', 'projekt', 'projektentwicklung', 'bau', 'nord', 'sued', 'ost', 'west', 'deutschland',
+}
+
+
+def name_key(name: str | None) -> str:
+    toks = re.sub(r'[^a-z0-9]+', ' ', fold(name)).split()
+    return ' '.join(t for t in toks if t not in LEGAL_TOKENS)
+
+
+def name_stem(name: str | None) -> str | None:
+    for t in re.sub(r'[^a-z0-9]+', ' ', fold(name)).split():
+        if t not in GENERIC_TOKENS and len(t) >= 4 and not t.isdigit():
+            return t
+    return None
+
+
+def completeness(r: dict) -> int:
+    return sum(bool(r.get(k)) for k in ('website', 'main_phone', 'general_email', 'street', 'postcode')) \
+        + (1 if r.get('category') in TARGET_CATEGORIES else 0)
+
+
+@dataclass
+class DedupResult:
+    cluster: dict[str, str]                       # id -> representative id
+    blocked: list[dict] = field(default_factory=list)   # phone/name matches split by different domains
+    group_review: list[dict] = field(default_factory=list)
+
+
+def dedup(rows: list[dict], own_reason: dict[str, str | None] | None = None) -> DedupResult:
+    """Cluster rows by registrable domain -> phone key -> name key + postcode (PLAN 4.3.1).
+
+    Phone and name matches are not applied when both sides already carry different non-platform
+    domains (likely group vs subsidiary); those pairs are returned in `blocked`.
+    """
+    own_reason = own_reason or {}
+    by_id = {r['id']: r for r in rows}
+    ids = sorted(by_id)
+    parent = {i: i for i in ids}
+    doms = {i: domain_keys(by_id[i].get('website'), by_id[i].get('general_email')) for i in ids}
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    def union(a, b):
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            ra, rb = sorted((ra, rb))
+            parent[rb] = ra
+            doms[ra] |= doms[rb]
+
+    res = DedupResult(cluster={})
+
+    def link(groups: dict, why: str, guard: bool):
+        for members in groups.values():
+            for other in members[1:]:
+                a, b = find(members[0]), find(other)
+                if a == b:
+                    continue
+                if guard and doms[a] and doms[b] and not (doms[a] & doms[b]):
+                    res.blocked.append({'match': why, 'ids': [members[0], other],
+                                        'names': [by_id[members[0]]['name'], by_id[other]['name']],
+                                        'domains': [sorted(doms[a]), sorted(doms[b])]})
+                    continue
+                union(a, b)
+
+    def groups_by(keyf):
+        g: dict[str, list[str]] = {}
+        for i in ids:
+            for k in keyf(by_id[i]):
+                if k:
+                    g.setdefault(k, []).append(i)
+        return {k: v for k, v in g.items() if len(v) > 1}
+
+    link(groups_by(lambda r: domain_keys(r.get('website'), r.get('general_email'))), 'domain', guard=False)
+    link(groups_by(lambda r: [core.phone_key(r.get('main_phone'))]), 'phone', guard=True)
+    link(groups_by(lambda r: [f'{name_key(r["name"])}|{r["postcode"]}'] if r.get('postcode') and name_key(r['name']) else []),
+         'name_postcode', guard=True)
+
+    clusters: dict[str, list[str]] = {}
+    for i in ids:
+        clusters.setdefault(find(i), []).append(i)
+
+    def rank(i):
+        r = by_id[i]
+        conf = 0.0
+        try:
+            conf = float(json.loads(r.get('raw_json') or '{}').get('confidence') or 0)
+        except (ValueError, TypeError, AttributeError):
+            pass
+        return (own_reason.get(i) is None, not CARETAKER_RX.search(fold(r['name'])), completeness(r), conf)
+
+    for members in clusters.values():
+        rep = max(members, key=rank)        # members are id-sorted, so ties go to the smallest id
+        for m in members:
+            res.cluster[m] = rep
+
+    # Group vs subsidiary review: same name stem, different domains, different clusters.
+    stems: dict[str, dict[str, str]] = {}
+    for rep in {res.cluster[i] for i in ids}:
+        s = name_stem(by_id[rep]['name'])
+        if s and doms[find(rep)]:
+            stems.setdefault(s, {})[rep] = by_id[rep]['name']
+    for s, reps in sorted(stems.items()):
+        dsets = {frozenset(doms[find(r)]) for r in reps}
+        if len(reps) > 1 and len(dsets) > 1:
+            res.group_review.append({'stem': s, 'leads': [{'id': r, 'name': n, 'domains': sorted(doms[find(r)])}
+                                                          for r, n in sorted(reps.items())]})
+    return res
+
+
+def apply_cleanup(db, batch: str) -> dict:
+    """Run exclusion + dedup over every lead in the batch and write cluster_id / excluded / caretaker_check.
+
+    Only exclusion values this module owns (reason codes above, 'duplicate of ...', NULL) are
+    overwritten; reasons set by later stages (website check, other modules) are left alone.
+    """
+    rows = core.rows(db, 'SELECT * FROM leads WHERE batch = ?', (batch,))
+    own, care = {}, {}
+    for r in rows:
+        own[r['id']], care[r['id']] = classify(r['name'], r.get('category'), _operating_status(r))
+    res = dedup(rows, own)
+    updates = []
+    for r in rows:
+        i = r['id']
+        rep = res.cluster[i]
+        new_excl = own[i] if rep == i else f'duplicate of {rep}'
+        cur = r.get('excluded')
+        owned = cur is None or cur in OWNED_REASONS or cur.startswith('duplicate of ')
+        excl = new_excl if owned and not r.get('exclusion_evidence') else cur
+        cc = r.get('caretaker_check')
+        if care[i] and cc is None:
+            cc = 'flag'
+        elif not care[i] and cc == 'flag':
+            cc = None
+        updates.append((rep, excl, cc, core.now(), i))
+    db.executemany('UPDATE leads SET cluster_id=?, excluded=?, caretaker_check=?, updated_at=? WHERE id=?', updates)
+    db.commit()
+    return {'blocked': res.blocked, 'group_review': res.group_review,
+            'clusters': len(set(res.cluster.values())),
+            'multi_clusters': sum(1 for c in set(res.cluster.values())
+                                  if sum(1 for v in res.cluster.values() if v == c) > 1)}
+
+
+# ---------------------------------------------------------------- 7. hand-check sample
+def sample_for_review(db, n: int = 50, seed: int = 1, batch: str | None = None) -> list[dict]:
+    """n random kept + n random excluded rows (keyword exclusions first, topped up with duplicates)."""
+    where, args = ('WHERE batch = ?', (batch,)) if batch else ('', ())
+    rows = core.rows(db, f'SELECT id, name, category, excluded, caretaker_check, website, main_phone, '
+                         f'general_email, street, postcode, cluster_id FROM leads {where} ORDER BY id', args)
+    rnd = random.Random(seed)
+    kept = [r for r in rows if r['excluded'] is None]
+    rule = [r for r in rows if r['excluded'] and not r['excluded'].startswith('duplicate of ')]
+    dups = [r for r in rows if r['excluded'] and r['excluded'].startswith('duplicate of ')]
+    pick = lambda pool, k: rnd.sample(pool, min(k, len(pool)))
+    exc = pick(rule, n)
+    exc += pick(dups, n - len(exc))
+    out = [{'sample': 'kept', **r} for r in pick(kept, n)] + [{'sample': 'excluded', **r} for r in exc]
+    for r in out:
+        r['hand_label'] = ''
+    return out
+
+
+def write_csv(rows: list[dict], path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open('w', newline='', encoding='utf-8') as f:
+        if not rows:
+            return
+        w = csv.DictWriter(f, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+
+
+# ---------------------------------------------------------------- 6. pipeline + CLI
+def process(db, records: list[dict], city: City, batch: str) -> dict:
+    """Filter, upsert, clean up. Pure on the given records (no network); returns report dict."""
+    rel_counts = {'category': 0, 'name': 0}
+    leads, not_city_localities = [], {}
+    for rec in records:
+        why = relevance(rec)
+        if not why:
+            continue
+        rel_counts[why] += 1
+        if not in_city(rec, city):
+            loc = first_address(rec).get('locality') or '(none)'
+            not_city_localities[loc] = not_city_localities.get(loc, 0) + 1
+            continue
+        lead = to_lead(rec, city, batch)
+        if lead['name']:
+            leads.append(lead)
+    inserted, updated = upsert_leads(db, leads)
+    # drop Overture rows of this batch that no longer pass the filter (only if never researched)
+    keep_ids = {l['id'] for l in leads}
+    stale = [r['id'] for r in core.rows(db, "SELECT id FROM leads WHERE batch=? AND source='overture' "
+                                            "AND research_status='not_started'", (batch,)) if r['id'] not in keep_ids]
+    db.executemany('DELETE FROM leads WHERE id=?', [(i,) for i in stale])
+    db.commit()
+    clean = apply_cleanup(db, batch)
+
+    rows = core.rows(db, 'SELECT * FROM leads WHERE batch=?', (batch,))
+    kept = [r for r in rows if r['excluded'] is None]
+    by_reason: dict[str, int] = {}
+    for r in rows:
+        if r['excluded'] and not r['excluded'].startswith('duplicate of '):
+            by_reason[r['excluded']] = by_reason.get(r['excluded'], 0) + 1
+    share = lambda k: round(sum(1 for r in kept if r[k]) / len(kept), 3) if kept else 0.0
+    return {
+        'city': city.name, 'batch': batch, 'release': RELEASE,
+        'raw_rows_in_bbox': len(records),
+        'relevant': sum(rel_counts.values()), 'relevant_by': rel_counts,
+        'in_city': len(leads),
+        'not_in_city_top_localities': dict(sorted(not_city_localities.items(), key=lambda kv: -kv[1])[:15]),
+        'inserted': inserted, 'updated': updated, 'stale_removed': len(stale),
+        'rows_in_batch': len(rows),
+        'duplicates_merged': sum(1 for r in rows if (r['excluded'] or '').startswith('duplicate of ')),
+        'multi_row_clusters': clean['multi_clusters'],
+        'excluded_by_reason': dict(sorted(by_reason.items())),
+        'caretaker_flags': sum(1 for r in rows if r['caretaker_check'] == 'flag' and r['excluded'] is None),
+        'kept': len(kept),
+        'kept_share_website': share('website'), 'kept_share_phone': share('main_phone'),
+        'kept_share_email': share('general_email'),
+        'blocked_merges': clean['blocked'],
+        'group_subsidiary_review': clean['group_review'],
+    }
+
+
+def run(city_key: str, toy: bool = False, refresh: bool = False, db=None) -> dict:
+    city = CITIES[city_key]
+    tag = f'{city.key}{"-toy" if toy else ""}'
+    t0 = time.time()
+    path = fetch_overture(city, toy=toy, refresh=refresh)
+    records = load_records(path)
+    db = db or core.connect()
+    started = core.now()
+    rep = process(db, records, city, batch=tag)
+    rep['bbox'] = city.toy_bbox if toy else city.bbox
+    rep['parquet'] = str(path)
+    rep['seconds'] = round(time.time() - t0, 1)
+    REPORT_DIR.mkdir(parents=True, exist_ok=True)
+    (REPORT_DIR / f'discovery-{tag}.json').write_text(json.dumps(rep, ensure_ascii=False, indent=2))
+    write_csv(sample_for_review(db, n=50, seed=1, batch=tag), REPORT_DIR / f'hand-check-{tag}.csv')
+    db.execute('INSERT OR REPLACE INTO runs(id, step, started_at, finished_at, report_json) VALUES(?,?,?,?,?)',
+               (core.ident('discovery', tag, started), 'discovery', started, core.now(),
+                core.jdump({k: v for k, v in rep.items() if k not in ('blocked_merges', 'group_subsidiary_review')})))
+    db.commit()
+    return rep
+
+
+def summary(rep: dict) -> str:
+    pct = lambda x: f'{100 * x:.0f}%'
+    return '\n'.join([
+        f"discovery {rep['batch']} (Overture {rep['release']})",
+        f"  raw rows in bbox     {rep['raw_rows_in_bbox']}",
+        f"  relevant             {rep['relevant']}  (category {rep['relevant_by']['category']}, name only {rep['relevant_by']['name']})",
+        f"  in city              {rep['in_city']}",
+        f"  inserted / updated   {rep['inserted']} / {rep['updated']}  (stale removed {rep['stale_removed']})",
+        f"  duplicates merged    {rep['duplicates_merged']}  ({rep['multi_row_clusters']} multi-row clusters, "
+        f"{len(rep['blocked_merges'])} blocked merges, {len(rep['group_subsidiary_review'])} group/subsidiary stems)",
+        f"  excluded by reason   {rep['excluded_by_reason'] or '-'}",
+        f"  caretaker flags      {rep['caretaker_flags']}",
+        f"  kept leads           {rep['kept']}  (website {pct(rep['kept_share_website'])}, "
+        f"phone {pct(rep['kept_share_phone'])}, email {pct(rep['kept_share_email'])})",
+    ])
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description='Stage 1 discovery from Overture Places')
+    ap.add_argument('city', choices=sorted(CITIES))
+    ap.add_argument('--toy', action='store_true', help='small bbox (one district) to validate the code')
+    ap.add_argument('--refresh', action='store_true', help='re-download the Overture extract')
+    a = ap.parse_args(argv)
+    rep = run(a.city, toy=a.toy, refresh=a.refresh)
+    print(summary(rep))
+    tag = f'{a.city}{"-toy" if a.toy else ""}'
+    print(f'  report: {REPORT_DIR / f"discovery-{tag}.json"}\n  hand check: {REPORT_DIR / f"hand-check-{tag}.csv"}')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

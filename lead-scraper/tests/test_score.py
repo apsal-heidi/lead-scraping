@@ -1,0 +1,475 @@
+"""Offline tests for lead_scraper.score (PLAN 2.2, 2.4). Hand-built toy facts only."""
+import itertools
+import json
+from datetime import date
+
+import pytest
+
+from lead_scraper import core, score
+
+TODAY = date(2026, 12, 2)
+_ids = itertools.count()
+
+
+class Fx:
+    """Tiny builder for leads, pages, facts and contacts in a temp SQLite DB."""
+
+    def __init__(self, path):
+        self.db = core.connect(path)
+
+    def lead(self, lid='L1', name='Muster Hausverwaltung GmbH', main_phone='040 1234567',
+             general_email='info@muster-hv.de', research_status='qualify_done', batch='b1', **kw):
+        cols = dict(id=lid, name=name, main_phone=main_phone, general_email=general_email,
+                    research_status=research_status, batch=batch, postcode='22765', city='Hamburg',
+                    website='https://muster-hv.de', **kw)
+        self.db.execute(f"INSERT INTO leads({','.join(cols)}) VALUES({','.join('?' * len(cols))})",
+                        tuple(cols.values()))
+        return lid
+
+    def page(self, pid, lead='L1', kind='tenant', page_date=None, url=None):
+        self.db.execute('INSERT INTO pages(id, lead_id, url, kind, page_date, fetched_at) VALUES(?,?,?,?,?,?)',
+                        (pid, lead, url or f'https://muster-hv.de/{pid}', kind, page_date, '2026-11-20T10:00:00'))
+        return pid
+
+    def fact(self, kpi, value, lead='L1', status='found', page=None, block=None, historical=0,
+             evidence_date=None, url=None, quote='Zitat'):
+        fid = f'F{next(_ids)}'
+        self.db.execute('''INSERT INTO facts(id, lead_id, kpi, value_json, status, page_id, url, block_id, quote,
+                           evidence_date, historical, created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)''',
+                        (fid, lead, kpi, json.dumps(value), status, page, url or f'https://muster-hv.de/{fid}',
+                         block or f'b{fid}', quote, evidence_date, historical, '2026-11-20'))
+        return fid
+
+    def contact(self, person, role, lead='L1', mgmt_type=None, phone=None, phone_type=None,
+                responsibility=None, same_as_owner=0, page=None, status='found', role_text=None):
+        cid = f'C{next(_ids)}'
+        self.db.execute('''INSERT INTO contacts(id, lead_id, person, role, role_text, mgmt_type, responsibility,
+                           phone, phone_type, same_as_owner, page_id, url, status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+                        (cid, lead, person, role, role_text, mgmt_type, responsibility, phone, phone_type,
+                         same_as_owner, page, f'https://muster-hv.de/team#{cid}', status))
+        return cid
+
+    # shortcuts
+    def seg(self, s='WEG', lead='L1'):
+        return self.fact(2, {'segment': s}, lead=lead)
+
+    def meter(self, setup, **kw):
+        return self.fact(5, {'setup': setup, 'building_group': None}, **kw)
+
+    def contract(self, signal, d=None, provider=None, **kw):
+        return self.fact(7, {'signal': signal, 'date': d, 'provider': provider}, **kw)
+
+    def billing(self, b, provider=None, **kw):
+        return self.fact(8, {'billing': b, 'provider': provider}, **kw)
+
+    def units(self, n, qualifier='exact', scope='company', unit_type='residential', **kw):
+        return self.fact(1, {'number': n, 'qualifier': qualifier, 'unit_type': unit_type, 'scope': scope,
+                             'geography': None}, **kw)
+
+    def provider(self, p, **kw):
+        return self.fact(6, {'provider': p}, **kw)
+
+    def assoc(self, a, **kw):
+        return self.fact(10, {'association': a}, **kw)
+
+    def an(self, lid='L1', today=TODAY):
+        return score.analyse(self.db, lid, today)
+
+
+@pytest.fixture
+def fx(tmp_path):
+    f = Fx(tmp_path / 't.sqlite')
+    f.lead()
+    return f
+
+
+# ---------------------------------------------------------------- Fit rows
+@pytest.mark.parametrize('setup,pts,label', [
+    ('not_remote_readable', 35, 'Ablesung vor Ort +35'),
+    ('retrofit_planned', 20, 'Umrüstung geplant +20'),
+    ('remote_readable', 0, 'fernablesbar (bekannt) 0'),
+])
+def test_meter_points(fx, setup, pts, label):
+    fx.meter(setup)
+    an = fx.an()
+    assert an['fit'] == pts and an['fit_breakdown'] == label
+
+
+def test_meter_best_group_wins(fx):
+    fx.meter('remote_readable')
+    fx.meter('not_remote_readable')
+    assert fx.an()['fit'] == 35
+
+
+@pytest.mark.parametrize('signal,d,pts', [
+    ('switch_intent', None, 25),
+    ('end_date', '2027-06-30', 25),
+    ('end_date', '2027-12-01', 25),     # just under 12 months
+    ('end_date', '2027-12-02', 15),     # exactly 12 months
+    ('end_date', '2027', 15),           # year-only = 31 Dec 2027
+    ('end_date', '2028-06-30', 15),
+    ('end_date', '2028-12-02', 5),      # exactly 24 months
+    ('end_date', '2030', 5),
+    ('tender', None, 2),
+    ('end_date', '2026-12-02', 25),     # ends today: not yet past
+])
+def test_contract_points(fx, signal, d, pts):
+    fx.contract(signal, d)
+    assert fx.an()['fit'] == pts
+
+
+def test_contract_best_signal_only(fx):
+    fx.contract('tender')
+    fx.contract('end_date', '2028-06-30')
+    fx.contract('end_date', '2027-03-31')
+    an = fx.an()
+    assert an['fit'] == 25 and an['fit_breakdown'] == 'Vertragsende < 12 Mon. +25'
+
+
+@pytest.mark.parametrize('d', ['2026-06-30', '2025', '2026-11'])
+def test_contract_past_end_date(fx, d):
+    fx.contract('end_date', d)
+    an = fx.an()
+    assert an['fit'] == 0
+    assert an['status'][7] == 'not_published'
+    assert 'Vertrag verlängert?' in an['research_gaps'] and 'Vertragsende' not in an['research_gaps']
+
+
+def test_contract_past_plus_future(fx):
+    fx.contract('end_date', '2025')
+    fx.contract('end_date', '2029')
+    an = fx.an()
+    assert an['fit'] == 5 and an['status'][7] == 'found'
+    assert 'Vertrag' not in an['research_gaps']
+
+
+def test_contract_months_counted_from_today(fx):
+    fx.contract('end_date', '2027-06-30')
+    assert fx.an(today=date(2025, 1, 1))['fit'] == 5
+    assert fx.an(today=date(2026, 1, 1))['fit'] == 15
+
+
+@pytest.mark.parametrize('b,pts,label', [('external_provider', 15, 'Abrechnung extern +15'),
+                                         ('mixed', 12, 'Abrechnung gemischt +12'),
+                                         ('in_house', 10, 'Abrechnung intern +10')])
+def test_billing_points(fx, b, pts, label):
+    fx.billing(b)
+    an = fx.an()
+    assert an['fit'] == pts and an['fit_breakdown'] == label
+
+
+@pytest.mark.parametrize('n,q,pts', [(2400, 'approx', 10), (1000, 'exact', 10), (999, 'at_least', 7),
+                                     (100, 'exact', 7), (99, 'approx', 3), (5, 'exact', 3)])
+def test_portfolio_band(fx, n, q, pts):
+    fx.units(n, qualifier=q)
+    assert fx.an()['fit'] == pts
+
+
+def test_portfolio_group_and_region_not_scored(fx):
+    fx.units(50000, scope='group')
+    fx.units(8000, scope='region')
+    assert fx.an()['fit'] == 0
+
+
+def test_portfolio_mixed_unit_type_counts(fx):
+    fx.units(300, unit_type='mixed')
+    fx.units(300, unit_type='unspecified', lead='L1')
+    assert fx.an()['fit'] == 7
+
+
+def test_portfolio_most_recent_company_number(fx):
+    fx.units(1500, evidence_date='2026-05-01')
+    fx.units(50, evidence_date='2024-01-01')
+    an = fx.an()
+    assert an['fit'] == 10 and an['units'] == 1500
+
+
+def test_provider_direct_external(fx):
+    fx.provider('Techem')
+    an = fx.an()
+    assert an['fit'] == 5 and an['fit_breakdown'] == 'Messdienst Techem +5'
+
+
+def test_provider_in_house_and_indirect_not_scored(fx):
+    fx.provider('in_house')
+    fx.provider('ista', status='found_indirect')
+    an = fx.an()
+    assert an['fit'] == 0 and an['fit_breakdown'] == 'Messdienst intern 0'
+
+
+def test_one_quote_billing_beats_provider(fx):
+    fx.page('P1', kind='services')
+    fx.billing('external_provider', 'ista', page='P1', block='b3')
+    fx.provider('ista', page='P1', block='b3')
+    an = fx.an()
+    assert an['fit'] == 15
+    assert 'Abrechnung extern +15' in an['fit_breakdown']
+    assert 'Messdienst ista 0' in an['fit_breakdown']
+
+
+def test_provider_other_quote_scores(fx):
+    fx.page('P1', kind='services')
+    fx.billing('external_provider', 'ista', page='P1', block='b3')
+    fx.provider('ista', page='P1', block='b7')
+    assert fx.an()['fit'] == 20
+
+
+def test_one_quote_contract_and_provider(fx):
+    fx.page('P1', kind='news')
+    fx.contract('end_date', '2027-06-30', 'Techem', page='P1', block='b1')
+    fx.provider('Techem', page='P1', block='b1')
+    assert fx.an()['fit'] == 25
+
+
+def test_association_scored_once(fx):
+    fx.assoc('VDIV Hamburg')
+    fx.assoc('VDIV')
+    fx.assoc('BVI')
+    an = fx.an()
+    assert an['fit'] == 5 and an['fit_breakdown'] == 'VDIV +5'
+
+
+def test_association_other(fx):
+    fx.assoc('Haus & Grund')
+    fx.assoc('BVI')
+    assert fx.an()['fit'] == 2
+
+
+def test_tenant_concerns_zero(fx):
+    fx.fact(9, {'reviews_read': 5, 'metering_reviews': 3, 'themes': ['late_bill'], 'latest': '2026-03-01'})
+    an = fx.an()
+    assert an['fit'] == 0 and an['fit_breakdown'] == 'Mieterbeschwerden 0'
+
+
+def test_only_found_facts_score(fx):
+    fx.meter('not_remote_readable', status='found_indirect')
+    fx.meter('not_remote_readable', status='rejected')
+    fx.meter('not_remote_readable', historical=1)
+    fx.billing('external_provider', status='not_published')
+    an = fx.an()
+    assert an['fit'] == 0
+    assert an['status'][5] == 'found_indirect'
+    assert an['status'][8] == 'not_published'
+
+
+def test_full_breakdown_and_max(fx):
+    fx.meter('not_remote_readable')
+    fx.contract('switch_intent')
+    fx.billing('external_provider')
+    fx.units(2400, qualifier='approx')
+    fx.provider('Minol')
+    fx.assoc('VDIV')
+    an = fx.an()
+    assert an['fit'] == 95
+    assert an['fit_breakdown'] == ('Ablesung vor Ort +35; Wechselabsicht +25; Abrechnung extern +15; '
+                                   '1.000+ Wohnungen +10; Messdienst Minol +5; VDIV +5')
+
+
+def test_fit_cap(fx, monkeypatch):
+    monkeypatch.setitem(score.METER_POINTS, 'not_remote_readable', 90)
+    fx.meter('not_remote_readable')
+    fx.contract('switch_intent')
+    assert fx.an()['fit'] == 100
+
+
+# ---------------------------------------------------------------- tiers
+def test_tier_a_meter(fx):
+    fx.seg()
+    fx.meter('not_remote_readable')
+    assert fx.an()['tier'] == 'A'
+
+
+def test_tier_a_switch(fx):
+    fx.seg('own_stock')
+    fx.contract('switch_intent')
+    assert fx.an()['tier'] == 'A'
+
+
+def test_tier_a_contract_under_12_months(fx):
+    fx.seg('rental')
+    fx.contract('end_date', '2027-05')
+    assert fx.an()['tier'] == 'A'
+
+
+def test_tier_no_segment_is_c(fx):
+    fx.meter('not_remote_readable')
+    fx.contract('switch_intent')
+    assert fx.an()['tier'] == 'C'
+
+
+def test_tier_segment_indirect_is_c(fx):
+    fx.fact(2, {'segment': 'WEG'}, status='found_indirect')
+    fx.meter('not_remote_readable')
+    assert fx.an()['tier'] == 'C'
+
+
+def test_tier_b_and_c_threshold(fx):
+    fx.seg()
+    fx.contract('end_date', '2028-06-30')      # 15, not a contract signal for A
+    an = fx.an()
+    assert an['fit'] == 15 and an['tier'] == 'B'
+
+
+def test_tier_c_below_15(fx):
+    fx.seg()
+    fx.billing('in_house')
+    fx.assoc('BVI')
+    an = fx.an()
+    assert an['fit'] == 12 and an['tier'] == 'C'
+
+
+# ---------------------------------------------------------------- Access
+def test_access_no_person_office_line(fx):
+    an = fx.an()
+    assert an['access'] == 10 and an['access_label'] == 'Allgemein: keine Person, Zentrale'
+    assert not an['building_manager_found']
+
+
+def test_access_nothing(tmp_path):
+    f = Fx(tmp_path / 'x.sqlite')
+    f.lead(main_phone=None, general_email=None)
+    an = f.an()
+    assert an['access'] == 0 and an['access_label'] == 'Allgemein: keine Person, kein Kontaktweg'
+
+
+def test_access_unnamed_contact_ignored(fx):
+    fx.contact(None, 'building_manager', phone='040 999', phone_type='direct_dial')
+    assert fx.an()['access'] == 10
+
+
+def test_access_building_manager_direct(fx):
+    fx.seg()
+    fx.contact('Anna Schulz', 'building_manager', mgmt_type='WEG', phone='040 1234567-22',
+               phone_type='direct_dial', responsibility='Altona')
+    an = fx.an()
+    assert an['access'] == 100 and an['building_manager_found']
+    assert an['access_label'] == 'WEG: Objektbetreuer, zuständig Altona, Durchwahl'
+
+
+def test_access_main_line_is_not_personal(fx):
+    fx.seg()
+    fx.contact('Anna Schulz', 'building_manager', mgmt_type='WEG', phone='+49 40 1234567')
+    an = fx.an()
+    assert an['access'] == 80 and an['access_label'] == 'WEG: Objektbetreuer, Zentrale'
+
+
+@pytest.mark.parametrize('role,pts', [('billing_staff', 60), ('head_of_department', 50), ('CEO_owner', 40),
+                                      ('staff', 15), (None, 15)])
+def test_access_closeness_roles(fx, role, pts):
+    fx.seg()
+    fx.contact('Max Muster', role, phone='0171 5555555', phone_type='mobile')
+    an = fx.an()
+    assert an['access'] == pts + 30 and not an['building_manager_found']
+
+
+def test_access_owner_same_as_manager(fx):
+    fx.seg()
+    cid = fx.contact('Max Muster', 'CEO_owner', same_as_owner=1)
+    an = fx.an()
+    assert an['access'] == 80 and an['building_manager_found']
+    assert an['best']['contact_id'] == cid
+    assert an['access_label'] == 'WEG: Inhaber/GF (zugleich Verwalter), Zentrale'
+
+
+def test_access_per_type_and_null_type(fx):
+    fx.seg('WEG')
+    fx.seg('rental')
+    ceo = fx.contact('Max Muster', 'CEO_owner')                          # NULL type: counts for both
+    bm = fx.contact('Eva Klein', 'building_manager', mgmt_type='rental', phone='040 777', phone_type='direct_dial')
+    an = fx.an()
+    abt = score.access_by_type_json(an)
+    assert set(abt) == {'WEG', 'rental'}
+    assert abt['WEG']['contact_id'] == ceo and abt['WEG']['access'] == 50
+    assert abt['rental']['contact_id'] == bm and abt['rental']['access'] == 100
+    assert an['access'] == 100 and an['best_type'] == 'rental'
+    assert an['access_label'] == 'Miete: Objektbetreuer, Durchwahl'
+
+
+def test_access_no_segment_generic_type(fx):
+    fx.contact('Max Muster', 'CEO_owner')
+    an = fx.an()
+    assert an['types'] == ['unbekannt'] and an['access'] == 50
+    assert an['access_label'].startswith('Allgemein: Inhaber/GF')
+
+
+def test_access_typed_contact_adds_type(fx):
+    fx.contact('Eva Klein', 'building_manager', mgmt_type='own_stock')
+    an = fx.an()
+    assert an['types'] == ['own_stock'] and an['access'] == 80
+
+
+def test_access_type_without_contact(fx):
+    fx.seg('WEG')
+    fx.seg('own_stock')
+    fx.contact('Eva Klein', 'building_manager', mgmt_type='WEG')
+    abt = score.access_by_type_json(fx.an())
+    assert abt['own_stock'] == {'contact_id': None, 'access': 10, 'closeness': 0, 'channel': 10,
+                                'label': 'Eigenbestand: keine Person, Zentrale'}
+
+
+def test_access_tie_break_responsibility_then_date(fx):
+    fx.seg()
+    fx.page('Pold', kind='team', page_date='2024-01-01')
+    fx.page('Pnew', kind='team', page_date='2026-10-01')
+    fx.contact('A Alt', 'building_manager', mgmt_type='WEG', page='Pold')
+    new = fx.contact('B Neu', 'building_manager', mgmt_type='WEG', page='Pnew')
+    assert fx.an()['best']['contact_id'] == new
+    resp = fx.contact('C Zuständig', 'building_manager', mgmt_type='WEG', page='Pold', responsibility='Eimsbüttel')
+    assert fx.an()['best']['contact_id'] == resp
+
+
+def test_access_rejected_contact_ignored(fx):
+    fx.contact('Max Muster', 'building_manager', status='rejected')
+    assert fx.an()['access'] == 10
+
+
+# ---------------------------------------------------------------- research gaps
+def test_gaps_not_researched(tmp_path):
+    f = Fx(tmp_path / 'g.sqlite')
+    f.lead(research_status='not_started')
+    an = f.an()
+    assert an['research_gaps'] == 'Fragen: Ablesung, Vertragsende, Abrechnung, Objektbetreuer'
+    assert an['status'][5] == 'not_researched'
+
+
+def test_gaps_closed(fx):
+    fx.meter('remote_readable')
+    fx.contract('tender')
+    fx.billing('in_house')
+    fx.contact('Eva Klein', 'building_manager')
+    an = fx.an()
+    assert an['research_gaps'] == '' and an['gaps'] == []
+
+
+def test_gaps_partial(fx):
+    fx.meter('not_remote_readable')
+    fx.contact('Max Muster', 'CEO_owner')
+    assert fx.an()['research_gaps'] == 'Fragen: Vertragsende, Abrechnung, Objektbetreuer'
+
+
+def test_gaps_rejected_fact_is_open(fx):
+    fx.billing('external_provider', status='rejected')
+    assert 'Abrechnung' in fx.an()['research_gaps']
+
+
+# ---------------------------------------------------------------- persistence
+def test_score_lead_writes_row_and_keeps_checked(fx):
+    fx.seg()
+    fx.meter('not_remote_readable')
+    out = score.score_lead(fx.db, 'L1', TODAY)
+    assert out['tier'] == 'A' and out['fit'] == 35
+    fx.db.execute("UPDATE scores SET checked='ok' WHERE lead_id='L1'")
+    score.score_lead(fx.db, 'L1', TODAY)
+    row = core.rows(fx.db, 'SELECT * FROM scores WHERE lead_id=?', ('L1',))[0]
+    assert row['checked'] == 'ok' and row['tier'] == 'A' and row['fit_breakdown'] == 'Ablesung vor Ort +35'
+    assert json.loads(row['access_by_type'])['WEG']['access'] == 10
+    assert row['call_notes'].startswith('• Zähler werden vor Ort abgelesen')
+
+
+def test_score_all_counts_and_skips_excluded(fx):
+    fx.seg()
+    fx.meter('not_remote_readable')
+    fx.lead('L2')
+    fx.lead('L3', excluded='broker')
+    assert score.score_all(fx.db, TODAY) == {'A': 1, 'B': 0, 'C': 1}
+    assert {r['lead_id'] for r in core.rows(fx.db, 'SELECT lead_id FROM scores')} == {'L1', 'L2'}

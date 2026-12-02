@@ -1,0 +1,10 @@
+# Python 3.12. Install: uv pip install -p .venv/bin/python -r requirements.txt
+duckdb==2.0.1          # Overture Maps Places via S3 (httpfs)
+openai==3.62.2         # Responses API: extraction, web search
+requests
+parsel
+lxml
+tldextract
+pydantic
+pytest
+# System tools: pdftotext (poppler), tesseract (deu) for PDF text/OCR

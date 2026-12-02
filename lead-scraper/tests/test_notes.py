@@ -1,0 +1,157 @@
+"""Offline tests for lead_scraper.notes (PLAN 2.5). Hand-built toy facts only."""
+from datetime import date
+
+import pytest
+
+from lead_scraper import core, notes, score
+from test_score import TODAY, Fx
+
+
+@pytest.fixture
+def fx(tmp_path):
+    f = Fx(tmp_path / 'n.sqlite')
+    f.lead()
+    return f
+
+
+def lines(text):
+    return text.split('\n') if text else []
+
+
+def test_meter_point_with_source_label(fx):
+    fx.page('P1', kind='tenant', page_date='2026-03-15')
+    fx.meter('not_remote_readable', page='P1')
+    text = notes.call_notes(fx.db, 'L1', TODAY)
+    assert lines(text)[0] == ('• Zähler werden vor Ort abgelesen (Mieterinfo, 03/2026): Fernablesepflicht ab '
+                              '01.01.2027, Mieter dürfen Heizkosten um 3 % kürzen')
+    assert 'seit 01.01.2027' in notes.call_notes(fx.db, 'L1', date(2027, 2, 1))
+
+
+def test_max_five_points_priority_and_questions_last(fx):
+    fx.page('P1', kind='tenant', page_date='2026-03-15')
+    fx.page('P2', kind='about', page_date='2025')
+    fx.meter('not_remote_readable', page='P1')
+    fx.billing('external_provider', 'ista', page='P2', block='b1')
+    fx.units(2400, qualifier='approx', page='P2', block='b2')
+    fx.provider('Techem', page='P2', block='b3')
+    fx.assoc('VDIV', page='P2', block='b4')
+    fx.fact(9, {'reviews_read': 5, 'metering_reviews': 3, 'themes': ['late_bill', 'free text'], 'latest': '2026-04-01'},
+            page=None)
+    text = notes.call_notes(fx.db, 'L1', TODAY)
+    ls = lines(text)
+    assert len(ls) == 5 and all(l.startswith('• ') for l in ls)
+    assert ls[-1] == '• Fragen: Vertragsende, Objektbetreuer'
+    assert ls[0].startswith('• Zähler werden vor Ort abgelesen')
+    assert ls[1] == '• Abrechnung durch ista (Über uns, 2025)'
+    assert ls[2] == '• 3 von 5 Google-Bewertungen: verspätete Heizkostenabrechnung (Google, 04/2026)'
+    assert ls[3] == '• ca. 2.400 Wohnungen (Über uns, 2025): Key Account'
+    assert 'free text' not in text and 'VDIV' not in text      # lower priority dropped
+
+
+def test_five_points_without_questions(fx):
+    fx.meter('retrofit_planned')
+    fx.contract('end_date', '2027-06-30', 'Techem')
+    fx.billing('mixed')
+    fx.units(300, qualifier='at_least')
+    fx.assoc('VDIV Nord')
+    fx.contact('Eva Klein', 'building_manager', phone='040 777', phone_type='direct_dial')
+    ls = lines(notes.call_notes(fx.db, 'L1', TODAY))
+    assert len(ls) == 5 and not any('Fragen' in l for l in ls)
+    assert '• Vertrag mit Techem endet 06/2027 (Website)' in ls
+    assert '• Abrechnung teils intern, teils extern (Website)' in ls
+    assert '• mind. 300 Wohnungen (Website)' in ls
+    assert '• VDIV-Mitglied (Website): Heidi ist Kooperationspartner' in ls
+
+
+def test_no_indirect_historical_rejected_facts(fx):
+    fx.meter('not_remote_readable', status='found_indirect')
+    fx.contract('switch_intent', historical=1)
+    fx.billing('external_provider', 'ista', status='rejected')
+    fx.provider('Techem', status='found_indirect')
+    fx.assoc('VDIV', status='not_published')
+    text = notes.call_notes(fx.db, 'L1', TODAY)
+    assert lines(text) == ['• Fragen: Vertragsende, Abrechnung, Objektbetreuer']
+
+
+def test_empty_when_nothing(fx):
+    fx.meter('not_remote_readable', status='found_indirect')
+    fx.contract('switch_intent', status='found_indirect')
+    fx.billing('in_house', status='found_indirect')
+    fx.contact('Eva Klein', 'building_manager', mgmt_type=None)
+    assert notes.call_notes(fx.db, 'L1', TODAY) == ''
+
+
+def test_past_contract_not_a_point(fx):
+    fx.contract('end_date', '2025', 'ista')
+    text = notes.call_notes(fx.db, 'L1', TODAY)
+    assert 'endet' not in text and 'Vertrag verlängert?' in text
+
+
+def test_contract_phrases(fx):
+    fx.contract('switch_intent')
+    assert '• Wechsel des Messdienstes angekündigt (Website)' in notes.call_notes(fx.db, 'L1', TODAY)
+
+
+def test_billing_and_provider_phrases(fx):
+    fx.billing('in_house')
+    fx.provider('Brunata-Metrona')
+    text = notes.call_notes(fx.db, 'L1', TODAY)
+    assert '• Heizkostenabrechnung in Eigenregie (Website)' in text
+    assert '• Messdienst: Brunata-Metrona (Website)' in text
+
+
+def test_provider_not_repeated_when_billing_names_it(fx):
+    fx.billing('external_provider', 'ista')
+    fx.provider('ista')
+    text = notes.call_notes(fx.db, 'L1', TODAY)
+    assert text.count('ista') == 1
+
+
+def test_portfolio_only_company_scope(fx):
+    fx.units(40000, scope='group')
+    assert 'Wohnungen' not in notes.call_notes(fx.db, 'L1', TODAY)
+
+
+def test_contact_owner_is_manager(fx):
+    fx.seg('WEG')
+    fx.page('T', kind='team', page_date='2026-09-01')
+    fx.contact('Max Muster', 'CEO_owner', same_as_owner=1, phone='0171 5555555', phone_type='mobile', page='T')
+    assert '• Inhaber ist zugleich Verwalter (Team, 09/2026)' in notes.call_notes(fx.db, 'L1', TODAY)
+
+
+def test_contact_specifics_other_type(fx):
+    fx.seg('WEG')
+    fx.seg('rental')
+    fx.page('T', kind='team', page_date='2026-09-01')
+    fx.contact('Eva Klein', 'building_manager', mgmt_type='WEG', phone='040 7777777', phone_type='direct_dial',
+               page='T')                                                   # overall best: in the contact columns
+    fx.contact('Jan Ost', 'building_manager', mgmt_type='rental', responsibility='Altona/Ottensen', page='T')
+    fx.contact('Uwe Rand', 'staff', mgmt_type='rental', page='T')
+    text = notes.call_notes(fx.db, 'L1', TODAY)
+    assert '• Jan Ost (Objektbetreuer) zuständig für Miete: Altona/Ottensen (Team, 09/2026)' in text
+    assert 'Eva Klein' not in text and 'Uwe Rand' not in text and 'Inhaber' not in text
+
+
+def test_stored_in_scores(fx):
+    fx.meter('remote_readable')
+    score.score_lead(fx.db, 'L1', TODAY)
+    text = notes.call_notes(fx.db, 'L1', TODAY)
+    assert text.startswith('• Zähler bereits fernablesbar (Website)')
+    row = core.rows(fx.db, 'SELECT call_notes FROM scores WHERE lead_id = ?', ('L1',))[0]
+    assert row['call_notes'] == text
+
+
+def test_only_fixed_phrases(fx):
+    """Every bullet must match a PHRASES template (no free text)."""
+    import re
+    fx.meter('not_remote_readable')
+    fx.contract('tender')
+    fx.billing('external_provider')
+    fx.units(80)
+    fx.provider('in_house')
+    fx.assoc('VDIV')
+    regs = [re.compile('^' + re.sub(r'\\\{\w+\\\}', '.*?', re.escape(p)) + '$') for p in notes.PHRASES.values()]
+    ls = lines(notes.call_notes(fx.db, 'L1', TODAY))
+    assert len(ls) == 5
+    for l in ls:
+        assert any(r.match(l.removeprefix('• ')) for r in regs), l

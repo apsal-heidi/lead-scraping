@@ -1,0 +1,162 @@
+"""Offline tests for lead_scraper.export (PLAN 5.3, M3b). Hand-built toy facts only."""
+import csv
+
+import pytest
+
+from lead_scraper import export, score
+from test_score import TODAY, Fx
+
+SALES_COLS = ['Tier', 'Firma', 'Bezirk/PLZ', 'Website', 'Segment', 'Wohnungen', 'Ansprechpartner', 'Rolle',
+              'Zuständigkeit', 'Telefon direkt', 'Telefon Zentrale', 'E-Mail', 'Gesprächsnotizen', 'Fragen',
+              'Fit', 'Access', 'Quellen', 'Angerufen am', 'Richtige Person erreicht? (ja/nein)',
+              'Lead wie beschrieben? (ja/nein)', 'Demo gebucht? (ja/nein)',
+              'Welcher Punkt hat das Gespräch geöffnet?', 'Falsche Angaben', 'Notizen']
+
+
+@pytest.fixture
+def fx(tmp_path):
+    f = Fx(tmp_path / 'e.sqlite')
+    # L1: tier A, big, building manager with direct dial
+    f.lead('L1', name='Alster Verwaltung')
+    f.seg('WEG', lead='L1')
+    f.fact(5, {'setup': 'not_remote_readable', 'building_group': None}, lead='L1', url='https://a.de/aushang')
+    f.fact(1, {'number': 2400, 'qualifier': 'approx', 'unit_type': 'residential', 'scope': 'company',
+               'geography': None}, lead='L1', url='https://a.de/ueber-uns')
+    f.fact(10, {'association': 'VDIV'}, lead='L1', url='https://a.de/verband')
+    f.fact(8, {'billing': 'external_provider', 'provider': 'ista'}, lead='L1', url='https://a.de/leistungen')
+    f.fact(6, {'provider': 'ista'}, lead='L1', status='rejected', url='https://a.de/x')
+    f.contact('Anna Schulz', 'building_manager', lead='L1', mgmt_type='WEG', phone='040 1234567-22',
+              phone_type='direct_dial', responsibility='Altona', role_text='Objektbetreuerin')
+    # L2: tier B, unknown size
+    f.lead('L2', name='Binnen Immobilien')
+    f.seg('rental', lead='L2')
+    f.fact(8, {'billing': 'external_provider', 'provider': None}, lead='L2')
+    f.contact('Max Muster', 'CEO_owner', lead='L2')
+    # L3: tier B, same fit and access as L2 but known size (sorts first within B)
+    f.lead('L3', name='Chaussee Wohnen')
+    f.seg('rental', lead='L3')
+    f.fact(8, {'billing': 'external_provider', 'provider': None}, lead='L3')
+    f.fact(1, {'number': 0, 'qualifier': 'exact', 'unit_type': 'residential', 'scope': 'group',
+               'geography': None}, lead='L3')
+    f.fact(1, {'number': 60, 'qualifier': 'at_least', 'unit_type': 'residential', 'scope': 'company',
+               'geography': None}, lead='L3')
+    f.contact('Max Muster', 'CEO_owner', lead='L3')
+    # L4: tier C, no segment; L5 excluded
+    f.lead('L4', name='Deich GmbH', main_phone=None, general_email=None)
+    f.lead('L5', name='Makler XY', excluded='broker')
+    score.score_all(f.db, TODAY)
+    return f
+
+
+def test_sales_header_and_order(fx):
+    data = export.sales_rows(fx.db, 'b1', today=TODAY)
+    assert data[0] == SALES_COLS
+    assert [r[1] for r in data[1:]] == ['Alster Verwaltung', 'Chaussee Wohnen', 'Binnen Immobilien', 'Deich GmbH']
+    assert all(len(r) == len(SALES_COLS) for r in data)
+
+
+def test_sales_row_content(fx):
+    row = dict(zip(SALES_COLS, export.sales_rows(fx.db, 'b1', today=TODAY)[1]))
+    assert row['Tier'] == 'A' and row['Segment'] == 'WEG' and row['Wohnungen'] == 'ca. 2.400'
+    assert row['Bezirk/PLZ'] == '22765 Hamburg'
+    assert row['Ansprechpartner'] == 'Anna Schulz' and row['Rolle'] == 'Objektbetreuerin'
+    assert row['Zuständigkeit'] == 'WEG: Altona'
+    assert row['Telefon direkt'] == '040 1234567-22' and row['Telefon Zentrale'] == '040 1234567'
+    assert row['E-Mail'] == 'info@muster-hv.de'
+    assert row['Gesprächsnotizen'].startswith('• Zähler werden vor Ort abgelesen')
+    assert row['Fragen'] == 'Vertragsende'
+    assert row['Fit'] == 35 + 15 + 10 + 5 and row['Access'] == 100
+    srcs = row['Quellen'].split('\n')
+    assert len(srcs) == 3 and srcs[0] == 'https://a.de/aushang' and 'https://a.de/x' not in srcs
+    assert all(row[c] == '' for c in SALES_COLS[17:])
+
+
+def test_sales_unknown_size_and_no_contact(fx):
+    rows = {r[1]: dict(zip(SALES_COLS, r)) for r in export.sales_rows(fx.db, 'b1', today=TODAY)[1:]}
+    assert rows['Binnen Immobilien']['Wohnungen'] == ''
+    assert rows['Chaussee Wohnen']['Wohnungen'] == 'mind. 60'
+    assert rows['Binnen Immobilien']['Telefon direkt'] == ''          # no personal number
+    d = rows['Deich GmbH']
+    assert d['Tier'] == 'C' and d['Ansprechpartner'] == '' and d['Access'] == 0
+
+
+def test_sales_lead_filter(fx):
+    data = export.sales_rows(fx.db, 'b1', lead_ids=['L3'], today=TODAY)
+    assert [r[1] for r in data[1:]] == ['Chaussee Wohnen']
+
+
+def test_export_files(fx, tmp_path):
+    out = tmp_path / 'exports'
+    sales = export.export_batch(fx.db, 'b1', out_dir=out, today=TODAY)
+    assert sales[0] == SALES_COLS and len(sales) == 5
+    for name in ('sales', 'full', 'contacts', 'evidence'):
+        assert (out / f'{name}-b1.csv').exists()
+    with open(out / 'sales-b1.csv', encoding='utf-8') as fh:
+        back = list(csv.reader(fh))
+    assert back[0] == SALES_COLS and back[1][1] == 'Alster Verwaltung'
+    assert back[1][12].count('\n') >= 1                       # multi-line cell survives CSV
+
+
+def test_full_view(fx):
+    leads, contacts, evidence = export.full_rows(fx.db, 'b1', TODAY)
+    h = leads[0]
+    for col in ('Tier', 'Fit breakdown', 'Contact WEG', 'Access label Miete', 'Building manager found',
+                'Call notes', 'Research gaps', 'Research status', 'Checked', 'caretaker_check',
+                '5 meter_setup', '5 status', '5 evidence', '3 status', '10 association'):
+        assert col in h
+    row = dict(zip(h, leads[1]))
+    assert row['lead_id'] == 'L1' and row['5 status'] == 'found' and row['5 meter_setup'] == 'not_remote_readable'
+    assert row['7 status'] == 'not_published' and row['6 status'] == 'not_published'   # rejected only
+    assert row['1 portfolio_size'] == 'ca. 2.400 (company, residential)'
+    assert row['3 personal_number'] == '040 1234567-22 (direct_dial)'
+    assert row['Access label WEG'] == 'WEG: Objektbetreuer, zuständig Altona, Durchwahl'
+    assert row['Fit breakdown'] == 'Ablesung vor Ort +35; Abrechnung extern +15; 1.000+ Wohnungen +10; VDIV +5'
+    assert len({len(r) for r in leads}) == 1
+    assert [c[0] for c in contacts[1:]].count('L1') == 1 and contacts[1][1] == 'WEG'
+    assert all(e[3] != 'rejected' for e in evidence[1:])
+    assert {e[0] for e in evidence[1:]} == {'L1', 'L2', 'L3'}
+
+
+def test_trim_quote():
+    q = ' '.join(f'w{i}' for i in range(40)) + ' 2.400 Wohnungen ' + ' '.join(f'x{i}' for i in range(40))
+    t = export.trim_quote(q, ['2.400'])
+    assert '2.400' in t and len(t.replace('… ', '').replace(' …', '').split()) == 20
+    assert export.trim_quote('kurz und gut', ['x']) == 'kurz und gut'
+
+
+# ---------------------------------------------------------------- sales-test pick
+def _tiered(tmp_path, n_a, n_b, n_c):
+    f = Fx(tmp_path / 's.sqlite')
+    for t, n in (('A', n_a), ('B', n_b), ('C', n_c)):
+        for i in range(n):
+            lid = f'{t}{i:02d}'
+            f.lead(lid, name=lid)
+            if t in 'AB':
+                f.seg(lead=lid)
+                f.fact(5, {'setup': 'not_remote_readable' if t == 'A' else 'retrofit_planned'}, lead=lid)
+            if i % 2 == 0:
+                f.contact(f'Person {lid}', 'building_manager', lead=lid, phone='040 9999999', phone_type='direct_dial')
+    score.score_all(f.db, TODAY)
+    return f
+
+
+def test_select_test_leads_shares(tmp_path):
+    f = _tiered(tmp_path, 10, 10, 10)
+    picked = export.select_test_leads(f.db, 'b1', n=10, today=TODAY)
+    assert len(picked) == 10 and len(set(picked)) == 10
+    assert [p[0] for p in picked] == list('AAAAAABBBC')
+    assert all(int(p[1:]) % 2 == 0 for p in picked[:5])           # named contact + phone first (5 of 10 have one)
+    assert picked == export.select_test_leads(f.db, 'b1', n=10, today=TODAY)
+
+
+def test_select_test_leads_shortfall(tmp_path):
+    f = _tiered(tmp_path, 2, 10, 1)
+    picked = export.select_test_leads(f.db, 'b1', n=10, today=TODAY)
+    assert len(picked) == 10
+    assert sum(p[0] == 'A' for p in picked) == 2 and sum(p[0] == 'C' for p in picked) == 1
+    assert sum(p[0] == 'B' for p in picked) == 7
+
+
+def test_select_test_leads_small_pool(tmp_path):
+    f = _tiered(tmp_path, 1, 1, 1)
+    assert sorted(export.select_test_leads(f.db, 'b1', n=40, today=TODAY)) == ['A00', 'B00', 'C00']

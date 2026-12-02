@@ -1,0 +1,315 @@
+"""Sheet views as CSV (PLAN 5.3) and the sales-test lead pick (PLAN M3b).
+
+- sales view: only what a salesperson needs, German headers, plus empty feedback columns.
+- full view: every Leads column (scores, per-type contacts, base fields, KPI value/status/link),
+  plus the Contacts and Evidence tabs.
+SQLite is the master copy; these rows are rebuilt from it with no network or model calls.
+"""
+from __future__ import annotations
+
+import csv
+import json
+from datetime import date
+from pathlib import Path
+
+from .core import DATA, KPI_NAMES, SEGMENTS, norm, rows
+from .score import (ROLE_LABEL, TIER_ORDER, TYPE_LABEL, _personal_phone, analyse, fact_date,
+                    fmt_int, score_lead, units_text)
+
+EXPORTS = DATA / 'exports'
+
+SALES_HEADER = [
+    'Tier', 'Firma', 'Bezirk/PLZ', 'Website', 'Segment', 'Wohnungen', 'Ansprechpartner', 'Rolle',
+    'Zuständigkeit', 'Telefon direkt', 'Telefon Zentrale', 'E-Mail', 'Gesprächsnotizen', 'Fragen',
+    'Fit', 'Access', 'Quellen',
+    # feedback, filled in by sales
+    'Angerufen am', 'Richtige Person erreicht? (ja/nein)', 'Lead wie beschrieben? (ja/nein)',
+    'Demo gebucht? (ja/nein)', 'Welcher Punkt hat das Gespräch geöffnet?', 'Falsche Angaben', 'Notizen',
+]
+FEEDBACK_COLS = 7
+SEGMENT_DE = {'WEG': 'WEG', 'rental': 'Miete', 'own_stock': 'Eigenbestand'}
+SOURCE_KPI_ORDER = (5, 7, 8, 1, 6, 9, 10, 2)
+
+TYPE_COLS = [(t, TYPE_LABEL[t]) for t in SEGMENTS]
+BASE_COLS = ['lead_id', 'name', 'legal_form', 'street', 'postcode', 'city', 'state', 'website',
+             'main_phone', 'general_email', 'source_ids', 'discovery_sources', 'cluster_id', 'wave',
+             'batch', 'last_researched']
+FULL_HEADER = (
+    ['Tier', 'Fit', 'Fit breakdown', 'Access']
+    + [h for _, lab in TYPE_COLS for h in (f'Contact {lab}', f'Access {lab}', f'Access label {lab}')]
+    + ['Building manager found', 'Call notes', 'Research gaps', 'Research status', 'Checked',
+       'caretaker_check']
+    + BASE_COLS
+    + [h for k in range(1, 11) for h in (f'{k} {KPI_NAMES[k]}', f'{k} status', f'{k} evidence')]
+)
+CONTACTS_HEADER = ['lead_id', 'management type', 'person', 'role', 'role text', 'responsibility',
+                   'personal number', 'phone type', 'Access', 'evidence link']
+EVIDENCE_HEADER = ['lead_id', 'KPI', 'value', 'status', 'quote', 'url', 'date read', 'historical']
+
+
+# ---------------------------------------------------------------- shared per-lead view
+def _leads(db, batch: str | None, lead_ids=None) -> list[dict]:
+    sql, args = 'SELECT * FROM leads WHERE excluded IS NULL', []
+    if batch is not None:
+        sql += ' AND batch = ?'
+        args.append(batch)
+    out = rows(db, sql + ' ORDER BY id', args)
+    if lead_ids is not None:
+        keep = set(lead_ids)
+        out = [r for r in out if r['id'] in keep]
+    return out
+
+
+def _view(db, lead_id: str, today: date | None) -> dict:
+    """analyse() plus the stored scores row (scored now if missing)."""
+    sc = rows(db, 'SELECT * FROM scores WHERE lead_id = ?', (lead_id,))
+    if not sc or sc[0].get('tier') is None:
+        score_lead(db, lead_id, today)
+        sc = rows(db, 'SELECT * FROM scores WHERE lead_id = ?', (lead_id,))
+    an = analyse(db, lead_id, today)
+    an['score'] = sc[0]
+    return an
+
+
+def _sort_key(an: dict):
+    s, units = an['score'], an['units']
+    return (TIER_ORDER.get(s['tier'], 9), -(s['fit'] or 0), -(s['access'] or 0),
+            (0, -units) if units is not None else (1, 0), an['lead']['name'] or '', an['lead']['id'])
+
+
+def _source_urls(an: dict, limit: int = 3) -> list[str]:
+    urls: list[str] = []
+    cands = [an['scored'].get(k) for k in SOURCE_KPI_ORDER]
+    for k in SOURCE_KPI_ORDER:
+        cands += sorted(an['valid'].get(k, []), key=fact_date, reverse=True)
+    cands.append(an['best_contact'])
+    for f in cands:
+        u = norm((f or {}).get('url'))
+        if u and u not in urls:
+            urls.append(u)
+    return urls[:limit]
+
+
+def _role_text(c: dict) -> str:
+    return norm(c.get('role_text')) or ROLE_LABEL.get(c.get('role') or '', 'Mitarbeiter')
+
+
+# ---------------------------------------------------------------- sales view
+def sales_row(an: dict) -> list:
+    lead, s, c = an['lead'], an['score'], an['best_contact']
+    zust = ''
+    if c:
+        t = c.get('mgmt_type')
+        resp = norm(c.get('responsibility'))
+        zust = (TYPE_LABEL.get(t, t) if t else 'alle') + (f': {resp}' if resp else '')
+    gaps = (s.get('research_gaps') or '').removeprefix('Fragen: ')
+    return [
+        s['tier'], lead['name'], ' '.join(x for x in (norm(lead.get('postcode')), norm(lead.get('city'))) if x),
+        lead.get('website') or '',
+        ', '.join(SEGMENT_DE[x] for x in an['segments']),
+        units_text(an['portfolio']['v']) if an['portfolio'] else '',
+        norm(c.get('person')) if c else '',
+        _role_text(c) if c else '',
+        zust,
+        norm(c.get('phone')) if c and _personal_phone(c, lead) else '',
+        lead.get('main_phone') or '',
+        lead.get('general_email') or '',          # personal e-mail is not in the sheet (PLAN 3)
+        s.get('call_notes') or '',
+        gaps,
+        s['fit'], s['access'],
+        '\n'.join(_source_urls(an)),
+    ] + [''] * FEEDBACK_COLS
+
+
+def sales_rows(db, batch: str | None = None, lead_ids=None, today: date | None = None) -> list[list]:
+    views = sorted((_view(db, r['id'], today) for r in _leads(db, batch, lead_ids)), key=_sort_key)
+    return [list(SALES_HEADER)] + [sales_row(an) for an in views]
+
+
+# ---------------------------------------------------------------- full view
+def kpi_cell(an: dict, kpi: int) -> tuple[str, str, str]:
+    """(value text, status, evidence link) for one KPI on the Leads tab."""
+    status = an['status'][kpi]
+    if kpi in (3, 4):
+        c = an['best_contact']
+        if not c:
+            return '', status, ''
+        if kpi == 3:
+            if not _personal_phone(c, an['lead']):
+                return '', status, ''
+            return f"{norm(c['phone'])} ({c.get('phone_type') or 'other'})", status, c.get('url') or ''
+        parts = [norm(c.get('person')), c.get('role') or '', norm(c.get('role_text')),
+                 c.get('mgmt_type') or 'all', norm(c.get('responsibility'))]
+        return ' | '.join(p for p in parts if p), status, c.get('url') or ''
+    facts = an['valid'].get(kpi) or []
+    suffix = ''
+    if not facts and status == 'found_indirect':
+        facts = [f for f in an['by_kpi'].get(kpi, []) if f['status'] == 'found_indirect' and not f.get('historical')]
+        suffix = ' (indirect)'
+    if not facts:
+        return '', status, ''
+    if kpi == 1:
+        f = an['portfolio'] or sorted(facts, key=fact_date, reverse=True)[0]
+        facts = [f]
+    main = an['scored'].get(kpi) or sorted(facts, key=fact_date, reverse=True)[0]
+    seen, vals = set(), []
+    for f in [main] + [x for x in facts if x is not main]:
+        t = fact_value_text(kpi, f['v'])
+        if t and t not in seen:
+            seen.add(t)
+            vals.append(t)
+    return '; '.join(vals) + suffix, status, main.get('url') or ''
+
+
+def fact_value_text(kpi: int, v: dict) -> str:
+    if kpi == 1:
+        n = units_text(v)
+        extra = ', '.join(x for x in (v.get('scope'), v.get('unit_type'), v.get('geography')) if x)
+        return f'{n} ({extra})' if extra and n else n
+    if kpi == 2:
+        return v.get('segment') or ''
+    if kpi == 5:
+        g = v.get('building_group')
+        return (v.get('setup') or '') + (f' ({g})' if g else '')
+    if kpi == 6:
+        return v.get('provider') or ''
+    if kpi == 7:
+        return ' '.join(str(x) for x in (v.get('signal'), v.get('date'), f"({v['provider']})" if v.get('provider') else None) if x)
+    if kpi == 8:
+        return (v.get('billing') or '') + (f" ({v['provider']})" if v.get('provider') else '')
+    if kpi == 9:
+        themes = ', '.join(v.get('themes') or [])
+        return f"{v.get('metering_reviews', 0)}/{v.get('reviews_read', 0)} metering" + (f'; {themes}' if themes else '')
+    if kpi == 10:
+        return v.get('association') or ''
+    return json.dumps(v, ensure_ascii=False)
+
+
+def full_row(an: dict) -> list:
+    lead, s = an['lead'], an['score']
+    out = [s['tier'], s['fit'], s.get('fit_breakdown') or '', s['access']]
+    for t, _ in TYPE_COLS:
+        e = an['access_by_type'].get(t)
+        c = e['_contact'] if e else None
+        out += [norm(c.get('person')) if c else '', e['access'] if e else '', e['label'] if e else '']
+    out += ['yes' if s.get('building_manager_found') else 'no', s.get('call_notes') or '',
+            s.get('research_gaps') or '', lead.get('research_status') or '', s.get('checked') or 'not_checked',
+            lead.get('caretaker_check') or '']
+    base = {**lead, 'lead_id': lead['id'], 'discovery_sources': lead.get('source'),
+            'last_researched': s.get('scored_at') or lead.get('updated_at')}
+    out += [base.get(k) if base.get(k) is not None else '' for k in BASE_COLS]
+    for k in range(1, 11):
+        out += list(kpi_cell(an, k))
+    return out
+
+
+def trim_quote(quote: str, needles=(), max_words: int = 20) -> str:
+    """Up to `max_words` words of the quote, centred on the value (PLAN 2.2)."""
+    words = norm(quote).split()
+    if len(words) <= max_words:
+        return ' '.join(words)
+    needles = [n.lower() for n in needles if n]
+    idx = next((i for i, w in enumerate(words) if any(n in w.lower() for n in needles)), 0)
+    start = max(0, min(idx - max_words // 2, len(words) - max_words))
+    return ('… ' if start else '') + ' '.join(words[start:start + max_words]) + \
+        (' …' if start + max_words < len(words) else '')
+
+
+def _needles(kpi: int, v: dict) -> list[str]:
+    out = []
+    if isinstance(v.get('number'), (int, float)):
+        out += [str(int(v['number'])), fmt_int(v['number'])]
+    for k in ('provider', 'association'):
+        if v.get(k):
+            out.append(str(v[k]))
+    if v.get('date'):
+        out.append(str(v['date'])[:4])
+    return out
+
+
+def full_rows(db, batch: str | None = None, today: date | None = None):
+    """-> (leads rows, contacts rows, evidence rows), each header first."""
+    views = sorted((_view(db, r['id'], today) for r in _leads(db, batch)), key=_sort_key)
+    leads = [list(FULL_HEADER)] + [full_row(an) for an in views]
+    contacts, evidence = [list(CONTACTS_HEADER)], [list(EVIDENCE_HEADER)]
+    for an in views:
+        lid = an['lead']['id']
+        for c in an['contacts']:
+            if not norm(c.get('person')):
+                continue
+            personal = _personal_phone(c, an['lead'])
+            contacts.append([lid, c.get('mgmt_type') or 'all', norm(c['person']), c.get('role') or '',
+                             norm(c.get('role_text')), norm(c.get('responsibility')),
+                             norm(c.get('phone')) if personal else '',
+                             (c.get('phone_type') or '') if personal else '',
+                             an['contact_access'].get(c['id'], ''), c.get('url') or ''])
+        for f in an['facts']:
+            if f['status'] == 'rejected':          # kept in the DB, removed from the sheet (PLAN 2.2)
+                continue
+            evidence.append([lid, f"{f['kpi']} {KPI_NAMES.get(int(f['kpi']), '')}",
+                             fact_value_text(int(f['kpi']), f['v']), f['status'],
+                             trim_quote(f.get('quote') or '', _needles(int(f['kpi']), f['v'])),
+                             f.get('url') or '', f.get('fetched_at') or f.get('created_at') or '',
+                             'yes' if f.get('historical') else 'no'])
+    return leads, contacts, evidence
+
+
+# ---------------------------------------------------------------- files
+def _write_csv(path: Path, data: list[list]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, 'w', newline='', encoding='utf-8') as fh:
+        csv.writer(fh).writerows(data)
+
+
+def export_batch(db, batch: str | None = None, out_dir: Path | str | None = None,
+                 sales_lead_ids=None, today: date | None = None) -> list[list]:
+    """Write sales-, full-, contacts- and evidence-<batch>.csv; return the sales rows (header first).
+
+    `sales_lead_ids` limits the sales view (e.g. to `select_test_leads`); the full view always
+    holds every non-excluded lead of the batch.
+    """
+    out = Path(out_dir) if out_dir else EXPORTS
+    tag = batch if batch is not None else 'all'
+    sales = sales_rows(db, batch, sales_lead_ids, today)
+    leads, contacts, evidence = full_rows(db, batch, today)
+    _write_csv(out / f'sales-{tag}.csv', sales)
+    _write_csv(out / f'full-{tag}.csv', leads)
+    _write_csv(out / f'contacts-{tag}.csv', contacts)
+    _write_csv(out / f'evidence-{tag}.csv', evidence)
+    return sales
+
+
+# ---------------------------------------------------------------- sales-test pick (M3b)
+TEST_SHARE = (('A', 0.6), ('B', 0.3), ('C', 0.1))
+
+
+def select_test_leads(db, batch: str | None, n: int = 40, today: date | None = None) -> list[str]:
+    """Pick `n` sales-test leads: ~60% A, ~30% B, ~10% C as control when available.
+
+    Shortfalls in one tier are filled from B, then A, then C. Within a tier, leads with a named
+    contact and a phone come first, then by Fit, Access and id, so the pick is deterministic.
+    """
+    pools: dict[str, list] = {'A': [], 'B': [], 'C': []}
+    for r in _leads(db, batch):
+        an = _view(db, r['id'], today)
+        c, lead = an['best_contact'], an['lead']
+        named = bool(c and norm(c.get('person')))
+        personal = bool(named and _personal_phone(c, lead))
+        phone = personal or bool(norm(lead.get('main_phone')) or (c and norm(c.get('phone'))))
+        key = (-(named and phone), -personal, -named, -phone, -(an['score']['fit'] or 0),
+               -(an['score']['access'] or 0), lead['id'])
+        pools.setdefault(an['score']['tier'], []).append((key, lead['id']))
+    for t in pools:
+        pools[t] = [lid for _, lid in sorted(pools[t])]
+
+    quota = {t: int(round(n * share)) for t, share in TEST_SHARE}
+    quota['B'] = n - quota['A'] - quota['C']
+    picked = {t: pools[t][:quota[t]] for t in quota}
+    short = n - sum(len(v) for v in picked.values())
+    for t in ('B', 'A', 'C'):
+        if short <= 0:
+            break
+        extra = pools[t][len(picked[t]):len(picked[t]) + short]
+        picked[t] += extra
+        short -= len(extra)
+    return picked['A'] + picked['B'] + picked['C']
