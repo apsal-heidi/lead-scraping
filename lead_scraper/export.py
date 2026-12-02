@@ -20,7 +20,7 @@ EXPORTS = DATA / 'exports'
 
 SALES_HEADER = [
     'Tier', 'Firma', 'Bezirk/PLZ', 'Website', 'Segment', 'Wohnungen', 'Ansprechpartner', 'Rolle',
-    'Zuständigkeit', 'Telefon direkt', 'Telefon Zentrale', 'E-Mail', 'Gesprächsnotizen', 'Fragen',
+    'Zuständigkeit', 'Telefon direkt', 'Telefon Zentrale', 'E-Mail', 'Weitere Kontakte', 'Gesprächsnotizen', 'Fragen',
     'Fit', 'Access', 'Quellen',
     # feedback, filled in by sales
     'Angerufen am', 'Richtige Person erreicht? (ja/nein)', 'Lead wie beschrieben? (ja/nein)',
@@ -105,6 +105,35 @@ def _office_phones(lead: dict, c: dict | None) -> str:
     return main
 
 
+MAX_OTHER_CONTACTS = 3
+
+
+def other_contacts(an: dict, k: int = MAX_OTHER_CONTACTS) -> str:
+    """Up to k more named contacts after the best one, best Access first, one per line:
+    'Name – designation (as on the page) – area – personal number'."""
+    best = an.get('best_contact') or {}
+    seen = {norm(best.get('person')).lower()}
+    acc = an.get('contact_access') or {}
+    cands = sorted((c for c in an.get('contacts') or [] if norm(c.get('person'))),
+                   key=lambda c: (-acc.get(c['id'], 0), bool(c.get('historical')), c['id']))
+    lines = []
+    for c in cands:
+        name = norm(c['person'])
+        if name.lower() in seen:
+            continue
+        seen.add(name.lower())
+        parts = [name, _role_text(c)]
+        resp = norm(c.get('responsibility'))
+        if resp:
+            parts.append(resp)
+        if _personal_phone(c, an['lead']):
+            parts.append(norm(c['phone']))
+        lines.append(' – '.join(parts))
+        if len(lines) >= k:
+            break
+    return '\n'.join(lines)
+
+
 def sales_row(an: dict) -> list:
     lead, s, c = an['lead'], an['score'], an['best_contact']
     zust = ''
@@ -124,6 +153,7 @@ def sales_row(an: dict) -> list:
         norm(c.get('phone')) if c and _personal_phone(c, lead) else '',
         _office_phones(lead, c),
         lead.get('general_email') or '',          # personal e-mail is not in the sheet (PLAN 3)
+        other_contacts(an),
         '\n'.join(l for l in (s.get('call_notes') or '').splitlines() if not l.lstrip('• ').startswith('Fragen:')),
         gaps,
         s['fit'], s['access'],

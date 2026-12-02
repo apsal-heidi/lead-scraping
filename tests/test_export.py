@@ -7,7 +7,7 @@ from lead_scraper import export, score
 from test_score import TODAY, Fx
 
 SALES_COLS = ['Tier', 'Firma', 'Bezirk/PLZ', 'Website', 'Segment', 'Wohnungen', 'Ansprechpartner', 'Rolle',
-              'Zuständigkeit', 'Telefon direkt', 'Telefon Zentrale', 'E-Mail', 'Gesprächsnotizen', 'Fragen',
+              'Zuständigkeit', 'Telefon direkt', 'Telefon Zentrale', 'E-Mail', 'Weitere Kontakte', 'Gesprächsnotizen', 'Fragen',
               'Fit', 'Access', 'Quellen', 'Angerufen am', 'Richtige Person erreicht? (ja/nein)',
               'Lead wie beschrieben? (ja/nein)', 'Demo gebucht? (ja/nein)',
               'Notizen']
@@ -68,7 +68,7 @@ def test_sales_row_content(fx):
     assert row['Fit'] == 35 + 15 + 10 + 5 and row['Access'] == 100
     srcs = row['Quellen'].split('\n')
     assert len(srcs) == 3 and srcs[0] == 'https://a.de/aushang' and 'https://a.de/x' not in srcs
-    assert all(row[c] == '' for c in SALES_COLS[17:])
+    assert all(row[c] == '' for c in SALES_COLS[18:])
 
 
 def test_sales_unknown_size_and_no_contact(fx):
@@ -94,7 +94,7 @@ def test_export_files(fx, tmp_path):
     with open(out / 'sales-b1.csv', encoding='utf-8') as fh:
         back = list(csv.reader(fh))
     assert back[0] == SALES_COLS and back[1][1] == 'Alster Verwaltung'
-    assert back[1][12].count('\n') >= 1                       # multi-line cell survives CSV
+    assert back[1][13].count('\n') >= 1                       # multi-line cell survives CSV
 
 
 def test_full_view(fx):
@@ -160,3 +160,22 @@ def test_select_test_leads_shortfall(tmp_path):
 def test_select_test_leads_small_pool(tmp_path):
     f = _tiered(tmp_path, 1, 1, 1)
     assert sorted(export.select_test_leads(f.db, 'b1', n=40, today=TODAY)) == ['A00', 'B00', 'C00']
+
+
+def test_other_contacts_column():
+    an = {'lead': {'main_phone': '040 1'},
+          'best_contact': {'person': 'Anna Schulz'},
+          'contact_access': {'c1': 100, 'c2': 80, 'c3': 60, 'c4': 15, 'c5': 50},
+          'contacts': [
+              {'id': 'c1', 'person': 'Anna Schulz', 'role': 'building_manager', 'role_text': 'Objektbetreuerin'},
+              {'id': 'c2', 'person': 'Ben Ott', 'role': 'building_manager', 'role_text': 'WEG-Verwalter',
+               'responsibility': 'Barmbek', 'phone': '0171 222', 'phone_type': 'mobile'},
+              {'id': 'c3', 'person': 'Cem Kaya', 'role': 'billing_staff', 'role_text': 'Betriebskostenabrechnung',
+               'phone': '040 1-9', 'phone_type': 'other'},
+              {'id': 'c4', 'person': 'Dora Lenz', 'role': 'staff', 'role_text': None},
+              {'id': 'c5', 'person': 'Eva Mai', 'role': 'head_of_department', 'role_text': 'Leiterin Mietverwaltung'},
+          ]}
+    lines = export.other_contacts(an).split('\n')
+    assert lines == ['Ben Ott – WEG-Verwalter – Barmbek – 0171 222',
+                     'Cem Kaya – Betriebskostenabrechnung',        # unconfirmed number left out
+                     'Eva Mai – Leiterin Mietverwaltung']
