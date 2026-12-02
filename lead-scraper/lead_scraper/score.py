@@ -329,8 +329,10 @@ def _closeness(c: dict) -> int:
 
 
 def _personal_phone(c: dict, lead: dict) -> bool:
+    """KPI 3: a number tied to the person, not the main line, and confirmed personal
+    (mobile, or the page calls it Durchwahl/direkt). Other numbers next to a name are office lines."""
     pk = phone_key(c.get('phone'))
-    return bool(pk) and pk != phone_key(lead.get('main_phone'))
+    return bool(pk) and pk != phone_key(lead.get('main_phone')) and c.get('phone_type') in ('mobile', 'direct_dial')
 
 
 def _role_label(c: dict) -> str:
@@ -478,11 +480,13 @@ def score_lead(db, lead_id: str, today: date | None = None, commit: bool = True)
     return out
 
 
-def score_all(db, today: date | None = None, batch: str | None = None) -> dict:
-    """Score every non-excluded lead (optionally one batch). Returns lead counts per tier."""
+def score_all(db, today: date | None = None, batch: str | None = None, sample: str | None = None) -> dict:
+    """Score every non-excluded lead (optionally one batch / research sample). Returns counts per tier."""
     sql, args = 'SELECT id FROM leads WHERE excluded IS NULL', ()
     if batch is not None:
         sql, args = sql + ' AND batch = ?', (batch,)
+    if sample is not None:
+        sql, args = sql + ' AND sample = ?', (*args, sample)
     counts = {'A': 0, 'B': 0, 'C': 0}
     for r in rows(db, sql + ' ORDER BY id', args):
         counts[score_lead(db, r['id'], today, commit=False)['tier']] += 1

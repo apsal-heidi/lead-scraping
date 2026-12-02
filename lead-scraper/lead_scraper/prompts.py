@@ -9,7 +9,7 @@ from __future__ import annotations
 from .core import BILLING, CONTRACT_SIGNAL, METER_SETUP, PHONE_TYPE, QUALIFIER, ROLES, SCOPE, SEGMENTS, UNIT_TYPE
 
 SERVICES = ('residential_management', 'broker_only', 'commercial_only', 'cleaning_only',
-            'metering_service', 'unclear')
+            'metering_service', 'not_property_manager', 'unclear')
 CARETAKER_ROLES = ('manages', 'meter_access', 'neither')
 FACT_KPIS = (1, 2, 5, 6, 7, 8, 10)
 
@@ -54,8 +54,9 @@ page says the owner/Geschäftsführer is also the Verwalter/Objektbetreuer.
 WEBSITE CHECK: services = what the company does: residential_management (manages flats; also
 if it sells/lets as well), broker_only (only Verkauf/Vermietung/Makler, no Verwaltung),
 commercial_only (only Gewerbe/Büro), cleaning_only (Gebäudereinigung only), metering_service
-(it IS a Messdienst/Ablesefirma), unclear. For anything but residential_management/unclear give
-ref+quote. caretaker_firm = Hausmeisterservice/Hausbetreuung firm; then caretaker_role:
+(it IS a Messdienst/Ablesefirma), not_property_manager (no real-estate management at all: shop,
+showroom, architect, lawyer, developer/builder only, financing, software, ...), unclear. For anything
+but residential_management/unclear give ref+quote showing what the company does. caretaker_firm = Hausmeisterservice/Hausbetreuung firm; then caretaker_role:
 manages (also manages buildings), meter_access (coordinates meter reading access), neither;
 with ref+quote."""
 

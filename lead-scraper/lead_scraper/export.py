@@ -12,7 +12,7 @@ import json
 from datetime import date
 from pathlib import Path
 
-from .core import DATA, KPI_NAMES, SEGMENTS, norm, rows
+from .core import DATA, KPI_NAMES, SEGMENTS, norm, phone_key, rows
 from .score import (ROLE_LABEL, TIER_ORDER, TYPE_LABEL, _personal_phone, analyse, fact_date,
                     fmt_int, score_lead, units_text)
 
@@ -95,6 +95,16 @@ def _role_text(c: dict) -> str:
 
 
 # ---------------------------------------------------------------- sales view
+def _office_phones(lead: dict, c: dict | None) -> str:
+    """Main line, plus a number printed next to the contact that is not confirmed as personal."""
+    main = lead.get('main_phone') or ''
+    if c and phone_key(c.get('phone')) and not _personal_phone(c, lead) \
+            and phone_key(c.get('phone')) != phone_key(main):
+        extra = f"{norm(c['phone'])} (bei {norm(c.get('person'))} angegeben)"
+        return f'{main}\n{extra}' if main else extra
+    return main
+
+
 def sales_row(an: dict) -> list:
     lead, s, c = an['lead'], an['score'], an['best_contact']
     zust = ''
@@ -112,7 +122,7 @@ def sales_row(an: dict) -> list:
         _role_text(c) if c else '',
         zust,
         norm(c.get('phone')) if c and _personal_phone(c, lead) else '',
-        lead.get('main_phone') or '',
+        _office_phones(lead, c),
         lead.get('general_email') or '',          # personal e-mail is not in the sheet (PLAN 3)
         s.get('call_notes') or '',
         gaps,
@@ -227,9 +237,9 @@ def _needles(kpi: int, v: dict) -> list[str]:
     return out
 
 
-def full_rows(db, batch: str | None = None, today: date | None = None):
+def full_rows(db, batch: str | None = None, today: date | None = None, lead_ids=None):
     """-> (leads rows, contacts rows, evidence rows), each header first."""
-    views = sorted((_view(db, r['id'], today) for r in _leads(db, batch)), key=_sort_key)
+    views = sorted((_view(db, r['id'], today) for r in _leads(db, batch, lead_ids)), key=_sort_key)
     leads = [list(FULL_HEADER)] + [full_row(an) for an in views]
     contacts, evidence = [list(CONTACTS_HEADER)], [list(EVIDENCE_HEADER)]
     for an in views:
@@ -262,16 +272,17 @@ def _write_csv(path: Path, data: list[list]) -> None:
 
 
 def export_batch(db, batch: str | None = None, out_dir: Path | str | None = None,
-                 sales_lead_ids=None, today: date | None = None) -> list[list]:
+                 sales_lead_ids=None, today: date | None = None, lead_ids=None,
+                 tag: str | None = None) -> list[list]:
     """Write sales-, full-, contacts- and evidence-<batch>.csv; return the sales rows (header first).
 
     `sales_lead_ids` limits the sales view (e.g. to `select_test_leads`); the full view always
-    holds every non-excluded lead of the batch.
+    holds every non-excluded lead of the batch (or of `lead_ids`, e.g. one research sample).
     """
     out = Path(out_dir) if out_dir else EXPORTS
-    tag = batch if batch is not None else 'all'
+    tag = tag or (batch if batch is not None else 'all')
     sales = sales_rows(db, batch, sales_lead_ids, today)
-    leads, contacts, evidence = full_rows(db, batch, today)
+    leads, contacts, evidence = full_rows(db, batch, today, lead_ids)
     _write_csv(out / f'sales-{tag}.csv', sales)
     _write_csv(out / f'full-{tag}.csv', leads)
     _write_csv(out / f'contacts-{tag}.csv', contacts)
@@ -283,14 +294,14 @@ def export_batch(db, batch: str | None = None, out_dir: Path | str | None = None
 TEST_SHARE = (('A', 0.6), ('B', 0.3), ('C', 0.1))
 
 
-def select_test_leads(db, batch: str | None, n: int = 40, today: date | None = None) -> list[str]:
+def select_test_leads(db, batch: str | None, n: int = 40, today: date | None = None, lead_ids=None) -> list[str]:
     """Pick `n` sales-test leads: ~60% A, ~30% B, ~10% C as control when available.
 
     Shortfalls in one tier are filled from B, then A, then C. Within a tier, leads with a named
     contact and a phone come first, then by Fit, Access and id, so the pick is deterministic.
     """
     pools: dict[str, list] = {'A': [], 'B': [], 'C': []}
-    for r in _leads(db, batch):
+    for r in _leads(db, batch, lead_ids):
         an = _view(db, r['id'], today)
         c, lead = an['best_contact'], an['lead']
         named = bool(c and norm(c.get('person')))

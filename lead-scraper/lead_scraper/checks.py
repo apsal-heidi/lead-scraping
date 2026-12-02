@@ -260,12 +260,15 @@ NONTARGET_TERMS = {
     'commercial_only': r'gewerb|büro|einzelhandel|logistik|commercial|office',
     'cleaning_only': r'reinigung|cleaning|glasreinigung|unterhaltsreinigung',
     'metering_service': r'messdienst|ablese|ablesung|zähler|heizkostenabrechnung|submetering|heizkostenverteiler|verbrauchserfassung',
+    # no wording rule (any business); guarded by the residential check: no segment, no building manager
+    'not_property_manager': None,
 }
 CARETAKER_TERMS = r'hausmeister|hauswart|hausbetreuung|objektservice|objektbetreuung|facility|gebäudeservice'
 GROUP_TERMS = r'unternehmensgruppe|firmengruppe|\bgruppe\b|konzern|holding|tochtergesellschaft|tochterunternehmen|schwestergesellschaft|verbund'
 REGION_TERMS = r'mitgliedsunternehmen|mitgliedunternehmen|bundesweit|deutschlandweit|standorten|niederlassungen|in der region|unserer mitglieder|alle mitglieder'
 OWNER_WORDS = r'inhaber|geschäftsführ|eigentümer|gründer|vorstand'
 MANAGER_WORDS = r'verwalter|objektbetreu|bestandsbetreu|kundenbetreu|hausbewirtschaft|ansprechpartner|betreut'
+PERSONAL_LINE_WORDS = r'durchwahl|direktwahl|\bdirekt\b|tel\.?\s*direkt|direct|persönlich|mobil|handy'
 
 PROVIDERS = {  # alias regex -> canonical name
     r'\bista\b': 'ista', r'techem': 'Techem', r'brunata|metrona': 'Brunata-Metrona',
@@ -723,16 +726,17 @@ def check_contact(item: dict, ctx: Ctx) -> dict:
         elif main and phone_key(phone) == main:
             out['notes'].append('phone is the office main line')
         else:
+            # A second office number next to a name is not proof of a personal line. Personal only
+            # when it is a mobile number or the page itself says so (Durchwahl, direkt, ...).
             out['phone'] = norm(phone)
             k = phone_key(phone)
             if re.match(r'^01[567]', k):
                 out['phone_type'] = 'mobile'
-            elif item.get('phone_type') in PHONE_TYPE and item.get('phone_type') != 'mobile':
-                out['phone_type'] = item['phone_type']
-            elif main and k[:6] == main[:6]:
+            elif has(PERSONAL_LINE_WORDS, q):
                 out['phone_type'] = 'direct_dial'
             else:
                 out['phone_type'] = 'other'
+                out['notes'].append('number next to the name, not confirmed as a personal line')
     email = item.get('email')
     if email:
         if email_in_quote(email, q):
@@ -797,7 +801,7 @@ def check_website(wc: dict | None, ctx: Ctx, facts_ok: list[dict], contacts_ok: 
             any(c['role'] == 'building_manager' for c in contacts_ok)
         if not a:
             rej.append({**item, 'reason': err})
-        elif not has(NONTARGET_TERMS[svc], a.quote):
+        elif NONTARGET_TERMS[svc] and not has(NONTARGET_TERMS[svc], a.quote):
             rej.append({**item, 'quote': a.quote, 'reason': f'no {svc} wording in quote'})
         elif svc != 'metering_service' and residential:
             rej.append({**item, 'quote': a.quote,

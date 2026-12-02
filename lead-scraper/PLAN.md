@@ -25,7 +25,7 @@ Work runs in two stages, in this order:
 
 1. **Collect the lead list.** Find every candidate company across Germany (top cities first),
    remove duplicates, set aside non-targets. Cheap: no model calls except the web-search gap fill
-   (4.2) and an optional name classifier (4.4).
+   (4.2) and a name classifier (4.4).
 2. **Research the KPIs.** Read each lead's own pages and other public sources. Extract the sheet
    KPIs with quotes, check them in code, score, and publish to a Google Sheet.
 
@@ -52,7 +52,7 @@ Work runs in two stages, in this order:
 | Model provider | **OpenAI API** for web search and fact extraction. Key file `../openai.key` (git-ignored). |
 | Priority | Higher-quality leads with a higher chance of conversion over number of leads or KPI coverage. Nothing dropped for quality: sales filters by scores. |
 | Conversion | **Demo booked** |
-| Exclusions | One list, used everywhere (4.3): brokers (Makler only), metering competitors, cleaning firms, commercial-only managers, closed businesses. Managers with both apartments and commercial property are kept. Caretakers are kept and flagged, decided case by case. |
+| Exclusions | One list, used everywhere (4.3): brokers (Makler only), metering competitors, cleaning firms, commercial-only managers, closed businesses, and businesses that are not property managers at all (e.g. a fashion showroom filed under real estate). Managers with both apartments and commercial property are kept. Caretakers are kept and flagged, decided case by case. |
 | Research order | Collect and filter first, then research. The Deep pass runs on **every** non-excluded lead, in wave order, not Fit order. The budget is a safety stop only. |
 | Scores | Fit and Access (2.4). Fit order: meters read in person > contract end > billing method > rest. Tender = weakest contract-end signal (2 points). Billing: external 15 > mixed 12 > in-house 10. Contract "hot" window: 12 months. Association scores once (VDIV 5, other 2); all memberships shown. Fit capped at 100. Tier A needs meters read in person or a contract signal. Access targets the **building manager** for every type, one best contact per type, no size dependence. |
 | Call notes | Per lead, in German: only valid, lead-specific points worth knowing before a call, built from evidence. No scripted sentences, no generic points, no fixed order (2.5). |
@@ -70,7 +70,7 @@ Work runs in two stages, in this order:
 |---|---|---|---|---|---|
 | 1 | **Portfolio size** | Number of apartments the company manages or owns | integer, qualifier (`exact` / `approx` / `at_least`), unit type (`residential` / `mixed` / `unspecified`), scope (`company` / `group` / `region`), band (<100, 100–999, 1,000+ = key account) | Own website (Über uns, Leistungen), annual reports, association member profiles, job ads ("wir verwalten 3.000 Einheiten") | 18% (13% usable) |
 | 2 | **Segment** | What the company manages | multi: `WEG`, `rental` (Mietverwaltung), `own_stock` (Eigenbestand, e.g. Genossenschaft) | Own website, directory category | 73% |
-| 3 | **Personal contact number** | Phone number of a named person that is **not** the office main line | number, type (`mobile` / `direct_dial` / `other`), linked person | Impressum, Team and Kontakt pages, PDFs | ~22% (named contact with direct line) |
+| 3 | **Personal contact number** | Phone number of a named person that is **not** the office main line, and is confirmed personal: a mobile number, or the page calls it Durchwahl / direkt | number, type (`mobile` / `direct_dial`), linked person; other numbers next to a name are stored as `other` and shown as office lines | Impressum, Team and Kontakt pages, PDFs | ~22% (named contact with direct line) |
 | 4 | **Role of contact person** | Role of each named contact, per management type, with the buildings they are responsible for | role: `building_manager` (= the sheet's "property manager": Verwalter, Objektbetreuer, Bestandsbetreuer), `CEO_owner` (= "CEO": Geschäftsführer, Inhaber, Vorstand), `staff`; plus two roles added for Access: `billing_staff` (Betriebs-/Heizkostenabrechnung) and `head_of_department`. Also: role text as written; type `WEG` / `rental` / `own_stock` (or none stated); responsibility (buildings, addresses, districts as published); flag when the owner is also the building manager | Team and contact pages, Impressum, cooperatives' neighbourhood contact lists, job ads | 55% named contact (one per company; per-building yield measured in the pilot) |
 | 5 | **Current meter reading setup** | Can meters be read remotely? | `not_remote_readable` (on-site reading, Ableser, Ablesetermin), `retrofit_planned`, `remote_readable`; one value per building group when they differ | Tenant info pages, notices, FAQs, job ads | ~13% any metering fact, 2% deadline signal |
 | 6 | **Current meter provider** | Metering company used today | normalised name (ista, Techem, Brunata-Metrona, Minol, Kalo, …) or `in_house` | Website, tenant portal links, tenant notices | ~1% |
@@ -217,7 +217,7 @@ not depend on company size.**
 
 | Channel | Points |
 |---|---|
-| Personal number of that person (KPI 3: any type, i.e. a number tied to the person in the same quote and different from the office main line) | 30 |
+| Personal number of that person (KPI 3: tied to the person in the same quote, different from the office main line, and mobile or labelled Durchwahl/direkt) | 30 |
 | Otherwise, the lead has an office line or a general e-mail | 10 |
 | No channel at all | 0 |
 
@@ -316,7 +316,7 @@ Not carried over, because they are not in the sheet or were assumptions:
 
 ## 4. Stage 1: collect the lead list
 
-No model calls, except the web-search gap fill (4.2) and the optional classification step (4.4).
+No model calls, except the web-search gap fill (4.2) and the name classifier (4.4).
 
 ### 4.1 Geography backbone
 
@@ -382,6 +382,8 @@ honest User-Agent.
    - cleaning firms
    - commercial-only managers
    - closed businesses (Overture `operating_status`, dead websites)
+   - not a property manager at all: other businesses that Overture files under real estate
+     (shops, showrooms, trades, lawyers, insurers, ...)
 
    This step uses a keyword rule on name and Overture category, before any paid step, plus a hand
    check of 50 random kept and 50 random excluded rows per wave. Non-targets the name can't reveal
@@ -396,11 +398,21 @@ honest User-Agent.
    need fixing before the next wave. Berlin stays a second benchmark: the case-study Google list
    gives a direct comparison there.
 
-### 4.4 Optional: cheap classifier for borderline names
+### 4.4 Name classifier for borderline names
 
-For names the keyword rule can't decide (e.g. "XY Immobilien"), use one OpenAI nano-class call on
-name, Overture category and website title to label it property manager / broker / service / other.
-Run it in batches through the Batch API.
+Leads whose name has no management term go to a cheap model call (50 names per call: name,
+Overture category, website domain). Labels: `property_manager` / `broker` / `not_property_manager`
+/ `unclear`. Only `broker` and `not_property_manager` exclude, and only when the name itself shows it; code checks
+that:
+- `broker` needs sales wording in the name (Makler, Vermittlung, Verkauf, a brokerage brand).
+- `not_property_manager` needs the model to point to the business word in the name (Glaserei,
+  Boutique, Kanzlei, ...). Real-estate, developer, holding and generic words never count, and a
+  name with a real-estate word (Immobilien, Wohnungs-, Grundstücks-, Verwaltung) is never excluded.
+- Everything else is `unclear` and is decided by the website check (5.1 step 5).
+- Developers (Bauträger, Projektentwicklung) stay in: they may manage what they built.
+
+Model: the mini model (nano ignored "when in doubt: unclear" in the first test). Name-excluded
+leads go to the Excluded tab with the label, so a wrong one can be revived.
 
 ### 4.5 Stage 1 output
 
@@ -451,8 +463,9 @@ scores, and sales decides whom to filter.
    - Team, Kontakt, Über uns, Leistungen, Mieterservice/FAQ
    - linked PDFs (pdftotext, OCR fallback)
 3. **Extract** with one OpenAI call per lead, using **Structured Outputs** (strict JSON schema).
-   - The model returns, per KPI: value, `block_id`, and start/end offsets of the supporting text.
-   - Code slices the quote from the saved block (2.2), so the model never retypes it.
+   - The model returns, per KPI: value, block ref and a short exact quote from that block.
+   - Code finds the quote in the saved block and slices the full sentence, list item or table row
+     around it (2.2); that slice, not the model's text, is stored as evidence.
    - This removes the quote mismatches and repair calls that made up 15 of 35 calls in the Berlin
      pilot.
 4. **Check in code (no model reviewer):**
@@ -463,7 +476,8 @@ scores, and sales decides whom to filter.
      person's name.
    - The known traps (section 6) are coded as rules.
 5. **Non-target website check:** if the extracted services show broker-only (sales and letting,
-   no management), commercial-only, cleaning-only or metering services, the lead moves to the
+   no management), commercial-only, cleaning-only, metering services, or no property management at
+   all (another business; only when no residential segment or building manager was found), the lead moves to the
    Excluded tab with the quote as the reason. Caretaker firms get their `caretaker_check` role
    recorded (also manages buildings / coordinates meter access / neither).
 6. **Association:** from directory hits in Stage 1, plus "Mitglied im …" text or logo alt text on
@@ -558,7 +572,7 @@ OpenAI costs are reviewed after the pilot (M4).
 | # | Mistake in the case study | Rule in the rewrite |
 |---|---|---|
 | 1 | A second model reviewed every fact. It cost about 7× more, rejected good facts over wording, and didn't change sales decisions. | No model reviewer. Code checks only (5.1 step 4) plus hand checks (Check pass, fact samples). |
-| 2 | Exact quote matching was too strict; loose matching let invented facts through. | Span-anchored quotes: code slices them from block offsets (2.2). Numbers, phones and e-mails must be inside the slice. |
+| 2 | Exact quote matching was too strict; loose matching let invented facts through. | Span-anchored quotes: the model copies a short quote, code locates it in the block and slices the sentence around it (2.2). Numbers, phones and e-mails must be inside the slice. |
 | 3 | Malformed output triggered repair calls (15 of 35 calls). | Structured Outputs with a strict schema. |
 | 4 | Parking spaces counted as flats. | Rule: units must be Wohnungen/Wohneinheiten/Einheiten; Stellplätze/Garagen are rejected. |
 | 5 | Regional totals read as city totals; group totals read as one company. | Store `scope` (`company` / `group` / `region`) and the geography as written. Only `company` scope scores. Never add up numbers. |
@@ -649,7 +663,7 @@ uses, a check for the call-notes point types (2.5).
 | 2 | Monthly budget cap for OpenAI | $300 for the pilot; reviewed at M4 |
 | 3 | Google Places key for the sales-test reviews: which project holds the remaining free credits, and how many requests do they cover? | Request cap set from the remaining credit balance before any call |
 | 4 | Google Sheet: new sheet, or tabs added to the Criteria sheet? | New sheet; the Criteria sheet stays the spec |
-| 5 | Does a direct-dial extension (Durchwahl) count as a "personal contact number", or only mobile numbers? | Both count; the type is stored |
+| 5 | Does a direct-dial extension (Durchwahl) count as a "personal contact number", or only mobile numbers? | **Decided:** a number counts as personal only if it is a mobile number or the page calls it a personal line (Durchwahl, direkt). A second office number printed next to a name is not proof; it is shown as an office line ("bei Name angegeben"). Extension-only numbers ("-23") are not combined with the main line. |
 | 6 | Who hand-labels the benchmark cohort (M1), checks fact samples and checks A leads? | apsal-heidi: ~2 h per fact sample, ~2 min per A lead |
 | 7 | Who on the sales team calls the M3b pilot leads, and when? | To agree before M3 ends |
 | 8 | Overture places licence and attribution terms (CDLA-Permissive-2.0 or ODbL?) | Check before M2; record the answer in 4.2 |

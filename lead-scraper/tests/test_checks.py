@@ -219,8 +219,20 @@ def test_personal_number_rule():
     r = check_contact(contact('Anna Schmidt', 'p1:b1', 'Frau Anna Schmidt, Objektbetreuerin für Altona',
                               role_text='Objektbetreuerin', responsibility='Altona und Ottensen',
                               phone='040 123456-23', phone_type='direct_dial', email='a.schmidt@x.de'), c)
-    assert r['reason'] is None and r['phone'] == '040 123456-23' and r['phone_type'] == 'direct_dial'
+    # a second office number next to the name is kept but not confirmed as personal (no wording)
+    assert r['reason'] is None and r['phone'] == '040 123456-23' and r['phone_type'] == 'other'
+    assert 'not confirmed as a personal line' in ' '.join(r['notes'])
     assert r['email'] == 'a.schmidt@x.de' and r['responsibility'] == 'Altona und Ottensen'
+    # the page calls it Durchwahl -> personal line; mobile numbers are always personal
+    c2 = ctx(page('p1', kind='team', url='https://x.de/team',
+                  b0='Frau Anna Schmidt, Objektbetreuerin, Durchwahl 040 123456-23',
+                  b1='Herr Tim Ott, Verwalter, Tel. 0171 2345678'))
+    r = check_contact(contact('Anna Schmidt', 'p1:b0', 'Frau Anna Schmidt, Objektbetreuerin, Durchwahl 040 123456-23',
+                              role_text='Objektbetreuerin', phone='040 123456-23'), c2)
+    assert r['phone_type'] == 'direct_dial'
+    r = check_contact(contact('Tim Ott', 'p1:b1', 'Herr Tim Ott, Verwalter, Tel. 0171 2345678',
+                              role_text='Verwalter', phone='0171 2345678', phone_type='other'), c2)
+    assert r['phone_type'] == 'mobile'
     # main line is never personal
     r = check_contact(contact('Clara Vogel', 'p1:b3', 'Zentrale: 040 123456-0, Frau Clara Vogel', role='staff',
                               phone='040 123456-0'), c)
@@ -316,3 +328,18 @@ def test_meter_wording_from_neighbouring_sentence_but_smoke_never_widened():
     assert r['status'] == 'found' and r['quote'].startswith('Der Ableser kommt')
     r = check_fact(fact(6, 'p1:b2', 'Die Rauchwarnmelder wartet Minol', provider='Minol'), c)
     assert r['status'] == 'rejected' and 'Rauchwarnmelder' in r['reason']
+
+
+def test_not_property_manager_exclusion():
+    p = page(b1='TOMMY HILFIGER Showroom Hamburg: Mode für Damen und Herren.',
+             b2='Wir verwalten 300 Mietwohnungen in Hamburg.')
+    c = ctx(p)
+    acc, _ = check_output({'facts': [], 'contacts': [],
+                           'website_check': wc('not_property_manager', 'p1:b1', 'Showroom Hamburg: Mode für Damen und Herren')}, c)
+    w = [a for a in acc if a['type'] == 'website']
+    assert w and w[0]['verdict'] == 'not_property_manager'
+    # a residential segment on the site keeps it as a target
+    acc, rej = check_output({'facts': [fact(2, 'p1:b2', 'Wir verwalten 300 Mietwohnungen', segment='rental')],
+                             'contacts': [],
+                             'website_check': wc('not_property_manager', 'p1:b1', 'Showroom Hamburg: Mode für Damen und Herren')}, c)
+    assert not [a for a in acc if a['type'] == 'website']
