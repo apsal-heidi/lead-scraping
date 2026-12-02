@@ -1,0 +1,12 @@
+# secrets
+openai.key
+*.key
+*.env
+!*.env.example
+
+# local data (contact data stays local)
+data/
+output/
+runs/
+__pycache__/
+.venv/

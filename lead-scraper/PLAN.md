@@ -1,0 +1,655 @@
+# Lead Scraper Germany: plan
+
+Status: draft, 2 Dec 2026. Owner: apsal-heidi.
+
+## 1. Goal
+
+Build a list of every German property manager and housing company that could buy Heidi, then
+research each one for the KPIs in the **Criteria sheet**
+([Google Sheet](https://docs.google.com/spreadsheets/d/1UQMyi8qdUtK4yyDruV_Dlrv3fIPHXLW3DR4Zpf-jaG8)).
+Every KPI value carries evidence: the source URL and a quote from that page.
+
+**Priority: lead quality, not lead count or KPI coverage.**
+
+A short list of leads with a high chance of converting (demo booked) beats a long list with high
+KPI coverage. The short list is the top of the ranked sheet. In practice:
+
+- Research focuses on the facts that drive conversion: meter reading, contract end, billing
+  method, and the building manager (5.0).
+- A wrong fact is worse than a missing one (precision over recall).
+- No lead is dropped for quality. Scores and a Checked column guide sales, and sales decides
+  whom to filter.
+- Success is measured by demos booked (section 7), not by how many leads or KPI cells are filled.
+
+Work runs in two stages, in this order:
+
+1. **Collect the lead list.** Find every candidate company across Germany (top cities first),
+   remove duplicates, set aside non-targets. Cheap: no model calls except the web-search gap fill
+   (4.2) and an optional name classifier (4.4).
+2. **Research the KPIs.** Read each lead's own pages and other public sources. Extract the sheet
+   KPIs with quotes, check them in code, score, and publish to a Google Sheet.
+
+### Inputs and how much each is trusted
+
+| Input | Role |
+|---|---|
+| Criteria sheet (10 KPIs) | **Source of truth.** What a lead record must contain. |
+| Case study (`/home/apsal/workspace/case-study`, [dashboard](https://apzl.github.io/case-study-dashboard/index.html)) | Berlin prototype. Its KPIs, scores and tiers are **assumptions**. Its lessons are kept (section 6). Its code is **not** ported; this is a fresh rewrite. |
+| Case-study notes (`docs/design-notes.md`, `docs/results.md`, development journal, `research/scaling-blockers.md`) | Lists of mistakes to avoid (section 6). |
+| Berlin prototype database: 2,009 companies after dedup, 1,115 final leads, 7,216 quoted facts | Benchmark cohort for measuring the new pipeline (section 7). |
+
+### Decisions taken (2 Dec 2026)
+
+| Topic | Decision |
+|---|---|
+| Code base | Fresh rewrite in `lead-scraper/`; the case study is used as a reference only |
+| Destination | Google Sheet |
+| Rollout | Top cities first (~80 cities over 100k inhabitants), then the rest of Germany |
+| Paid contact/data enrichment | Decide after the pilot, based on measured coverage gaps |
+| Discovery source | **Overture Maps Places** (free bulk data) instead of Google Places Text Search |
+| Tenant concerns source | Google Places reviews for the **30–50 sales-test leads only** (M3b), paid from the remaining free credits, to see how often reviews exist and mention metering. Decide after. |
+| monday.com CRM | Ignored for now; merged later (section 9) |
+| Model provider | **OpenAI API** for web search and fact extraction. Key file `../openai.key` (git-ignored). |
+| Priority | Higher-quality leads with a higher chance of conversion over number of leads or KPI coverage. Nothing dropped for quality: sales filters by scores. |
+| Conversion | **Demo booked** |
+| Exclusions | One list, used everywhere (4.3): brokers (Makler only), metering competitors, cleaning firms, commercial-only managers, closed businesses. Managers with both apartments and commercial property are kept. Caretakers are kept and flagged, decided case by case. |
+| Research order | Collect and filter first, then research. The Deep pass runs on **every** non-excluded lead, in wave order, not Fit order. The budget is a safety stop only. |
+| Scores | Fit and Access (2.4). Fit order: meters read in person > contract end > billing method > rest. Tender = weakest contract-end signal (2 points). Billing: external 15 > mixed 12 > in-house 10. Contract "hot" window: 12 months. Association scores once (VDIV 5, other 2); all memberships shown. Fit capped at 100. Tier A needs meters read in person or a contract signal. Access targets the **building manager** for every type, one best contact per type, no size dependence. |
+| Call notes | Per lead, in German: only valid, lead-specific points worth knowing before a call, built from evidence. No scripted sentences, no generic points, no fixed order (2.5). |
+
+---
+
+## 2. KPIs: the sheet is the spec
+
+### 2.1 Sheet KPIs mapped to definitions, sources and Berlin yield
+
+"Berlin yield" means the share of researched Berlin companies where the prototype found the fact
+(`docs/results.md`). It shows what to expect from public sources.
+
+| # | Sheet KPI | Definition used in the pipeline | Values | Main public sources | Berlin yield |
+|---|---|---|---|---|---|
+| 1 | **Portfolio size** | Number of apartments the company manages or owns | integer, qualifier (`exact` / `approx` / `at_least`), unit type (`residential` / `mixed` / `unspecified`), scope (`company` / `group` / `region`), band (<100, 100–999, 1,000+ = key account) | Own website (Über uns, Leistungen), annual reports, association member profiles, job ads ("wir verwalten 3.000 Einheiten") | 18% (13% usable) |
+| 2 | **Segment** | What the company manages | multi: `WEG`, `rental` (Mietverwaltung), `own_stock` (Eigenbestand, e.g. Genossenschaft) | Own website, directory category | 73% |
+| 3 | **Personal contact number** | Phone number of a named person that is **not** the office main line | number, type (`mobile` / `direct_dial` / `other`), linked person | Impressum, Team and Kontakt pages, PDFs | ~22% (named contact with direct line) |
+| 4 | **Role of contact person** | Role of each named contact, per management type, with the buildings they are responsible for | role: `building_manager` (= the sheet's "property manager": Verwalter, Objektbetreuer, Bestandsbetreuer), `CEO_owner` (= "CEO": Geschäftsführer, Inhaber, Vorstand), `staff`; plus two roles added for Access: `billing_staff` (Betriebs-/Heizkostenabrechnung) and `head_of_department`. Also: role text as written; type `WEG` / `rental` / `own_stock` (or none stated); responsibility (buildings, addresses, districts as published); flag when the owner is also the building manager | Team and contact pages, Impressum, cooperatives' neighbourhood contact lists, job ads | 55% named contact (one per company; per-building yield measured in the pilot) |
+| 5 | **Current meter reading setup** | Can meters be read remotely? | `not_remote_readable` (on-site reading, Ableser, Ablesetermin), `retrofit_planned`, `remote_readable`; one value per building group when they differ | Tenant info pages, notices, FAQs, job ads | ~13% any metering fact, 2% deadline signal |
+| 6 | **Current meter provider** | Metering company used today | normalised name (ista, Techem, Brunata-Metrona, Minol, Kalo, …) or `in_house` | Website, tenant portal links, tenant notices | ~1% |
+| 7 | **End of contract** | End date of the contract with the current provider | date or year; signal (`end_date`, `switch_intent`, `tender`) | Website or news (announced switch), rarely published. A tender only if a crawled page or search result happens to mention one (no dedicated tender search; see 8.9). **Mostly a sales-call field.** | <1% |
+| 8 | **Billing method** | Who prepares the heating/utility cost bill | `in_house`, `external_provider`, `mixed` (part of the portfolio billed in-house and part by an outside provider, e.g. by building or by cost type) | Website (Leistungen, Mieterservice), job ads ("Heizkostenabrechnung") | ~13% |
+| 9 | **Tenant concerns** | Metering complaints tenants post online | count of metering-related reviews / reviews read, themes (late bill, estimated reading, back payment, missed appointment), latest date, quote **without reviewer name** | Google reviews, **sales-test leads only** (5.1 step 8) | new, not collected in Berlin |
+| 10 | **Association** | Membership in a trade or housing association | multi: `VDIV` (+ state branch), `BVI`, `BBU` (Berlin-Brandenburg), other GdW regional associations (VNW, VdW Bayern, VdW Rheinland Westfalen, vbw, …), `Haus & Grund`, `IVD`, other. All memberships are shown. | Association member directories, "Mitglied im …" text and logos on the website | 20% VDIV in Berlin |
+
+### 2.2 Rules that apply to every KPI
+
+**Status of each KPI cell.** Unknown is not "no". The Berlin run showed most metering facts are
+never published, and the sheet must keep that visible so sales asks on the call.
+
+| Status | Meaning | Scores? |
+|---|---|---|
+| `found` | Value with direct, current evidence | yes |
+| `found_indirect` | Value with indirect evidence, e.g. a provider named only in a privacy notice | no; shown with "(indirect)" |
+| `not_published` | Sources read, nothing found. Also used when the only evidence is older than 2 years (`historical`); the old fact stays on the Evidence tab, flagged historical. | no |
+| `not_researched` | Not looked at yet | no |
+| `rejected` | A checker found the fact wrong (5.0, Check). Kept in the database, removed from the sheet; the lead is re-scored. | no |
+
+**Evidence.** Every value has a URL, a quote and the date read.
+
+- Code slices the supporting span from the saved page: one sentence, one list item or one table
+  row, at most ~50 words.
+- The sheet shows up to 20 words of it, centred on the value.
+- "Same quote" (e.g. a phone and the person's name) means the same sentence, list item or table
+  row.
+- Search snippets are never evidence; the original page is fetched and checked.
+
+**Scores use `found` values only.** One quote can score in only one KPI. If the same quote gives
+both a provider name and external billing ("Abrechnung durch ista"), billing scores and the
+provider is shown without points.
+
+**Research gaps column:** lists the priority 1–3 KPIs (5, 7, 8) and the building manager when their
+status is `not_published` or `not_researched`, e.g. "ask: meter reading, contract end". Sales asks
+about these on the call.
+
+### 2.3 Base fields (needed to identify a lead; not KPIs)
+
+Company name, legal form, street, postcode, city, state (Bundesland), website, office main line,
+general e-mail, source IDs (Overture ID, directory URL or search URL; Google place ID when matched
+for reviews), discovery sources, duplicate cluster ID, exclusion reason (if excluded), research
+status (`not_started` / `qualify_done` / `deep_done`), last researched date.
+
+### 2.4 Prioritisation: Fit and Access
+
+Two separate scores, as in the case study, rebuilt on the sheet KPIs:
+
+- **Fit** answers "is this a good customer now?"
+- **Access** answers "can sales reach the building manager?"
+
+One combined score would hide the second question: a big manager with only an info@ address
+would look as good as one whose building manager has a published direct number.
+
+**Fit (0–100, capped).** The order follows the sales priority:
+
+1. Meters read in person
+2. End of contract with the current provider
+3. Current billing method
+4. The rest
+
+| Priority | KPI | Value | Points |
+|---|---|---|---|
+| 1 | Meter reading setup (5) | `not_remote_readable` for at least one building group | **35** |
+| | | `retrofit_planned` | 20 |
+| | | `remote_readable` | 0, shown as "remote-readable (known)" |
+| 2 | End of contract (7): **best signal only** | ends in under 12 months, or `switch_intent` | **25** |
+| | | ends in 12 to under 24 months | 15 |
+| | | ends in 24 months or later | 5 |
+| | | `tender` only, no end date | 2 |
+| 3 | Billing method (8) | `external_provider` / `mixed` / `in_house` | **15** / 12 / 10 |
+| 4 | Portfolio size (1) | 1,000+ / 100–999 / under 100 apartments | 10 / 7 / 3 |
+| 4 | Meter provider (6) | external provider named, direct evidence (not `in_house`, not indirect) | 5 |
+| 4 | Tenant concerns (9) | ≥1 metering-related review | 0 for now; weight decided at M4 (reviews exist only for test leads) |
+| 4 | Association (10) | VDIV (Heidi is VDIV's partner), else any other | 5, else 2 (scored once) |
+
+Notes on Fit:
+
+- **Maximum** is 35 + 25 + 15 + 10 + 5 + 5 = 95 today (100 if tenant concerns get 5 points at M4).
+  It is capped at 100 as a guard.
+- At their top values each level outweighs the next on its own (35 > 25 > 15 > 10). Lower values
+  can overlap (e.g. `in_house` 10 = 1,000+ apartments 10). The tier A rule below keeps the top
+  tier tied to priority 1–2 signals.
+- **Contract dates:**
+  - Months are counted from the scoring run.
+  - A year-only date counts as 31 Dec of that year.
+  - A past end date counts as `not_published`, and the research gaps say "ask: contract renewed?".
+- **Portfolio band:**
+  - Uses `company`-scope numbers only. Group and region totals are shown but not scored.
+  - `approx` and `at_least` use the stated number.
+  - `mixed` and `unspecified` unit types count.
+  - With several company-scope numbers, the most recent one is used.
+- Meters read in person are urgent: meters must be remote-readable from 1 Jan 2027, a month after
+  this plan.
+- **Segment (2) is a gate, not points.** A lead needs a `found` residential segment (WEG, rental,
+  own stock) to reach tier A or B. In the case study, "manages apartments +25" went to almost
+  every lead and separated nothing.
+
+**Tiers (rule-based):**
+
+| Tier | Rule |
+|---|---|
+| **A** | Segment found **and** either meters read in person (`not_remote_readable`) **or** a contract signal (ends in under 12 months, or `switch_intent`) |
+| **B** | Segment found, Fit ≥ 15, not A |
+| **C** | Everything else, including segment not found |
+
+Expect a small A tier: in Berlin only ~2% had a meter-reading signal and under 1% a contract
+signal. Most leads sit in B or C until sales fills the gaps on calls.
+
+**Access (0–100) = closeness to the buildings (0–70) + channel (0–30).**
+
+**Target: the building manager**, the person in charge of specific buildings or apartments. They
+are not necessarily the final decision-maker. They feel the metering pain day to day (reading
+appointments, missing access, estimated readings, tenant complaints, late meter data for the bill).
+They are the first point of contact who can pitch Heidi internally.
+
+This holds for **every type of management, including own stock**. In a housing company the board
+does not see the apartment-by-apartment metering problems; the Objektbetreuer does. **Access does
+not depend on company size.**
+
+**Contacts are kept per type and per building group.**
+
+- A lead can have several contacts: one or more per management type it runs (WEG, rental, own
+  stock).
+- Each contact records the buildings, addresses, districts or portfolio part they are responsible
+  for, when published.
+- Contacts with no type stated (owner, CEO, other staff, or a building manager whose type the page
+  doesn't say) count for every type the lead runs.
+- Typical places this is published: team pages ("Ihre Ansprechpartnerin für die Objekte in Altona"),
+  cooperatives' contact pages by neighbourhood or address, WEG contact lists, tenant service pages,
+  job ads.
+
+**Closeness to the buildings** (the same scale for every type):
+
+| Contact role (KPI 4) | WEG | Rental | Own stock | Points |
+|---|---|---|---|---|
+| **Building manager** of that type | WEG-Verwalter, Objektbetreuer WEG | Mietverwalter, Objektbetreuer | Objektbetreuer, Bestandsbetreuer, Kundenbetreuer, Hausbewirtschafter | **70** |
+| **Billing staff** (they meet meter data in the bill) | Abrechnung, Hausgeld | Betriebs-/Nebenkostenabrechnung | Betriebskosten, Heizkostenabrechnung | 60 |
+| **Head of department** (can route to building managers) | Leiter WEG-Verwaltung | Leiter Mietverwaltung | Leiter Bestandsmanagement, Technik, Betriebskosten | 50 |
+| **Owner / CEO / Vorstand** | | | | 40, or **70** if the same person is also the building manager (typical small firm) |
+| **Other staff** | | | | 15 |
+| No named person | | | | 0 |
+
+| Channel | Points |
+|---|---|
+| Personal number of that person (KPI 3: any type, i.e. a number tied to the person in the same quote and different from the office main line) | 30 |
+| Otherwise, the lead has an office line or a general e-mail | 10 |
+| No channel at all | 0 |
+
+So a lead with no named person but an office line gets Access 10, and one with nothing gets 0.
+
+Notes on Access:
+
+- **Same person:** the Impressum names the owner, and the team page or contact block lists the
+  same name as Verwalter or Ansprechpartner for buildings.
+- **Per type:** each management type the lead runs gets its own best contact and Access score.
+  Sales picks the contact for the product they pitch. The lead's overall Access is the highest of
+  these.
+- **Tie-break between equal contacts:** responsibility for named buildings published, then the
+  personal number, then the most recent page date.
+- **Label for sales**, e.g. "WEG: building manager, responsible for Altona/Ottensen, personal
+  number". The **Building manager found** flag is `yes` when the best contact's role points are 70.
+- The lead's KPI 3 and KPI 4 cells on the Leads tab show the overall best contact. The Contacts
+  tab lists all contacts.
+
+**Order on the sheet:** Tier → Fit → Access → Portfolio size (the number; unknown sizes last).
+
+**Calibration:** weights are starting values.
+
+- Pilot: sales calls leads across tiers (M3b). Demo rate and right-person rate per tier show
+  whether the ranking predicts conversion.
+- After the monday merge (section 9): Fit and Access weights are learned from demo outcomes (8.1).
+
+### 2.5 Call notes (Gesprächsnotizen)
+
+One cell per lead with the points worth knowing before dialling. Not a script: short notes, in
+German.
+
+**Rules:**
+
+- **Only valid, lead-specific points.** Each point states one fact about this lead from `found`,
+  direct evidence, with its source and an evidence link. Optionally it adds a few words on why the
+  fact matters.
+- **Nothing generic.** No product claims or boilerplate that would fit any lead. No indirect,
+  historical or rejected facts.
+- **Short:** at most 5 points. Order doesn't matter. If more than 5 apply, the higher-priority KPIs
+  (2.4) win.
+- **No evidence, no points.** A lead with no valid points gets only the "Fragen" line, or stays
+  empty.
+- **Built by code** from fixed German phrases per point type, filled with the lead's values. No
+  model writes free text, so nothing gets invented.
+
+**Point types that can appear** (only when the evidence exists):
+
+| Point type | Source | Example |
+|---|---|---|
+| Meters read in person | KPI 5 `not_remote_readable` | "Zähler werden vor Ort abgelesen (Aushang Ablesetermin, 03/2026): Fernablesepflicht seit 01.01.2027, Mieter dürfen Heizkosten um 3 % kürzen" |
+| Meters already remote-readable | KPI 5 `remote_readable` | "Zähler bereits fernablesbar (Mieterinfo, 2025)" |
+| Retrofit planned | KPI 5 `retrofit_planned` | "Umrüstung auf Funkzähler geplant (News, 09/2026)" |
+| Contract end or switch | KPI 7 | "Vertrag mit Techem endet 06/2027" / "Wechsel des Messdienstes angekündigt" |
+| Tenant metering complaints | KPI 9 (sales-test leads for now) | "3 von 5 Google-Bewertungen: verspätete Heizkostenabrechnung" |
+| Billing setup | KPI 8 / 6 | "Abrechnung durch ista" / "Heizkostenabrechnung in Eigenregie" / "teils intern, teils extern" |
+| Portfolio size | KPI 1 | "ca. 2.400 Wohnungen (Über uns): Key Account" |
+| VDIV member | KPI 10 | "VDIV-Mitglied: Heidi ist Kooperationspartner" |
+| Contact specifics | KPI 4 | "Frau X betreut die WEGs in Altona/Ottensen" / "Inhaber ist zugleich Verwalter" (only when it adds to the contact columns) |
+| Fragen (open questions) | research gaps (2.2) | "Fragen: Ablesung, Vertragsende" |
+
+---
+
+## 3. What is trimmed from the case study and why
+
+Kept, because it matches a sheet KPI: units → **Portfolio size**; management type → **Segment**;
+contact + contact tier → **Personal contact number**, **Role**; metering + 2027 signal → **Meter
+reading setup**, **Billing method**; metering provider → **Provider**; metering contract →
+**End of contract**; VDIV/BBU/BVI flags → **Association**.
+
+Kept and rebuilt: **Fit score, Access score, tiers A–C** (2.4).
+
+- Fit now follows the sheet KPIs in sales priority order. Segment became a gate instead of +25.
+  Tiers are rule-based.
+- Access now targets the building manager who feels the metering pain, for every type of
+  management, with one best contact per type. The building groups each contact covers are
+  recorded. Size plays no part. The case study ranked one contact per company and treated the
+  owner as the second-best role everywhere.
+
+Not carried over, because they are not in the sheet or were assumptions:
+
+| Case-study item | Status | Why |
+|---|---|---|
+| Generated sales opener | Rebuilt as Call notes (2.5) | Sales wants evidence-based points before a call, not scripted sentences. |
+| Heating type (central/individual) | Moved (8.3) | Not in the sheet. It affects the 2027 obligation, so it is a likely first addition. |
+| Property-management software (Domus, Karthago, casavi, …) | Moved (8.4) | Useful for integration pitches but not in the sheet. Found for 11% of Berlin companies. |
+| Hiring signal (LinkedIn job ads) | Moved (8.5) | Not in the sheet. Job ad **text** is still read as a source for KPIs 1, 4, 5 and 8. |
+| LinkedIn contact search | Moved (8.6) | Most expensive step in Berlin ($0.05/lead, 60% of model spend). Phones never come from LinkedIn. Revisit after the pilot if roles are missing. |
+| Dedicated tender search | Moved (8.9) | Low priority. Tenders found by chance still score 2 (2.4). |
+| Berlin office, service area and property facts; districts | Dropped | Berlin-specific. Location becomes plain base data (city, state). |
+| Personal e-mail, e-mail pattern guessing | Dropped | Not in the sheet. Guessed addresses also carry legal risk. |
+| Rental listings enrichment, ALKIS/GIS joins, OpenRegister documents | Dropped | Low yield in case-study trials. |
+| Dashboard, Excel workbook | Dropped | Replaced by the Google Sheet. |
+
+---
+
+## 4. Stage 1: collect the lead list
+
+No model calls, except the web-search gap fill (4.2) and the optional classification step (4.4).
+
+### 4.1 Geography backbone
+
+- Municipality list with population and state from Destatis (Gemeindeverzeichnis GV-ISys), and
+  postcode areas from OpenStreetMap. Used to order the work and to assign leads to cities.
+  - **Wave 1:** the ~80 cities with 100k+ inhabitants, largest first, in batches of 10 cities.
+  - **Wave 2:** cities with 20k–100k inhabitants.
+  - **Wave 3:** everything else, by county (Landkreis).
+- Overture is a bulk download, so there is no per-query result cap and no need to search
+  postcode by postcode. The whole of Germany is one local query per monthly release. Waves
+  control only the order of research and publishing.
+
+### 4.2 Sources
+
+**Main source: Overture Maps Places**, a free monthly release. It merges Meta, Microsoft,
+Foursquare and other sources into one dataset with name, address, phones, websites, e-mails,
+category and confidence. It is read with DuckDB straight from the public S3 bucket, filtered to
+Germany, and saved as a local Parquet file per release.
+
+Berlin test (release 2026-11-18, against case-study data, matching on domain, phone or exact name):
+
+| Check | Result |
+|---|---|
+| Case-study Google Places raw candidates (before relevance filter) also in Overture | 2,222 / 2,566 (87%) |
+| Final Berlin leads also in Overture, any category | 931 / 1,115 (83%) |
+| Same, only under property-manager categories or names | 684 (61%). 268 leads are filed as `real_estate_agent`, so the filter must include it. |
+| Overture records in Berlin that look like property managers | 1,990: 68% with a website, 92% with a phone, 10% with an e-mail |
+| Ratings and reviews | none, so tenant concerns need Google (5.1 step 8) |
+
+**Overture category filter:** `property_management`, `housing_cooperative`, `real_estate_agent`,
+`real_estate_service`, `home_developer`, or a name matching management terms (Hausverwaltung,
+Immobilienverwaltung, WEG-Verwaltung, Mietverwaltung, Wohnungsbau, Genossenschaft, …). Category
+can't separate brokers from managers. Brokers are removed by name keywords in 4.3 where the name
+is clear, and otherwise by the website check in the Qualify pass (5.1 step 5).
+
+**Licence:** check the Overture places licence and attribution terms before the pilot (open
+question 8). I believe it is CDLA-Permissive-2.0; one catalog lists ODbL.
+
+| Source | Gives | Cost / notes |
+|---|---|---|
+| **Overture Maps Places** | Name, address, phones, websites, e-mails, category, confidence, source datasets | Free. The main source (above). |
+| **OpenAI web search, per postcode or city** ("Hausverwaltung 20095 Hamburg", "WEG-Verwaltung …") | URLs of firms missing from Overture. Address and phone then come from the Impressum. | OpenAI credits. Returns URLs only; the crawler fetches and checks them. Gap filler for the ~15% Overture misses. |
+| OpenStreetMap (Overpass), per state | Name, address, website | Free, ODbL attribution. Minor: 111 Berlin candidates. |
+| VDIV member search (all 10 state branches) | Official names; **Association = VDIV** | Free. Heidi is a VDIV partner. |
+| BVI Verwaltersuche (national) | Names; Association = BVI | Free. |
+| GdW regional associations (BBU, VNW, VdW Bayern, VdW Rheinland Westfalen, vbw, VdWg, …) and wohnungsbaugenossenschaften.de | Housing companies and cooperatives; Association = that branch | Free. Markup differs per site, so build one small parser each, only where member lists are public. |
+| Municipal housing company lists per city | Large housing companies | Free. Verify every hard-coded entry against its website, unlike the Berlin list typed from memory. |
+| IVD | — | **Skip:** robots.txt disallows automated access. |
+| Gelbe Seiten, Das Örtliche, 11880 | Listings | **Single-company lookups only** (leads without a website, 5.1 step 1). Copying large parts of a database is restricted under German database law (§87b UrhG), and Gelbe Seiten blocks its search pages in robots.txt. |
+| Google Places Text Search | — | **Not used for discovery.** Used only for reviews of the sales-test leads (5.1 step 8). |
+
+All fetches: respect robots.txt, rate limit per host, cache raw HTML/JSON by URL hash, and use one
+honest User-Agent.
+
+### 4.3 Clean-up
+
+1. **Deduplicate** on registrable domain, then normalised phone, then name + postcode. Never match
+   on shared platform hosts (facebook, jimdo, immoscout, …). Group vs subsidiary duplicates
+   go to a review list instead of being merged automatically.
+2. **Exclude non-targets** (they are not customers at all; this is not a quality filter). The list:
+   - brokers (Makler only)
+   - metering competitors (ista, Techem, Brunata, Minol, Kalo, and other Messdienst firms)
+   - cleaning firms
+   - commercial-only managers
+   - closed businesses (Overture `operating_status`, dead websites)
+
+   This step uses a keyword rule on name and Overture category, before any paid step, plus a hand
+   check of 50 random kept and 50 random excluded rows per wave. Non-targets the name can't reveal
+   (e.g. "XY Immobilien" that only sells, or only manages offices) are caught by the website
+   check in the Qualify pass (5.1 step 5).
+
+   **Caretaker firms (Hausmeisterservice) are kept, flagged `caretaker_check`.** Some also manage
+   buildings, or coordinate meter-reading access. The Qualify pass records which, and sales or the
+   hand check decides case by case.
+3. **Recall check per wave:** the share of directory members in that area (VDIV, BVI, GdW branches)
+   that Overture plus web search also found. Below 80% means the category filter or search queries
+   need fixing before the next wave. Berlin stays a second benchmark: the case-study Google list
+   gives a direct comparison there.
+
+### 4.4 Optional: cheap classifier for borderline names
+
+For names the keyword rule can't decide (e.g. "XY Immobilien"), use one OpenAI nano-class call on
+name, Overture category and website title to label it property manager / broker / service / other.
+Run it in batches through the Batch API.
+
+### 4.5 Stage 1 output
+
+`leads` table in SQLite, plus the **Leads** tab of the Google Sheet with base fields only and all
+KPIs set to `not_researched`. Sales can already see the full list per city.
+
+**Size estimate (to be measured):** in Berlin, 2,093 candidates entered the database for 3.9M
+inhabitants, which became 1,115 leads after dedup and filtering. Scaled to Germany (84M), that is
+about **45k candidates and 20–25k leads**. VDIV alone has about 4,100–4,300 member firms managing
+8.7M units.
+
+---
+
+## 5. Stage 2: research the KPIs with evidence
+
+### 5.0 Passes
+
+Collect and filter first (Stage 1, then the Qualify pass), then research every remaining lead in
+depth. **No lead is dropped for quality.** Every non-excluded lead stays on the Leads tab with its
+scores, and sales decides whom to filter.
+
+| Pass | Runs on | Steps (5.1) | Purpose |
+|---|---|---|---|
+| **Qualify** | every lead from Stage 1 | 1–6 | Find the website (if missing), crawl, extract, check in code, catch non-targets the name hid, record associations. Labels the lead (segment found, named person found, site alive, caretaker role) and gives first KPI values. |
+| **Deep** | every non-excluded lead, in wave order (batch by batch), not Fit order | 7–8 | Web search for KPIs still missing, focused on meter reading, contract end, billing method and building-manager contacts per building group. Reviews for sales-test leads only. |
+| **Score and publish** | every lead, after each pass | 9–10 | Compute Fit, Access, tier, research gaps (2.4) and call notes (2.5), and publish to the sheet. Leads appear after Qualify and are updated after Deep. |
+| **Check** | tier-A leads first, then a sample of B | 11 | A person checks the evidence of the priority KPIs and the contact (~2 min per lead). Sets the **Checked** column. Not a gate: unchecked leads still appear. |
+
+- **Budget:** the Deep pass has a per-batch safety budget, set after the pilot as part of the
+  OpenAI cost review. If a batch hits it, the run pauses and reports. It does not skip leads.
+- **Checked values:** `not_checked`, `ok`, `corrected`. A fact the checker finds wrong is set to
+  `rejected` (2.2) and the lead is re-scored. Its error class goes into the stop-rule count
+  (section 7).
+
+### 5.1 Steps
+
+**Qualify pass**
+
+1. **Find the website** (only for leads without one): one web search for the company's site or
+   its directory pages (Gelbe Seiten, 11880, Das Örtliche), merged into one call. Found pages go
+   to step 2. In Berlin this was the costliest step per useful result ($0.043/firm, 6–35%
+   success), so it runs only on leads that passed exclusion.
+2. **Crawl the company's own site** (plain HTTP, browser only as fallback). Up to about 10 pages,
+   split into numbered text blocks and saved:
+   - Impressum: always gets a reserved slot; it supplied half of Berlin's contacts
+   - Ansprechpartner: often listed per building, address or neighbourhood; also gets a reserved
+     slot
+   - Team, Kontakt, Über uns, Leistungen, Mieterservice/FAQ
+   - linked PDFs (pdftotext, OCR fallback)
+3. **Extract** with one OpenAI call per lead, using **Structured Outputs** (strict JSON schema).
+   - The model returns, per KPI: value, `block_id`, and start/end offsets of the supporting text.
+   - Code slices the quote from the saved block (2.2), so the model never retypes it.
+   - This removes the quote mismatches and repair calls that made up 15 of 35 calls in the Berlin
+     pilot.
+4. **Check in code (no model reviewer):**
+   - The quote must be on the page.
+   - Numbers, phones and e-mails must be inside the quote.
+   - Enum values must be valid.
+   - A personal number must differ from the office main line and appear in the same quote as the
+     person's name.
+   - The known traps (section 6) are coded as rules.
+5. **Non-target website check:** if the extracted services show broker-only (sales and letting,
+   no management), commercial-only, cleaning-only or metering services, the lead moves to the
+   Excluded tab with the quote as the reason. Caretaker firms get their `caretaker_check` role
+   recorded (also manages buildings / coordinates meter access / neither).
+6. **Association:** from directory hits in Stage 1, plus "Mitglied im …" text or logo alt text on
+   the crawled pages.
+
+**Deep pass**
+
+7. **Gap pass** for KPIs 3–8 still `not_published`, with priority 1–3 KPIs (5, 7, 8) and
+   building-manager contacts first:
+   - One call with the OpenAI `web_search` tool, which returns URLs only. Typical finds: tenant
+     notices, PDFs, job ads, news, cooperative neighbourhood pages.
+   - The crawler fetches those pages, and steps 3–4 run on them (at least two calls in total).
+   - Snippets are never accepted.
+8. **Tenant reviews (sales-test leads only, Google free credits):** for the 30–50 leads picked
+   for M3b.
+   - One Google Places Text Search per lead ("name, street, city"), with a field mask of only
+     `places.id,places.displayName,places.formattedAddress,places.rating,places.userRatingCount,places.reviews`.
+     That makes it one call per lead (Text Search Enterprise + Atmosphere SKU).
+   - Accept the match only if the address or website agrees with the lead.
+   - Google returns at most 5 reviews per place.
+   - **Spending limit:** a hard request cap set to what the remaining free credits cover, a budget
+     alert on the Google Cloud project, and a dry-run count before sending.
+   - A keyword filter (Ablesung, Ableser, Heizkostenabrechnung, Nebenkosten, Nachzahlung,
+     Messdienst names) runs first, then a nano-class call labels themes.
+   - Store the review excerpt, date and rating; **no reviewer names**.
+   - **Measure:** share of leads with any reviews, share with ≥1 metering-related review, whether
+     reviews reveal the meter setup or provider (KPIs 5–6), and sales' view of their use as
+     openers.
+   - **Decision at M4:** collect for all leads (paid), switch sources, or make KPI 9 a sales-call
+     field.
+
+**After each pass**
+
+9. **Score:** Fit, Access, tier and research gaps (2.4); call notes (2.5).
+10. **Publish** to the Google Sheet (5.3).
+11. **Check** (people, see 5.0).
+
+### 5.2 OpenAI setup
+
+- Key read from the file path in config (`OPENAI_KEY_FILE=../openai.key`), never printed, never
+  logged, never committed. `.gitignore` already covers `*.key`. Set a **monthly budget limit** on
+  the OpenAI project; the old pipeline once routed a batch to an unfunded account through a stray
+  environment variable.
+- **Models are config values, not code.** The key currently lists `gpt-5.4-mini`, `gpt-5.4-nano`,
+  `gpt-5.5` and others. Pilot candidates: a mini-class model for extraction and a nano-class model
+  for classification and review themes. The pilot measures accuracy per dollar on the benchmark
+  cohort (M3); the choice is made at M4.
+- **Batch API** for extraction (about half price, asynchronous, fits the resumable batch design).
+  Synchronous calls only for web-search steps (1, 7, and the 4.2 gap fill).
+- **Short prompt:** a one-page field guide per KPI. In Berlin, a longer prompt made the model skip
+  fields it had itself described.
+
+### 5.3 Google Sheet layout
+
+| Tab | Content |
+|---|---|
+| **Leads** | **All non-excluded leads**, with filters, so sales selects by Tier, Fit, Access and flags. One row per lead, sorted Tier → Fit → Access → Portfolio size. Columns: Tier, Fit, Fit breakdown ("meters read in person +35; VDIV +5"), Access (highest across types), best contact + Access label per type (WEG, rental, own stock), Building manager found, Call notes, Research gaps, Research status, Checked, `caretaker_check` flag, base fields, then for each KPI: value, status (2.2), evidence link. KPI 3 and 4 cells show the overall best contact. |
+| **Contacts** | One row per named contact: lead ID, management type (or "all"), role, role text, responsibility (buildings, addresses, districts), personal number, Access, evidence link |
+| **Evidence** | One row per fact: lead ID, KPI, value, status, quote, URL, date read, historical flag |
+| **Excluded** | Non-targets (the 4.3 list) with the reason and, when found by the website check, the quote |
+| **Sources & runs** | Per wave and batch: candidates, excluded, leads per tier, Deep passes run, precision of checked facts, demos booked per tier, cost per lead and per booked demo |
+| **Sales feedback** | Per called lead: right person reached (y/n), lead fit as described (y/n), demo booked (y/n), which call-notes point opened the conversation, wrong facts noted. Feeds calibration (2.4) and the stop rule (section 7). |
+| **Definitions** | The KPI definitions (2.1), statuses (2.2), scoring tables (2.4) and call-notes point types (2.5) |
+
+- Written by a Google service account with access to the sheet only.
+- SQLite is the master copy. The sheet is rebuilt from it with no network or model calls besides
+  the Sheets API.
+- **Size:** about 70 columns on Leads (≈17 base fields, ≈12 score and flag columns, 30 KPI columns,
+  ≈9 per-type contact columns). 25k leads × 70 ≈ 1.75M cells, under the 10M-cell limit together
+  with the other tabs. If Evidence grows too large, split it into one tab per wave.
+- **Personal data:** names and direct numbers stay in the private sheet. Never put them in git,
+  logs, or any public copy. Outreach needs its own legal basis (B2B legitimate interest, opt-out).
+
+### 5.4 Cost estimate (to be replaced by pilot numbers)
+
+| Item | Estimate |
+|---|---|
+| Discovery (Overture, OSM, directories) | free |
+| Discovery gap fill (OpenAI web search per postcode/city) | OpenAI credits; measured in the pilot |
+| Qualify pass, per lead (crawl + one extraction, Batch prices) | ≈ $0.02; Berlin extraction was $0.018 on Claude Haiku |
+| Qualify pass, 20–25k leads after exclusion | ≈ $400–500, plus website searches for leads without a site |
+| Deep pass, per lead (web search, more pages) | measured in the pilot; may be several times the Qualify pass |
+| Tenant reviews (30–50 sales-test leads) | remaining Google free credits; hard request cap |
+| **Main cost measure** | **cost per booked demo**, then cost per lead |
+
+OpenAI costs are reviewed after the pilot (M4).
+
+---
+
+## 6. Mistakes from the case study and how the rewrite avoids them
+
+| # | Mistake in the case study | Rule in the rewrite |
+|---|---|---|
+| 1 | A second model reviewed every fact. It cost about 7× more, rejected good facts over wording, and didn't change sales decisions. | No model reviewer. Code checks only (5.1 step 4) plus hand checks (Check pass, fact samples). |
+| 2 | Exact quote matching was too strict; loose matching let invented facts through. | Span-anchored quotes: code slices them from block offsets (2.2). Numbers, phones and e-mails must be inside the slice. |
+| 3 | Malformed output triggered repair calls (15 of 35 calls). | Structured Outputs with a strict schema. |
+| 4 | Parking spaces counted as flats. | Rule: units must be Wohnungen/Wohneinheiten/Einheiten; Stellplätze/Garagen are rejected. |
+| 5 | Regional totals read as city totals; group totals read as one company. | Store `scope` (`company` / `group` / `region`) and the geography as written. Only `company` scope scores. Never add up numbers. |
+| 6 | Smoke detectors read as heat meters. | Rule: Rauchwarnmelder is never a consumption meter. |
+| 7 | Old job ads and dated pages read as current. | Store the page or ad date. Facts older than 2 years are flagged `historical`; the KPI stays `not_published` (2.2). |
+| 8 | "Our customers" misread as "existing Heidi customer", which excluded good leads. | No existing-customer field until the CRM merge (section 9). |
+| 9 | A metering provider named only in a privacy notice or an example list counted as their provider. | Status `found_indirect`: shown, never scored (2.2). |
+| 10 | Cleaning, caretaker and letting firms slipped into the top tiers. | The 4.3 exclusion list by name, then the website check (5.1 step 5). Caretakers kept with a `caretaker_check` flag and decided case by case. Hand check per wave. |
+| 11 | Places queries hit the 60-result cap per district. | Discovery uses Overture bulk data, which has no per-query cap (4.1). |
+| 12 | Four parallel writers caused "database is locked"; Scrapy shards deleted each other's queues. | SQLite in WAL mode with a busy timeout, or one writer process; a separate job directory per worker. |
+| 13 | Long runs died on the laptop. | Small batches with saved ID files. Every stage is idempotent and resumable. Batch API jobs are tracked by ID. |
+| 14 | The Impressum was dropped by the page budget, so contacts were lost. | Impressum and Ansprechpartner pages always get reserved crawl slots. |
+| 15 | Website search for firms without a site cost the most per result. | Queries merged into one call; runs only for leads that passed exclusion (5.1 step 1). |
+| 16 | Search snippets were tempting as evidence. | Snippets only give URLs; the page itself is fetched and checked. |
+| 17 | A hard-coded list was typed from memory (Berlin state-owned companies). | Every hard-coded entry carries a verified source URL. |
+| 18 | New adapters were built for one-off edge cases. | A new source is added only if it raises KPI yield on a second cohort. |
+| 19 | Before/after comparisons ran on changing data. | A frozen benchmark cohort with a hand-labelled answer key (M1). |
+| 20 | A long prompt made the model skip fields. | A one-page field guide. Fields that structured data can answer (address, association from a directory) are set by code, not the model. |
+| 21 | Expecting metering facts from websites (1–2% yield). | KPIs 5–7 are "found if published, otherwise ask on the call" (research gaps). The Deep pass searches further, with a bounded source list. |
+| 22 | IVD's robots.txt disallowed scraping. | Check robots.txt per host and log every skip. |
+| 23 | Optimised for breadth: company count (the "~2,000 companies" competitor benchmark) and indicator yield, with loose acceptance of facts. | Quality first: research focuses on the facts that drive conversion, precision beats recall, and success is measured by demos booked. Nothing is dropped for quality; scores and checks guide sales, and sales filters. |
+
+---
+
+## 7. Milestones
+
+| # | Milestone | Done when |
+|---|---|---|
+| M0 | **Setup:** repo skeleton (`lead_scraper/` package, config, SQLite schema for leads, pages, blocks, facts, contacts, runs, sales feedback), key handling, OpenAI budget limit, Sheets service account, CI tests offline with model calls faked | `pytest` passes and a dry run prints a request and cost estimate without spending |
+| M1 | **Benchmark cohort:** 150 Berlin companies from the prototype database (mixed sizes and segments), with hand-labelled values for the 10 KPIs | Answer key file committed (no personal data; contact fields stored as present/absent) |
+| M2 | **Stage 1, pilot city:** default Hamburg (second-largest city; VNW directory). Overture extract for Germany, web-search gap fill for the city, OSM, directories, dedup, exclusion, recall check | Recall ≥ 80% against VDIV/BVI/VNW members in the city; Berlin re-check against the case-study Google list; hand check of exclusions done; lead count and web-search cost reported |
+| M3 | **Stage 2, pilot:** Qualify and Deep passes on all pilot-city leads and on the benchmark cohort; Check of A leads | Precision on a 100-fact hand sample: **≥ 98% for priority 1–3 KPIs and contacts**, ≥ 95% for the rest. Model accuracy per dollar measured. Coverage reported but not a target. |
+| M3b | **Sales test:** pick 30–50 pilot leads (mostly A, some B and C as a control); collect their Google reviews (5.1 step 8); sales calls them and fills the Sales feedback tab | Per tier: right person reached, fit as described, demo booked. A should beat B and C clearly; if not, the scores are recalibrated before Wave 1. Review availability measured. |
+| M4 | **Decisions after the pilot:** score weights (from M3b), tenant concerns (collect for all, switch source, or sales-call field), paid enrichment (KPIs 3 and 4 gaps), model, Deep pass budget, OpenAI cost review | Decisions recorded in this file |
+| M5 | **Wave 1:** ~80 cities over 100k, in batches of 10 cities | Sheet filled per batch. Run report after each batch; stop rule checked. |
+| M6 | **Waves 2–3:** smaller cities and counties | Germany complete; refresh cycle defined |
+
+**Stop rule per batch** (pause and fix before the next batch if any of these happens):
+
+1. Precision on the sampled priority facts or contacts drops below 98% (other facts: below 95%).
+2. A wrong-company fact (namesake, parent or sister company) is found in a checked lead.
+3. Sales marks more than 20% of called A leads as "not as described" or "wrong person".
+4. More than 20% of leads fail crawl or extraction for reasons other than a dead site.
+5. Cost per lead goes over 1.5× the pilot figure.
+
+---
+
+## 8. Expansion plan (after Wave 1, or on demand)
+
+1. **Score calibration.** Learn the Fit and Access weights (2.4) from CRM outcomes after the
+   monday merge (demo booked or not, who agreed to it) instead of starting values.
+2. **Call-notes refinement:** drop point types that never open a conversation and add ones sales
+   asks for, based on the Sales feedback tab and later CRM outcomes.
+3. **Heating type** (central vs individual; individual heating changes the 2027 obligation).
+4. **Property-management software** (integration pitch).
+5. **Hiring signal** from public job ads (growing or stretched team).
+6. **LinkedIn contact search** for roles, if KPI 4 coverage is low after the pilot.
+7. **Paid B2B enrichment** for personal numbers, if M4 approves it.
+8. **More tenant-concern sources:** portals and forums, with company matching.
+9. **Dedicated tender search (low priority):** a regular feed from TED and the states' eVergabe
+   portals for metering-service tenders, mainly from municipal housing companies.
+10. **Refresh cycle:** monthly re-crawl of changed pages only (ETag / content hash). Leads that
+    failed crawl or were excluded by the website check are re-checked. Weekly check of job ads
+    (and tenders, if 8.9 is built).
+
+---
+
+## 9. monday.com merge (later)
+
+Out of scope now. When it happens:
+
+- Import the monday export.
+- Match on domain, then phone, then name + postcode.
+- Add CRM status and owner columns to the sheet.
+- Use demo outcomes as labels for score calibration (8.1).
+
+The earlier note analysis of the monday export (call notes, demo predictors) feeds the definitions
+of KPIs 3–5 and the call notes. The export's "Imp - Hook" column shows the hooks sales already
+uses, a check for the call-notes point types (2.5).
+
+---
+
+## 10. Open questions (defaults used until answered)
+
+| # | Question | Default |
+|---|---|---|
+| 1 | Pilot city | Hamburg |
+| 2 | Monthly budget cap for OpenAI | $300 for the pilot; reviewed at M4 |
+| 3 | Google Places key for the sales-test reviews: which project holds the remaining free credits, and how many requests do they cover? | Request cap set from the remaining credit balance before any call |
+| 4 | Google Sheet: new sheet, or tabs added to the Criteria sheet? | New sheet; the Criteria sheet stays the spec |
+| 5 | Does a direct-dial extension (Durchwahl) count as a "personal contact number", or only mobile numbers? | Both count; the type is stored |
+| 6 | Who hand-labels the benchmark cohort (M1), checks fact samples and checks A leads? | apsal-heidi: ~2 h per fact sample, ~2 min per A lead |
+| 7 | Who on the sales team calls the M3b pilot leads, and when? | To agree before M3 ends |
+| 8 | Overture places licence and attribution terms (CDLA-Permissive-2.0 or ODbL?) | Check before M2; record the answer in 4.2 |
