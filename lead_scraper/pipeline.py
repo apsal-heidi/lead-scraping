@@ -210,6 +210,21 @@ def step_deep(db, batch, limit=None, workers=8):
             'with_new_pages': sum(1 for r in res if r.get('new_pages'))}
 
 
+def step_linkedin(db, batch, tiers=None, n=40, exclude_crm=False):
+    """LinkedIn URLs for senior people (CEO/owner/Vorstand/head of department) shown in the sales
+    view's Weitere Kontakte (PLAN 5.1 step 8b). With --tiers: only the leads of that sales view."""
+    from lead_scraper import export, linkedin
+    ids = _ids(db, batch)
+    lead_ids = top_tier_leads(db, batch, ids, tiers, n, exclude_crm) if tiers else (ids or [l['id'] for l in _leads(db, batch)])
+    pairs = []
+    for lid in lead_ids:
+        an = export._view(db, lid, None)
+        for c in export.other_contacts_list(an):
+            if linkedin.is_senior(c):
+                pairs.append((an['lead'], c))
+    return {'leads': len(lead_ids), 'senior_contacts': len(pairs), **linkedin.run(db, pairs)}
+
+
 def step_score(db, batch):
     from lead_scraper import score
     return score.score_all(db, batch=batch, sample=SAMPLE)  # writes Fit, Access, tier, gaps and call notes
@@ -295,7 +310,7 @@ def step_report(db, batch):
 def main(argv=None):
     p = argparse.ArgumentParser(prog='lead_scraper.pipeline')
     p.add_argument('step', choices=['discover', 'directories', 'classify', 'sample', 'qualify', 'deep', 'score',
-                                    'reviews', 'export', 'report'])
+                                    'reviews', 'linkedin', 'export', 'report'])
     p.add_argument('city', nargs='?')
     p.add_argument('--batch', default='hamburg')
     p.add_argument('--sample', help='research sample tag (leads.sample)')
@@ -330,6 +345,8 @@ def main(argv=None):
         r = step_score(db, a.batch)
     elif a.step == 'reviews':
         r = step_reviews(db, a.batch, a.test_leads, a.max_requests, a.dry_run)
+    elif a.step == 'linkedin':
+        r = step_linkedin(db, a.batch, a.tiers.split(',') if a.tiers else None, a.test_leads, a.exclude_crm)
     elif a.step == 'export':
         r = step_export(db, a.batch, a.test_leads, a.tiers.split(',') if a.tiers else None, a.exclude_crm)
     else:

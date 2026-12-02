@@ -100,6 +100,7 @@ CREATE TABLE IF NOT EXISTS contacts (
   same_as_owner INTEGER DEFAULT 0,
   page_id TEXT, url TEXT, block_id TEXT, quote TEXT,
   status TEXT DEFAULT 'found',
+  linkedin TEXT,                   -- senior contacts: profile URL from web search; '' = not found
   created_at TEXT
 );
 CREATE TABLE IF NOT EXISTS scores (
@@ -189,6 +190,9 @@ def connect(path: Path | str = DB_PATH) -> sqlite3.Connection:
     cols = {r[1] for r in db.execute('PRAGMA table_info(usage)')}
     if 'tool_calls' not in cols:
         db.execute('ALTER TABLE usage ADD COLUMN tool_calls INTEGER DEFAULT 0')
+    ccols = {r[1] for r in db.execute('PRAGMA table_info(contacts)')}
+    if 'linkedin' not in ccols:                    # profile URL, '' = searched, not found (PLAN 5.1 step 8b)
+        db.execute('ALTER TABLE contacts ADD COLUMN linkedin TEXT')
     lcols = {r[1] for r in db.execute('PRAGMA table_info(leads)')}
     for col in ('name_label', 'sample', 'crm_match'):          # name classifier label (4.4); research sample tag
         if col not in lcols:

@@ -108,22 +108,31 @@ def _office_phones(lead: dict, c: dict | None) -> str:
 MAX_OTHER_CONTACTS = 3
 
 
-def other_contacts(an: dict, k: int = MAX_OTHER_CONTACTS) -> str:
-    """Up to k more named contacts after the best one, best Access first, one per line:
-    'Name – designation (as on the page) – area – number'. A number printed next to the person but not
-    confirmed as personal is shown with '(bei Name angegeben)', as in Telefon Zentrale."""
+def other_contacts_list(an: dict, k: int = MAX_OTHER_CONTACTS) -> list[dict]:
+    """The contacts shown in Weitere Kontakte: up to k named people after the best one, best Access first."""
     best = an.get('best_contact') or {}
     seen = {norm(best.get('person')).lower()}
     acc = an.get('contact_access') or {}
     cands = sorted((c for c in an.get('contacts') or [] if norm(c.get('person'))),
                    key=lambda c: (-acc.get(c['id'], 0), bool(c.get('historical')), c['id']))
-    lines = []
+    out = []
     for c in cands:
-        name = norm(c['person'])
-        if name.lower() in seen:
+        if norm(c['person']).lower() in seen:
             continue
-        seen.add(name.lower())
-        parts = [name, _role_text(c)]
+        seen.add(norm(c['person']).lower())
+        out.append(c)
+        if len(out) >= k:
+            break
+    return out
+
+
+def other_contacts(an: dict, k: int = MAX_OTHER_CONTACTS) -> str:
+    """Up to k more named contacts after the best one, best Access first, one per line:
+    'Name – designation (as on the page) – area – number'. A number printed next to the person but not
+    confirmed as personal is shown with '(bei Name angegeben)', as in Telefon Zentrale."""
+    lines = []
+    for c in other_contacts_list(an, k):
+        parts = [norm(c['person']), _role_text(c)]
         resp = norm(c.get('responsibility'))
         if resp:
             parts.append(resp)
@@ -131,9 +140,9 @@ def other_contacts(an: dict, k: int = MAX_OTHER_CONTACTS) -> str:
             parts.append(norm(c['phone']))
         elif phone_key(c.get('phone')) and phone_key(c.get('phone')) != phone_key(an['lead'].get('main_phone')):
             parts.append(f"{norm(c['phone'])} (bei Name angegeben)")     # not confirmed as personal line
+        if c.get('linkedin'):
+            parts.append(c['linkedin'])                                   # senior contacts only (step 8b)
         lines.append(' – '.join(parts))
-        if len(lines) >= k:
-            break
     return '\n'.join(lines)
 
 

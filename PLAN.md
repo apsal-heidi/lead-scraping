@@ -305,7 +305,7 @@ Not carried over, because they are not in the sheet or were assumptions:
 | Heating type (central/individual) | Moved (8.3) | Not in the sheet. It affects the 2027 obligation, so it is a likely first addition. |
 | Property-management software (Domus, Karthago, casavi, …) | Moved (8.4) | Useful for integration pitches but not in the sheet. Found for 11% of Berlin companies. |
 | Hiring signal (LinkedIn job ads) | Moved (8.5) | Not in the sheet. Job ad **text** is still read as a source for KPIs 1, 4, 5 and 8. |
-| LinkedIn contact search | Moved (8.6) | Most expensive step in Berlin ($0.05/lead, 60% of model spend). Phones never come from LinkedIn. Revisit after the pilot if roles are missing. |
+| LinkedIn contact search | Moved (8.6), partly back as step 8b | Most expensive step in Berlin ($0.05/lead, 60% of model spend) when used to find contacts. Now only profile links for senior contacts already found on the website, for sales-sheet leads (5.1 step 8b). Phones never come from LinkedIn. |
 | Dedicated tender search | Moved (8.9) | Low priority. Tenders found by chance still score 2 (2.4). |
 | Berlin office, service area and property facts; districts | Dropped | Berlin-specific. Location becomes plain base data (city, state). |
 | Personal e-mail, e-mail pattern guessing | Dropped | Not in the sheet. Guessed addresses also carry legal risk. |
@@ -509,6 +509,18 @@ scores, and sales decides whom to filter.
    - **Decision at M4:** collect for all leads (paid), switch sources, or make KPI 9 a sales-call
      field.
 
+   **8b. LinkedIn profiles for senior contacts (sales-sheet leads):** for the CEO / owner /
+   Vorstand / head-of-department people listed in a sales sheet's Weitere Kontakte column.
+   - One OpenAI web-search call per person ("name, role, company, city, LinkedIn").
+   - LinkedIn itself is never fetched (its terms forbid automated access); only profile URLs that
+     appear in the search results are used.
+   - Code accepts a URL only if it is a personal profile (`linkedin.com/in/...`), it appears in the
+     search trace (not only in the model's answer), first and last name match the profile name or
+     URL, and the company is named in the result. Otherwise no link (stored as "searched, not
+     found", so it is not searched again).
+   - Phones and e-mails never come from LinkedIn.
+   - Hamburg test (33 leads): 21 senior people searched, 5 profiles found.
+
 **After each pass**
 
 9. **Score:** Fit, Access, tier and research gaps (2.4); call notes (2.5).
@@ -535,7 +547,7 @@ scores, and sales decides whom to filter.
 | Tab | Content |
 |---|---|
 | **Leads** | **All non-excluded leads**, with filters, so sales selects by Tier, Fit, Access and flags. One row per lead, sorted Tier → Fit → Access → Portfolio size. Columns: Tier, Fit, Fit breakdown ("meters read in person +35; VDIV +5"), Access (highest across types), best contact + Access label per type (WEG, rental, own stock), Building manager found, Call notes, Research gaps, Research status, Checked, `caretaker_check` flag, base fields, then for each KPI: value, status (2.2), evidence link. KPI 3 and 4 cells show the overall best contact. |
-| **Contacts** | One row per named contact: lead ID, management type (or "all"), role, role text, responsibility (buildings, addresses, districts), personal number, Access, evidence link |
+| **Contacts** | One row per named contact: lead ID, management type (or "all"), role, role text, responsibility (buildings, addresses, districts), personal number, Access, LinkedIn (senior contacts, step 8b), evidence link |
 | **Evidence** | One row per fact: lead ID, KPI, value, status, quote, URL, date read, historical flag |
 | **Excluded** | Non-targets (the 4.3 list) with the reason and, when found by the website check, the quote |
 | **Sources & runs** | Per wave and batch: candidates, excluded, leads per tier, Deep passes run, precision of checked facts, demos booked per tier, cost per lead and per booked demo |
@@ -629,7 +641,8 @@ OpenAI costs are reviewed after the pilot (M4).
 3. **Heating type** (central vs individual; individual heating changes the 2027 obligation).
 4. **Property-management software** (integration pitch).
 5. **Hiring signal** from public job ads (growing or stretched team).
-6. **LinkedIn contact search** for roles, if KPI 4 coverage is low after the pilot.
+6. **LinkedIn contact search** for roles, if KPI 4 coverage is low after the pilot. (Profile links
+   for senior contacts already found run as 5.1 step 8b.)
 7. **Paid B2B enrichment** for personal numbers, if M4 approves it.
 8. **More tenant-concern sources:** portals and forums, with company matching.
 9. **Dedicated tender search (low priority):** a regular feed from TED and the states' eVergabe

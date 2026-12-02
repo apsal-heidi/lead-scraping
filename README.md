@@ -23,7 +23,8 @@ python -m lead_scraper.pipeline score --batch hamburg                 # Fit, Acc
 python -m lead_scraper.pipeline reviews --batch hamburg --test-leads 40 --max-requests 60 [--dry-run]
 python -m lead_scraper.crm data/crm/monday-export.xlsx --batch hamburg   # mark leads sales already has (monday)
 python -m lead_scraper.pipeline sample --batch hamburg --sample pilot3 --size 150 --priority   # members > housing > managers, skips monday leads
-python -m lead_scraper.pipeline export --batch hamburg [--sample pilot1,pilot2] [--tiers A,B]   # CSVs: sales view + full view
+python -m lead_scraper.pipeline linkedin --batch hamburg --sample pilot1,pilot2 --tiers A,B --exclude-crm --test-leads 33   # senior contacts' LinkedIn (step 8b)
+python -m lead_scraper.pipeline export --batch hamburg [--sample pilot1,pilot2] [--tiers A,B] [--exclude-crm]   # CSVs: sales view + full view
 python -m lead_scraper.pipeline report --batch hamburg
 python -m pytest -q                                                   # offline tests
 ```
@@ -41,6 +42,7 @@ python -m pytest -q                                                   # offline 
 | `prompts.py`, `extract.py`, `checks.py` | structured extraction + code checks, no model reviewer (steps 3–6) |
 | `search.py` | OpenAI web search: website finder, gap URLs, discovery gap fill (steps 1, 7) |
 | `reviews.py` | Google reviews for sales-test leads (step 8) |
+| `linkedin.py` | LinkedIn profile links for senior contacts via web search, checked in code (step 8b) |
 | `score.py`, `notes.py` | Fit, Access, tiers, research gaps, call notes (PLAN 2.4–2.5) |
 | `export.py` | sales and full CSV views, test-lead selection (PLAN 5.3) |
 | `pipeline.py` | orchestrator |
