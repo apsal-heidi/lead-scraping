@@ -110,7 +110,8 @@ MAX_OTHER_CONTACTS = 3
 
 def other_contacts(an: dict, k: int = MAX_OTHER_CONTACTS) -> str:
     """Up to k more named contacts after the best one, best Access first, one per line:
-    'Name – designation (as on the page) – area – personal number'."""
+    'Name – designation (as on the page) – area – number'. A number printed next to the person but not
+    confirmed as personal is shown with '(bei Name angegeben)', as in Telefon Zentrale."""
     best = an.get('best_contact') or {}
     seen = {norm(best.get('person')).lower()}
     acc = an.get('contact_access') or {}
@@ -128,6 +129,8 @@ def other_contacts(an: dict, k: int = MAX_OTHER_CONTACTS) -> str:
             parts.append(resp)
         if _personal_phone(c, an['lead']):
             parts.append(norm(c['phone']))
+        elif phone_key(c.get('phone')) and phone_key(c.get('phone')) != phone_key(an['lead'].get('main_phone')):
+            parts.append(f"{norm(c['phone'])} (bei Name angegeben)")     # not confirmed as personal line
         lines.append(' – '.join(parts))
         if len(lines) >= k:
             break

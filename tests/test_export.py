@@ -163,7 +163,7 @@ def test_select_test_leads_small_pool(tmp_path):
 
 
 def test_other_contacts_column():
-    an = {'lead': {'main_phone': '040 1'},
+    an = {'lead': {'main_phone': '040 123456-0'},
           'best_contact': {'person': 'Anna Schulz'},
           'contact_access': {'c1': 100, 'c2': 80, 'c3': 60, 'c4': 15, 'c5': 50},
           'contacts': [
@@ -171,11 +171,11 @@ def test_other_contacts_column():
               {'id': 'c2', 'person': 'Ben Ott', 'role': 'building_manager', 'role_text': 'WEG-Verwalter',
                'responsibility': 'Barmbek', 'phone': '0171 222', 'phone_type': 'mobile'},
               {'id': 'c3', 'person': 'Cem Kaya', 'role': 'billing_staff', 'role_text': 'Betriebskostenabrechnung',
-               'phone': '040 1-9', 'phone_type': 'other'},
+               'phone': '040 123456-9', 'phone_type': 'other'},
               {'id': 'c4', 'person': 'Dora Lenz', 'role': 'staff', 'role_text': None},
               {'id': 'c5', 'person': 'Eva Mai', 'role': 'head_of_department', 'role_text': 'Leiterin Mietverwaltung'},
           ]}
     lines = export.other_contacts(an).split('\n')
     assert lines == ['Ben Ott – WEG-Verwalter – Barmbek – 0171 222',
-                     'Cem Kaya – Betriebskostenabrechnung',        # unconfirmed number left out
+                     'Cem Kaya – Betriebskostenabrechnung – 040 123456-9 (bei Name angegeben)',   # unconfirmed: marked
                      'Eva Mai – Leiterin Mietverwaltung']
