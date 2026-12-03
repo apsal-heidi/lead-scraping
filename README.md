@@ -7,6 +7,7 @@ the Criteria-sheet KPIs, with evidence (URL + quote) for every fact. Plan: [PLAN
 
 ```bash
 uv venv .venv --python 3.12 && uv pip install -p .venv/bin/python -r requirements.txt
+.venv/bin/python -m playwright install chromium    # crawl fallback for JS-only sites (LS_BROWSER=0 turns it off)
 # keys (git-ignored, never printed): ./openai.key and ./google_places.key
 ```
 

@@ -234,9 +234,11 @@ class FakeSession:
         return FakeResp(url, status, body, headers)
 
 
-def _fetcher(tmp_path, routes, calls=None):
+def _fetcher(tmp_path, routes, calls=None, renderer=None):
+    """Mocked HTTP; the browser fallback is off unless a fake renderer is given (never a real browser)."""
     calls = [] if calls is None else calls
-    return C.Fetcher(cache_dir=tmp_path / 'http', session_factory=lambda: FakeSession(routes, calls), delay=0), calls
+    return C.Fetcher(cache_dir=tmp_path / 'http', session_factory=lambda: FakeSession(routes, calls), delay=0,
+                     renderer=renderer, browser=renderer is not None), calls
 
 
 H = 'https://www.hv-test.de'
@@ -580,3 +582,141 @@ def test_topic_score_picks_kpi_pages():
     assert sc('https://x.de/datenschutz') == (0, '')
     assert sc('https://x.de/bild.jpg') == (0, '')
     assert sc('https://x.de/ueber-uns')[0] < 2                             # first crawl covers it
+
+
+# ------------------------------------------------------------------ headless-browser fallback (fake renderer)
+
+SPA = '<html><body><div id="root"></div><script src="a.js"></script><script src="b.js"></script></body></html>'
+SPA_RENDERED = '''<html><body><div id="root"><h1>Hausverwaltung Test</h1>
+<p>Wir verwalten 1.200 Wohnungen in Hamburg und Umgebung seit 1990.</p>
+<p><a href="/impressum">Impressum</a> <a href="/team">Unser Team</a></p></div></body></html>'''
+
+
+class FakeRenderer:
+    """renderer(url, allow) stand-in: url -> rendered HTML; records every render and allow() answers."""
+
+    def __init__(self, pages, final=None):
+        self.pages, self.final, self.calls, self.allow_seen = pages, final or {}, [], {}
+
+    def __call__(self, url, allow):
+        self.calls.append(url)
+        for probe in (url, f'{H}/intern/x', 'https://cdn.other.com/frame'):
+            self.allow_seen[probe] = allow(probe)
+        return self.final.get(url, url), 200, self.pages.get(url, SPA)
+
+
+def test_js_only_page_is_rendered(tmp_path):
+    routes = {f'{H}/robots.txt': (200, b'User-agent: *\nDisallow: /intern/\n', {'Content-Type': 'text/plain'}),
+              f'{H}/': (200, SPA, {'Content-Type': 'text/html'}),
+              f'{H}/impressum': (200, SPA, {'Content-Type': 'text/html'}),
+              f'{H}/team': (200, PAGE.format(t='Team', extra=''), {'Content-Type': 'text/html'})}
+    rend = FakeRenderer({f'{H}/': SPA_RENDERED,
+                         f'{H}/impressum': PAGE.format(t='Impressum', extra='<p>Geschäftsführer: Max Muster</p>')})
+    f, calls = _fetcher(tmp_path, routes, renderer=rend)
+    db = core.connect(tmp_path / 't.sqlite')
+    rep = C.crawl_lead(db, {'id': 'R1', 'website': H}, fetcher=f)
+    assert rend.calls == [f'{H}/', f'{H}/impressum']                  # static /team page never rendered
+    assert rep['rendered_pages'] == 2 and not rep['js_only']
+    assert rep['found']['impressum'] and rep['found']['team']           # links came from the rendered DOM
+    # the browser may load only own-site documents that robots.txt allows
+    assert rend.allow_seen == {f'{H}/': True, f'{H}/impressum': True, f'{H}/intern/x': False,
+                               'https://cdn.other.com/frame': False}
+    home = json.loads(core.rows(db, 'SELECT blocks_json FROM pages WHERE url=?', (f'{H}/',))[0]['blocks_json'])
+    assert any('1.200 Wohnungen' in b['text'] for b in home)
+
+    # rendered HTML is cached under its own key: a second run neither fetches nor renders again
+    rend2 = FakeRenderer({})
+    f2, calls2 = _fetcher(tmp_path, routes, renderer=rend2)
+    rep2 = C.crawl_lead(db, {'id': 'R1', 'website': H}, fetcher=f2)
+    assert rend2.calls == [] and rep2['rendered_pages'] == 2
+    assert [c for c in calls2 if not c.endswith('robots.txt')] == []
+    assert f2.fetch(f'{H}/').body == SPA.encode()                       # plain cache entry untouched
+
+
+def test_normal_pages_never_rendered(tmp_path):
+    rend = FakeRenderer({})
+    f, _ = _fetcher(tmp_path, _routes(), renderer=rend)
+    rep = C.crawl_lead(core.connect(tmp_path / 't.sqlite'), {'id': 'R2', 'website': 'http://hv-test.de'}, fetcher=f)
+    assert rep['pages_total'] > 5 and rend.calls == [] and rep['rendered_pages'] == 0
+
+
+def test_thin_script_heavy_home_is_rendered():
+    thin = ('<html><body><h1>Willkommen bei der Hausverwaltung Muster in Hamburg und Umgebung</h1>'
+            '<p>' + 'Wir verwalten Ihre Immobilie zuverlässig und persönlich. ' * 6 + '</p>'
+            '<script src="a.js"></script><script src="b.js"></script><script src="c.js"></script></body></html>')
+    res = C.FetchResult(url=f'{H}/', final_url=f'{H}/', status=200, content_type='text/html', body=thin.encode())
+    home, _ = C.build_page(res, 'home')
+    assert not home.js_only and home.needs_render                       # >= 40 words but < 8 blocks
+    other, _ = C.build_page(res, 'kontakt')
+    assert not other.needs_render                                       # the thin-page rule is for home only
+
+
+def test_render_respects_robots_and_off_site(tmp_path):
+    routes = {f'{H}/robots.txt': (200, b'User-agent: *\nDisallow: /intern/\n', {'Content-Type': 'text/plain'}),
+              f'{H}/intern/x': (200, SPA, {'Content-Type': 'text/html'})}
+    rend = FakeRenderer({}, final={f'{H}/app': 'https://evil.example.com/'})
+    f, _ = _fetcher(tmp_path, routes, renderer=rend)
+    assert f.render(f'{H}/intern/x').error == 'robots' and rend.calls == []     # disallowed: never rendered
+    # a js-only page (e.g. from an older plain cache entry) is not rendered once robots disallows it
+    res = C.FetchResult(url=f'{H}/intern/x', final_url=f'{H}/intern/x', status=200, content_type='text/html',
+                        body=SPA.encode())
+    page, _ = C.build_page_render(f, res, 'team')
+    assert page.js_only and not page.rendered and rend.calls == []
+    # fetch_urls takes the same path and never reaches the browser for a disallowed URL
+    rep = C.fetch_urls(core.connect(tmp_path / 't.sqlite'), {'id': 'R3'}, [f'{H}/intern/x'], fetcher=f)
+    assert rep['failure_counts'] == {'robots': 1} and rend.calls == []
+    # a render that ends on another site is discarded
+    assert f.render(f'{H}/app').error == 'off_site' and rend.calls == [f'{H}/app']
+
+
+def test_render_throttled_per_host(tmp_path):
+    routes = {f'{H}/robots.txt': (404, b'', {})}
+    active, peak, lock = [0], [0], threading.Lock()
+
+    def slow(url, allow):
+        with lock:
+            active[0] += 1
+            peak[0] = max(peak[0], active[0])
+        time.sleep(0.02)
+        with lock:
+            active[0] -= 1
+        return url, 200, SPA_RENDERED
+
+    f, _ = _fetcher(tmp_path, routes, renderer=slow)
+    f.throttle.default_delay = 0.05
+    ts = [threading.Thread(target=f.render, args=(f'{H}/p{i}',)) for i in range(3)]
+    t0 = time.monotonic()
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    assert peak[0] == 1 and time.monotonic() - t0 >= 0.1
+
+
+def test_browser_off_and_render_errors(tmp_path, monkeypatch):
+    routes = {f'{H}/robots.txt': (404, b'', {})}
+    monkeypatch.setenv('LS_BROWSER', '0')
+    rend = FakeRenderer({})
+    f = C.Fetcher(cache_dir=tmp_path / 'http', session_factory=lambda: FakeSession(routes, []), delay=0,
+                  renderer=rend)
+    assert not f.browser and f.render(f'{H}/').error == 'browser_off' and rend.calls == []
+
+    def boom(url, allow):
+        raise RuntimeError('Timeout 15000ms exceeded')
+    f2, _ = _fetcher(tmp_path, routes, renderer=boom)
+    assert f2.render(f'{H}/x').error == 'render_timeout'
+    res = C.FetchResult(url=f'{H}/x', final_url=f'{H}/x', status=200, content_type='text/html', body=SPA.encode())
+    page, err = C.build_page_render(f2, res, 'home')
+    assert page.js_only and not page.rendered and err is None          # failed render keeps the plain page
+
+    def gone(url, allow):
+        raise C.BrowserUnavailable('playwright unavailable')
+    f3, _ = _fetcher(tmp_path, routes, renderer=gone)
+    assert f3.render(f'{H}/y').error == 'no_browser'
+
+
+def test_missing_playwright_disables_fallback(monkeypatch):
+    monkeypatch.setattr(C, '_default_renderer', None)
+    monkeypatch.setattr(C.importlib.util, 'find_spec', lambda name: None)
+    assert C.default_renderer() is None
+    C.close_browser()                                                   # no browser: nothing to do

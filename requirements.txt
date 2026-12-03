@@ -7,5 +7,6 @@ lxml
 tldextract
 pydantic
 pytest
+playwright             # headless Chromium, crawl fallback for JS-only pages; then: python -m playwright install chromium
 # System tools: pdftotext (poppler), tesseract (deu) for PDF text/OCR
 openpyxl>=3.1
