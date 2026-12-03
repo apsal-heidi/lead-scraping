@@ -40,7 +40,7 @@ MAX_QUERIES = {'search.gap': 6, 'search.find_website': 2, 'search.linkedin': 2, 
 REFINE_QUERIES = {'search.gap': 4, 'search.linkedin': 2}    # round 2, written after seeing round 1
 MAX_SITE_QUERIES = 2              # model-written site:<company domain> queries kept per round
 MAX_RESULTS_SHOWN = 90            # results passed to the selector
-WRITER_EFFORT = 'medium'
+WRITER_EFFORT = os.environ.get('LS_SERPER_EFFORT', 'medium')    # query writer + refine round
 
 QUERY_FMT = {'type': 'json_schema', 'name': 'search_queries', 'strict': True, 'schema': {
     'type': 'object', 'additionalProperties': False, 'required': ['queries'],
@@ -265,7 +265,7 @@ def run_search_serper(db, step: str, lead_id: str | None, prompt: str, fmt: dict
     and LinkedIn steps a refine round in which the writer sees round 1's results and writes queries
     for what is still missing. One selector call over all results."""
     from .search import clean_url
-    path = RECORD_CACHE / f'{_key(VERSION, MODEL, prompt, fmt, meta, MAX_QUERIES.get(step, 3), REFINE_QUERIES.get(step, 0), QUERY_INSTRUCTIONS, REFINE_INSTRUCTIONS, SELECT_INSTRUCTIONS)}.json'
+    path = RECORD_CACHE / f'{_key(VERSION, MODEL, WRITER_EFFORT, prompt, fmt, meta, MAX_QUERIES.get(step, 3), REFINE_QUERIES.get(step, 0), QUERY_INSTRUCTIONS, REFINE_INSTRUCTIONS, SELECT_INSTRUCTIONS)}.json'
     if path.exists() and not refresh:
         rec = json.loads(path.read_text())
         rec['cached'] = True
