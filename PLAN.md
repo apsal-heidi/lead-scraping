@@ -48,7 +48,7 @@ Work runs in two stages, in this order:
 | Paid contact/data enrichment | Decide after the pilot, based on measured coverage gaps |
 | Discovery source | **Overture Maps Places** (free bulk data) instead of Google Places Text Search |
 | Tenant concerns source | Google Places reviews for the **30–50 sales-test leads only** (M3b), paid from the remaining free credits, to see how often reviews exist and mention metering. Decide after. |
-| monday.com CRM | Ignored for now; merged later (section 9) |
+| monday.com CRM | Separate script, not part of the pipeline (section 9) |
 | Model provider | **OpenAI API** for web search and fact extraction. Key file `openai.key` in the repo root (git-ignored). |
 | Priority | Higher-quality leads with a higher chance of conversion over number of leads or KPI coverage. Nothing dropped for quality: sales filters by scores. |
 | Conversion | **Demo booked** |
@@ -147,13 +147,12 @@ would look as good as one whose building manager has a published direct number.
 | 3 | ERP (8b) | ERP named, direct evidence (may come from the same quote as billing) | 5 |
 | 4 | Portfolio size (1) | 1,000+ / 100–999 / under 100 apartments | 10 / 7 / 3 |
 | 4 | Meter provider (6) | external provider named, direct evidence (not `in_house`, not indirect) | 5 |
-| 4 | Tenant concerns (9) | ≥1 metering-related review | 0 for now; weight decided at M4 (reviews exist only for test leads) |
+| 4 | Tenant concerns (9) | ≥1 metering/billing complaint in Google reviews from the last 2 years | 5 |
 | 4 | Association (10) | VDIV (Heidi is VDIV's partner), else any other | 5, else 2 (scored once) |
 
 Notes on Fit:
 
-- **Maximum** is 35 + 25 + 15 + 5 (ERP) + 10 + 5 + 5 = 100 today (105 if tenant concerns get 5
-  points at M4). It is capped at 100.
+- **Maximum** is 35 + 25 + 15 + 5 (ERP) + 10 + 5 + 5 + 5 (tenant concerns) = 105, capped at 100.
 - At their top values each level outweighs the next on its own (35 > 25 > 15 > 10). Lower values
   can overlap (e.g. `in_house` 10 = 1,000+ apartments 10). The tier A rule below keeps the top
   tier tied to priority 1–2 signals.
@@ -308,7 +307,7 @@ Not carried over, because they are not in the sheet or were assumptions:
 | Heating type (central/individual) | Moved (8.3) | Not in the sheet. It affects the 2027 obligation, so it is a likely first addition. |
 | Property-management software (Domus, Karthago, casavi, …) | Moved (8.4) | Useful for integration pitches but not in the sheet. Found for 11% of Berlin companies. |
 | Hiring signal (LinkedIn job ads) | Moved (8.5) | Not in the sheet. Job ad **text** is still read as a source for KPIs 1, 4, 5 and 8. |
-| LinkedIn contact search | Moved (8.6), partly back as step 8b | Most expensive step in Berlin ($0.05/lead, 60% of model spend) when used to find contacts. Now only profile links for senior contacts already found on the website, for sales-sheet leads (5.1 step 8b). Phones never come from LinkedIn. |
+| LinkedIn contact search | Moved (8.6), partly back as step 7c | Most expensive step in Berlin ($0.05/lead, 60% of model spend) when used to find contacts. Now only profile links for senior contacts already found on the website, for up to 3 senior people per lead in the deep pass (5.1 step 7c). Phones never come from LinkedIn. |
 | Dedicated tender search | Moved (8.9) | Low priority. Tenders found by chance still score 2 (2.4). |
 | Berlin office, service area and property facts; districts | Dropped | Berlin-specific. Location becomes plain base data (city, state). |
 | Personal e-mail, e-mail pattern guessing | Dropped | Not in the sheet. Guessed addresses also carry legal risk. |
@@ -509,35 +508,34 @@ scores, and sales decides whom to filter.
      queries written by code (e.g. `site:<domain> Ablesetermin`, `site:<domain> filetype:pdf
      Heizkosten`, `"<name>" Stellenanzeige`) on the same 50 leads: facts found per lead and cost.
      The better one becomes 7b.
-8. **Tenant reviews (sales-test leads only, Google free credits):** for the 30–50 leads picked
-   for M3b.
+   - **7c. LinkedIn profiles for senior contacts** (moved into the deep pass 3 Dec 2026): up to 3
+     CEO / owner / Vorstand / head-of-department people per lead, CEO first.
+     - One web-search call per person ("name, role, company, city, LinkedIn").
+     - LinkedIn itself is never fetched (its terms forbid automated access); only profile URLs that
+       appear in the search results are used.
+     - Code accepts a URL only if it is a personal profile (`linkedin.com/in/...`), it appears in the
+       search trace (not only in the model's answer), first and last name match the profile name or
+       URL, and the company is named in the result. Otherwise no link (stored as "searched, not
+       found", so it is not searched again).
+     - Phones and e-mails never come from LinkedIn. The `linkedin` step backfills older leads.
+     - Hamburg test (33 leads): 21 senior people searched, 5 profiles found.
+8. **Tenant reviews (KPI 9, +5 Fit; decided 3 Dec 2026):** after the deep pass and **before
+   scoring**, for every researched lead that can reach tier A/B (a segment was found).
    - One Google Places Text Search per lead ("name, street, city"), with a field mask of only
-     `places.id,places.displayName,places.formattedAddress,places.rating,places.userRatingCount,places.reviews`.
+     `places.id,places.displayName,places.formattedAddress,places.websiteUri,places.rating,places.userRatingCount,places.reviews`.
      That makes it one call per lead (Text Search Enterprise + Atmosphere SKU).
    - Accept the match only if the address or website agrees with the lead.
    - Google returns at most 5 reviews per place.
-   - **Spending limit:** a hard request cap set to what the remaining free credits cover, a budget
-     alert on the Google Cloud project, and a dry-run count before sending.
-   - A keyword filter (Ablesung, Ableser, Heizkostenabrechnung, Nebenkosten, Nachzahlung,
-     Messdienst names) runs first, then a nano-class call labels themes.
+   - **Spending limit:** a hard request cap, a budget alert on the Google Cloud project, and a
+     dry-run count before sending (Hamburg pilot 1+2: 163 leads, 127 requests not yet cached).
+   - A keyword filter (Ablesung, Ableser, Heizkosten-/Neben-/Betriebskostenabrechnung,
+     Nachzahlung, Messdienst names) runs first, then a **complaint classifier** (gpt-5.4-mini):
+     a review counts only if it is about meter reading, the utility bill or the metering company
+     **and** the reviewer is unhappy about it. Themes: late bill, estimated reading, back payment,
+     wrong bill, missed reading appointment, other.
+   - **Only reviews from the last 2 years count**; older complaints are kept in the count but
+     never scored.
    - Store the review excerpt, date and rating; **no reviewer names**.
-   - **Measure:** share of leads with any reviews, share with ≥1 metering-related review, whether
-     reviews reveal the meter setup or provider (KPIs 5–6), and sales' view of their use as
-     openers.
-   - **Decision at M4:** collect for all leads (paid), switch sources, or make KPI 9 a sales-call
-     field.
-
-   **8b. LinkedIn profiles for senior contacts (sales-sheet leads):** for the CEO / owner /
-   Vorstand / head-of-department people listed in a sales sheet's Weitere Kontakte column.
-   - One OpenAI web-search call per person ("name, role, company, city, LinkedIn").
-   - LinkedIn itself is never fetched (its terms forbid automated access); only profile URLs that
-     appear in the search results are used.
-   - Code accepts a URL only if it is a personal profile (`linkedin.com/in/...`), it appears in the
-     search trace (not only in the model's answer), first and last name match the profile name or
-     URL, and the company is named in the result. Otherwise no link (stored as "searched, not
-     found", so it is not searched again).
-   - Phones and e-mails never come from LinkedIn.
-   - Hamburg test (33 leads): 21 senior people searched, 5 profiles found.
 
 **After each pass**
 
@@ -565,7 +563,7 @@ scores, and sales decides whom to filter.
 | Tab | Content |
 |---|---|
 | **Leads** | **All non-excluded leads**, with filters, so sales selects by Tier, Fit, Access and flags. One row per lead, sorted Tier → Fit → Access → Portfolio size. Columns: Tier, Fit, Fit breakdown ("meters read in person +35; VDIV +5"), Access (highest across types), best contact + Access label per type (WEG, rental, own stock), Building manager found, Call notes, Research gaps, Research status, Checked, `caretaker_check` flag, base fields, then for each KPI: value, status (2.2), evidence link. KPI 3 and 4 cells show the overall best contact. |
-| **Contacts** | One row per named contact: lead ID, management type (or "all"), role, role text, responsibility (buildings, addresses, districts), personal number, Access, LinkedIn (senior contacts, step 8b), evidence link |
+| **Contacts** | One row per named contact: lead ID, management type (or "all"), role, role text, responsibility (buildings, addresses, districts), personal number, Access, LinkedIn (senior contacts, step 7c), evidence link |
 | **Evidence** | One row per fact: lead ID, KPI, value, status, quote, URL, date read, historical flag |
 | **Excluded** | Non-targets (the 4.3 list) with the reason and, when found by the website check, the quote |
 | **Sources & runs** | Per wave and batch: candidates, excluded, leads per tier, Deep passes run, precision of checked facts, demos booked per tier, cost per lead and per booked demo |
@@ -660,7 +658,7 @@ OpenAI costs are reviewed after the pilot (M4).
 4. **Property-management software** (integration pitch).
 5. **Hiring signal** from public job ads (growing or stretched team).
 6. **LinkedIn contact search** for roles, if KPI 4 coverage is low after the pilot. (Profile links
-   for senior contacts already found run as 5.1 step 8b.)
+   for senior contacts already found run as 5.1 step 7c.)
 7. **Paid B2B enrichment** for personal numbers, if M4 approves it.
 8. **More tenant-concern sources:** portals and forums, with company matching.
 9. **Dedicated tender search (low priority):** a regular feed from TED and the states' eVergabe
@@ -671,14 +669,18 @@ OpenAI costs are reviewed after the pilot (M4).
 
 ---
 
-## 9. monday.com merge (later)
+## 9. monday.com merge (separate script, not a pipeline step)
 
-Out of scope now. When it happens:
+Decided 3 Dec 2026: the pipeline researches every lead, monday leads included, and knows nothing
+about monday. A separate script (`lead_scraper/crm.py`) compares the results with the monday export:
 
-- Import the monday export.
-- Match on domain, then phone, then name + postcode.
-- Add CRM status and owner columns to the sheet.
-- Use demo outcomes as labels for score calibration (8.1).
+- **Match** on website or e-mail domain, then phone, then name + postcode, then name within the
+  same city (few monday rows have a website).
+- **Merge file:** each matched monday item next to the newly researched details (tier, scores,
+  KPIs, notes, sources), for writing back into monday.
+- **Sales-sheet filter:** drops companies already in monday from a sales CSV, so test sheets
+  don't lead to double calls.
+- Demo outcomes become labels for score calibration (8.1).
 
 The earlier note analysis of the monday export (call notes, demo predictors) feeds the definitions
 of KPIs 3–5 and the call notes. The export's "Imp - Hook" column shows the hooks sales already
