@@ -360,9 +360,9 @@ question 8). I believe it is CDLA-Permissive-2.0; one catalog lists ODbL.
 | Source | Gives | Cost / notes |
 |---|---|---|
 | **Overture Maps Places** | Name, address, phones, websites, e-mails, category, confidence, source datasets | Free. The main source (above). |
-| **OpenAI web search, per postcode or city** ("Hausverwaltung 20095 Hamburg", "WEG-Verwaltung …") | URLs of firms missing from Overture. Address and phone then come from the Impressum. | OpenAI credits. Returns URLs only; the crawler fetches and checks them. Gap filler for the ~15% Overture misses. |
-| OpenStreetMap (Overpass), per state | Name, address, website | Free, ODbL attribution. Minor: 111 Berlin candidates. |
-| VDIV member search (all 10 state branches) | Official names; **Association = VDIV** | Free. Heidi is a VDIV partner. |
+| **OpenAI web search, per postcode or city** ("Hausverwaltung 20095 Hamburg", "WEG-Verwaltung …") | URLs of firms missing from Overture. Address and phone then come from the Impressum. | OpenAI credits. Returns URLs only; the crawler fetches and checks them. Gap filler for the ~15% Overture misses. Pipeline step `fill`: one search per postcode × term (Hausverwaltung, WEG-Verwaltung), only URLs present in the search trace become leads (source `search`), capped per run. Hamburg: 100 postcodes × 2 terms = 200 searches. |
+| OpenStreetMap (Overpass), per city | Name, address, website, phone | Free, ODbL attribution. Pipeline step `osm`, run after `discover`; one Overpass query per batch; elements without an address count when inside the city boundary (`osm.CITY_AREAS`, one entry per city). Hamburg: 61 firms, 40 new leads, 21 merged into Overture leads (filling 16 empty fields). |
+| VDIV member search (all 10 state branches) | Official names; **Association = VDIV** | Free. Heidi is a VDIV partner. **All association lists are lead sources** (decided 3 Dec 2026): members the other sources miss become leads (source `directory`) after the recall check; the batch dedup merges members already present under another spelling. Hamburg: 49 added, 4 of them merged as duplicates, 19 without a website (found in the qualify pass). |
 | BVI Verwaltersuche (national) | Names; Association = BVI | Free. |
 | GdW regional associations (BBU, VNW, VdW Bayern, VdW Rheinland Westfalen, vbw, VdWg, …) and wohnungsbaugenossenschaften.de | Housing companies and cooperatives; Association = that branch | Free. Markup differs per site, so build one small parser each, only where member lists are public. |
 | Municipal housing company lists per city | Large housing companies | Free. Verify every hard-coded entry against its website, unlike the Berlin list typed from memory. |
@@ -457,7 +457,8 @@ scores, and sales decides whom to filter.
    its directory pages (Gelbe Seiten, 11880, Das Örtliche), merged into one call. Found pages go
    to step 2. In Berlin this was the costliest step per useful result ($0.043/firm, 6–35%
    success), so it runs only on leads that passed exclusion.
-2. **Crawl the company's own site** (plain HTTP, browser only as fallback). Up to about 10 pages,
+2. **Crawl the company's own site** (plain HTTP; headless Chromium via Playwright only as fallback
+   for JavaScript-only pages, same robots.txt, delay and cache rules; `LS_BROWSER=0` turns it off). Up to about 10 pages,
    split into numbered text blocks and saved:
    - Impressum: always gets a reserved slot; it supplied half of Berlin's contacts
    - Ansprechpartner: often listed per building, address or neighbourhood; also gets a reserved
@@ -570,7 +571,8 @@ scores, and sales decides whom to filter.
 | **Sales feedback** | Per called lead: right person reached (y/n), lead fit as described (y/n), demo booked (y/n), which call-notes point opened the conversation, wrong facts noted. Feeds calibration (2.4) and the stop rule (section 7). |
 | **Definitions** | The KPI definitions (2.1), statuses (2.2), scoring tables (2.4) and call-notes point types (2.5) |
 
-- Written by a Google service account with access to the sheet only.
+- Written by a Google service account with access to the sheet only. **Deferred (3 Dec 2026):** until
+  then the export writes CSV files and the sheet is updated by uploading them.
 - SQLite is the master copy. The sheet is rebuilt from it with no network or model calls besides
   the Sheets API.
 - **Size:** about 70 columns on Leads (≈17 base fields, ≈12 score and flag columns, 30 KPI columns,
