@@ -9,7 +9,17 @@ Fetching (PLAN 4.2 "All fetches"): plain HTTP via requests, honest User-Agent (c
 robots.txt per host, >= 1 s per-host delay (never two requests in parallel to one host),
 raw bytes cached under data/cache/http/<sha256(url)>.
 
-Fetched pages are untrusted data: they are only parsed (lxml / pdftotext / tesseract), never run.
+Browser fallback (PLAN 5.1 step 2 "browser only as fallback"): when the plain HTML of a page is
+JavaScript-only (or the home page gives < 8 blocks with script-heavy markup), the same URL is
+rendered once in headless Chromium (Playwright) and the rendered DOM goes through the same
+html_to_blocks / link extraction. Same rules as HTTP: robots.txt before rendering and on every
+document navigation, the per-host lock and delay, core.UA, no downloads, no form submission or
+login (the page is only loaded, never clicked or typed into), images/fonts/media blocked.
+Rendered HTML is cached under sha256('render:' + url). LS_BROWSER=0 or Fetcher(browser=False)
+turns it off; without Playwright installed it does nothing (logged once).
+
+Fetched pages are untrusted data: they are only parsed (lxml / pdftotext / tesseract), never run
+outside the headless browser of the fallback.
 
 Blocks: {"id": "b<n>", "text": ...} in document order. Text is the page text with whitespace
 normalised; the only additions are mailto/tel targets appended in parentheses when the link
@@ -18,17 +28,22 @@ cells / parts of a small contact card, and " | " for wide column gaps in PDF lay
 """
 from __future__ import annotations
 
+import atexit
+import importlib.util
 import json
+import os
+import queue
 import re
 import shutil
 import subprocess
 import sqlite3
+import sys
 import tempfile
 import threading
 import time
 import unicodedata
 from collections import Counter, defaultdict
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
@@ -54,6 +69,9 @@ RESERVED_ANSPRECHPARTNER = 3
 MAX_CHILD_PAGES = 6                # second-level pages below team / ansprechpartner
 PDF_OCR_PAGES = 5
 PDF_TEXT_PAGES = 40
+RENDER_TIMEOUT = 15.0              # seconds per browser render (load + wait for network idle)
+RENDER_HOME_BLOCKS = 8             # home pages with fewer blocks and script-heavy markup are rendered
+RENDER_BLOCK_TYPES = ('image', 'media', 'font')   # never loaded by the browser
 
 _TLD = tldextract.TLDExtract(suffix_list_urls=())   # bundled public-suffix snapshot, offline
 
@@ -270,8 +288,13 @@ class Fetcher:
     """Polite cached HTTP fetcher shared by all crawl threads."""
 
     def __init__(self, cache_dir: Path | str | None = None, refresh: bool = False,
-                 session_factory=None, delay: float = HOST_DELAY):
+                 session_factory=None, delay: float = HOST_DELAY, renderer=None, browser: bool | None = None):
+        """renderer(url, allow) -> (final_url, status, html) renders one page (default: the shared
+        headless Chromium); allow(url) says whether the browser may load a document URL.
+        browser=False (or LS_BROWSER=0 when None) turns the browser fallback off."""
         self.cache_dir = Path(cache_dir or CACHE_DIR)
+        self.browser = browser_enabled() if browser is None else browser
+        self._renderer = renderer
         self.refresh = refresh
         self.delay = delay
         self.throttle = HostThrottle(delay)
@@ -296,12 +319,12 @@ class Fetcher:
             s = self._local.session = self._session_factory()
         return s
 
-    def _cache_paths(self, url: str) -> tuple[Path, Path]:
-        h = core.digest(url)
+    def _cache_paths(self, key: str) -> tuple[Path, Path]:
+        h = core.digest(key)
         return self.cache_dir / h, self.cache_dir / f'{h}.json'
 
-    def _cache_get(self, url: str, max_age: float | None = None) -> FetchResult | None:
-        body_p, meta_p = self._cache_paths(url)
+    def _cache_get(self, url: str, max_age: float | None = None, key: str | None = None) -> FetchResult | None:
+        body_p, meta_p = self._cache_paths(key or url)
         if not meta_p.exists():
             return None
         try:
@@ -315,12 +338,12 @@ class Fetcher:
                            content_type=meta.get('content_type', ''), body=body, error=meta.get('error'),
                            fetched_at=meta.get('fetched_at', ''), from_cache=True, detail=meta.get('detail', ''))
 
-    def _cache_put(self, r: FetchResult) -> None:
+    def _cache_put(self, r: FetchResult, key: str | None = None) -> None:
         # Network-level failures (dns/tls/timeout/connection) are not cached so a later run retries.
         if r.error in ('dns', 'tls', 'timeout', 'connection', 'robots', 'robots_unavailable'):
             return
         self.cache_dir.mkdir(parents=True, exist_ok=True)
-        body_p, meta_p = self._cache_paths(r.url)
+        body_p, meta_p = self._cache_paths(key or r.url)
         tmp = body_p.with_suffix('.tmp')
         tmp.write_bytes(r.body)
         tmp.replace(body_p)
@@ -374,6 +397,16 @@ class Fetcher:
             return True, None
         ok = rp.can_fetch(core.UA, url)
         return ok, (None if ok else (err or 'robots'))
+
+    def allowed_known(self, url: str) -> bool:
+        """Like allowed(), but only from robots.txt already loaded (never fetches). Unknown origin = no."""
+        s = urlsplit(url)
+        with self._robots_lock:
+            entry = self._robots.get(f'{s.scheme}://{s.netloc}')
+        if entry is None:
+            return False
+        rp, _ = entry
+        return rp is None or rp.can_fetch(core.UA, url)
 
     # ---------------------------------------------------------------- raw request
     def _raw_get(self, url: str, max_bytes: int, follow: bool = False) -> FetchResult:
@@ -462,6 +495,215 @@ class Fetcher:
             res.error = 'redirect_loop'
         self._cache_put(res)
         return res
+
+    def render(self, url: str, refresh: bool | None = None) -> FetchResult:
+        """Rendered HTML of url from the headless browser (robots, per-host lock and delay as fetch()).
+
+        Cached separately from the plain fetch. Errors: browser_off | no_browser | robots |
+        off_site | render_timeout | render_failed | too_large | http_<code>."""
+        url = normalize_url(_with_scheme(url))
+        key = 'render:' + url
+        refresh = self.refresh if refresh is None else refresh
+        if not refresh:
+            c = self._cache_get(url, key=key)
+            if c is not None:
+                return c
+        r = FetchResult(url=url, final_url=url, fetched_at=core.now())
+        if not self.browser:
+            r.error = 'browser_off'
+            return r
+        renderer = self._renderer or default_renderer()
+        if renderer is None:
+            r.error = 'no_browser'
+            return r
+        ok, why = self.allowed(url)
+        if not ok:
+            r.error = why
+            return r
+        site = regdom(url)
+
+        def allow(u: str) -> bool:          # asked by the browser for every document request
+            return regdom(u) == site and self.allowed_known(u)
+
+        host = urlsplit(url).hostname or ''
+        with self.throttle.lock(host):
+            self.throttle.wait(host)
+            try:
+                final, status, html = renderer(url, allow)
+            except BrowserUnavailable:
+                r.error = 'no_browser'
+                return r
+            except Exception as e:  # noqa: BLE001 - a failed render falls back to the plain page
+                r.error = 'render_timeout' if 'timeout' in f'{type(e).__name__} {e}'.lower() else 'render_failed'
+                r.detail = type(e).__name__
+                return r
+            finally:
+                self.throttle.done(host)
+        r.final_url = normalize_url(final or url)
+        if r.final_url != url and not allow(r.final_url):
+            r.error = 'robots' if regdom(r.final_url) == site else 'off_site'
+            return r
+        r.status, r.content_type = status or 200, 'text/html; charset=utf-8'
+        r.body = (html or '').encode('utf-8')
+        if len(r.body) > MAX_HTML_BYTES:
+            r.error, r.body = 'too_large', b''
+        elif r.status >= 400:
+            r.error = f'http_{r.status}'
+        self._cache_put(r, key=key)
+        return r
+
+
+# ============================================================== headless browser (fallback only)
+
+class BrowserUnavailable(RuntimeError):
+    pass
+
+
+def browser_enabled() -> bool:
+    return os.environ.get('LS_BROWSER', '1').strip().lower() not in ('0', 'false', 'no', 'off')
+
+
+_warned: set[str] = set()
+
+
+def _warn_once(msg: str) -> None:
+    if msg not in _warned:
+        _warned.add(msg)
+        print(f'  crawl: {msg}', file=sys.stderr)
+
+
+class BrowserRenderer:
+    """One headless Chromium for the process, owned by one dedicated thread.
+
+    Playwright's sync objects belong to the thread that created them, so crawl worker threads hand
+    URLs to the browser thread through a queue and wait for the result; renders run one at a time.
+    The browser starts on the first render and stops on close() (also at interpreter exit)."""
+
+    def __init__(self, timeout: float = RENDER_TIMEOUT):
+        self.timeout = timeout
+        self._q: queue.Queue = queue.Queue()
+        self._thread: threading.Thread | None = None
+        self._ready = threading.Event()
+        self._lock = threading.Lock()
+        self._failed: str | None = None
+
+    def __call__(self, url: str, allow) -> tuple[str, int, str]:
+        with self._lock:
+            if self._failed:
+                raise BrowserUnavailable(self._failed)
+            if self._thread is None or not self._thread.is_alive():
+                self._ready.clear()
+                self._q = queue.Queue()
+                self._thread = threading.Thread(target=self._run, args=(self._q,), name='crawl-browser',
+                                                daemon=True)
+                self._thread.start()
+                self._ready.wait()
+                if self._failed:
+                    raise BrowserUnavailable(self._failed)
+            fut: Future = Future()
+            self._q.put((url, allow, fut))
+        return fut.result(timeout=self.timeout + 30)
+
+    def close(self) -> None:
+        with self._lock:
+            t, self._thread = self._thread, None
+            if t is not None and t.is_alive():
+                self._q.put(None)
+                t.join(timeout=30)
+
+    # ---------------------------------------------------------------- browser thread
+    def _run(self, q: queue.Queue) -> None:
+        try:
+            from playwright.sync_api import sync_playwright
+            pw = sync_playwright().start()
+        except Exception as e:  # noqa: BLE001
+            self._failed = f'playwright unavailable ({type(e).__name__}); browser fallback off'
+            _warn_once(self._failed)
+            self._ready.set()
+            return
+        try:
+            browser = pw.chromium.launch(headless=True)
+        except Exception as e:  # noqa: BLE001 - e.g. Chromium not downloaded or system libraries missing
+            self._failed = f'Chromium does not start ({str(e).splitlines()[0][:160]}); browser fallback off'
+            _warn_once(self._failed)
+            pw.stop()
+            self._ready.set()
+            return
+        self._ready.set()
+        try:
+            while True:
+                item = q.get()
+                if item is None:
+                    break
+                url, allow, fut = item
+                if not fut.set_running_or_notify_cancel():
+                    continue
+                try:
+                    fut.set_result(self._render(browser, url, allow))
+                except Exception as e:  # noqa: BLE001 - reported to the caller
+                    fut.set_exception(e)
+        finally:
+            try:
+                browser.close()
+            finally:
+                pw.stop()
+
+    def _render(self, browser, url: str, allow) -> tuple[str, int, str]:
+        from playwright.sync_api import TimeoutError as PwTimeout
+        ctx = browser.new_context(user_agent=core.UA, locale='de-DE', accept_downloads=False,
+                                  service_workers='block',
+                                  extra_http_headers={'Accept-Language': 'de-DE,de;q=0.9,en;q=0.5'})
+        try:
+            page = ctx.new_page()
+
+            def route(rt):
+                req = rt.request
+                if req.resource_type in RENDER_BLOCK_TYPES:
+                    return rt.abort()
+                if req.resource_type == 'document' and (req.method != 'GET' or not allow(req.url)):
+                    return rt.abort()      # robots, other sites' frames, form posts
+                return rt.continue_()
+
+            page.route('**/*', route)
+            page.on('dialog', lambda d: d.dismiss())
+            deadline = time.monotonic() + self.timeout
+            resp = page.goto(url, wait_until='domcontentloaded', timeout=self.timeout * 1000)
+            left = deadline - time.monotonic()
+            if left > 0.2:
+                try:
+                    page.wait_for_load_state('networkidle', timeout=left * 1000)
+                except PwTimeout:
+                    pass                    # long-polling pages never go idle; take what is there
+            return page.url, (resp.status if resp else 200), page.content()
+        finally:
+            ctx.close()
+
+
+_default_renderer: BrowserRenderer | None = None
+_renderer_lock = threading.Lock()
+
+
+def default_renderer() -> BrowserRenderer | None:
+    """The shared browser renderer, or None (logged once) when Playwright is not installed."""
+    global _default_renderer
+    with _renderer_lock:
+        if _default_renderer is None:
+            if importlib.util.find_spec('playwright') is None:
+                _warn_once('playwright not installed; browser fallback off')
+                return None
+            _default_renderer = BrowserRenderer()
+        return _default_renderer
+
+
+def close_browser() -> None:
+    """Stop the shared browser (it starts again lazily when a page needs it)."""
+    with _renderer_lock:
+        r = _default_renderer
+    if r is not None:
+        r.close()
+
+
+atexit.register(close_browser)
 
 
 # ============================================================== HTML -> blocks
@@ -960,16 +1202,20 @@ def meta_refresh(doc, base_url: str) -> str | None:
     return None
 
 
-def looks_js_only(doc_raw, blocks: list[dict]) -> bool:
-    words = sum(len(b['text'].split()) for b in blocks)
-    if words >= 40:
-        return False
+def script_heavy(doc_raw) -> bool:
+    """Markup of a page built by JavaScript: SPA mount point, 'enable JavaScript' notice, site
+    builder, or >= 3 scripts."""
     scripts = len(doc_raw.findall('.//script'))
     html = lxml.html.tostring(doc_raw, encoding='unicode')[:200000].lower()
     spa = re.search(r'id=["\'](root|app|__next|__nuxt|svelte|ember)', html) or \
         re.search(r'enable javascript|javascript (aktivieren|einschalten)|requires javascript|wix\.com|'
                   r'jimdo|squarespace', html)
     return bool(spa) or scripts >= 3
+
+
+def looks_js_only(doc_raw, blocks: list[dict]) -> bool:
+    words = sum(len(b['text'].split()) for b in blocks)
+    return words < 40 and script_heavy(doc_raw)
 
 
 # ============================================================== dates
@@ -1117,6 +1363,8 @@ class Page:
     is_pdf: bool = False
     refresh_to: str | None = None
     frames: list[str] = field(default_factory=list)
+    needs_render: bool = False        # plain HTML is JS-only (or a thin script-heavy home page)
+    rendered: bool = False            # blocks come from the headless-browser render
 
     @property
     def content_hash(self) -> str:
@@ -1153,12 +1401,32 @@ def build_page(res: FetchResult, kind: str, keep_footer: bool = False) -> tuple[
     refresh_to = meta_refresh(doc_raw, res.final_url)
     blocks = html_to_blocks(html, keep_footer=keep_footer)
     full_text = '\n'.join(b['text'] for b in blocks)
+    js_only = looks_js_only(doc_raw, blocks)
+    thin_home = kind == 'home' and len(blocks) < RENDER_HOME_BLOCKS and script_heavy(doc_raw)
     page = Page(url=res.final_url, kind=kind, status=res.status, fetched_at=res.fetched_at, blocks=blocks,
                 page_date=detect_page_date(full_text), links=links, title=title,
-                js_only=looks_js_only(doc_raw, blocks), refresh_to=refresh_to,
+                js_only=js_only, needs_render=js_only or thin_home, refresh_to=refresh_to,
                 frames=[normalize_url(urljoin(res.final_url, fr.get('src'))) for fr in doc_raw.iter('frame', 'iframe')
                         if fr.get('src') and not fr.get('src').strip().lower().startswith(('javascript:', 'data:', 'about:'))])
     return page, None
+
+
+def build_page_render(f: Fetcher, res: FetchResult, kind: str,
+                      keep_footer: bool = False) -> tuple[Page | None, str | None]:
+    """build_page, but a page whose plain HTML needs JavaScript is rendered in the browser once and
+    the rendered DOM is used when it yields more blocks. Otherwise the plain page is returned."""
+    page, err = build_page(res, kind, keep_footer=keep_footer)
+    if page is None or not page.needs_render or not f.browser:
+        return page, err
+    rres = f.render(res.final_url or res.url)
+    if not rres.ok:
+        return page, err
+    rpage, rerr = build_page(rres, kind, keep_footer=keep_footer)
+    if rpage is None or len(rpage.blocks) <= len(page.blocks):
+        return page, err
+    rpage.rendered = True
+    rpage.js_only = False           # the rendered DOM is what a visitor sees, however short
+    return rpage, rerr
 
 
 # ============================================================== crawl one lead
@@ -1223,7 +1491,8 @@ class _Crawl:
         self.report = {'lead_id': self.lead_id, 'website': self.website, 'home_url': None, 'pages': {},
                        'pages_total': 0, 'blocks_total': 0, 'failures': [], 'failure_counts': {},
                        'dead_site': False, 'js_only': False, 'no_website': not self.website,
-                       'blocked': False, 'found': {}, 'robots_skipped': [], 'elapsed_s': 0}
+                       'blocked': False, 'found': {}, 'robots_skipped': [], 'rendered_pages': 0,
+                       'elapsed_s': 0}
 
     # ------------------------------------------------------------------ helpers
     def _fail(self, url, kind, err, status=0):
@@ -1249,7 +1518,7 @@ class _Crawl:
         if res.ok and classify_link(res.final_url) == 'skip':
             self._fail(url, kind, 'login_redirect', res.status)
             return None
-        page, err = build_page(res, kind, keep_footer=(kind == 'home'))
+        page, err = build_page_render(self.f, res, kind, keep_footer=(kind == 'home'))
         if page is None or err == 'pdf_empty':
             self._fail(url, kind, err or 'unknown', res.status)
             return None
@@ -1297,7 +1566,7 @@ class _Crawl:
                 self.allowed.add(regdom(res.final_url))
                 self.home_url = res.final_url
                 self.done_keys.update({_url_key(cand), _url_key(res.final_url)})
-                home, err = build_page(res, 'home', keep_footer=True)
+                home, err = build_page_render(self.f, res, 'home', keep_footer=True)
                 if home is not None:
                     break
                 home_errs.append((cand, err, res.status))
@@ -1411,6 +1680,7 @@ class _Crawl:
         rep['pages'] = dict(kinds)
         rep['pages_total'] = len(self.pages)
         rep['blocks_total'] = sum(len(p.blocks) for p in self.pages)
+        rep['rendered_pages'] = sum(p.rendered for p in self.pages)
         rep['failures'] = self.failures
         rep['failure_counts'] = dict(Counter(_fail_bucket(f['error']) for f in self.failures))
         rep['found'] = {k: kinds.get(k, 0) > 0 for k in ('impressum', 'ansprechpartner', 'team', 'kontakt')}
@@ -1482,21 +1752,22 @@ def fetch_urls(db: sqlite3.Connection, lead, urls: list[str], kind: str = 'searc
         seen.add(_url_key(normalize_url(_with_scheme(u))))
         maxb = MAX_PDF_BYTES if is_pdf_url(u) else MAX_HTML_BYTES
         res = f.fetch(u, max_bytes=maxb)
-        page, err = build_page(res, kind)
+        page, err = build_page_render(f, res, kind)
         if page is None or err:
             failures.append({'url': u, 'kind': kind, 'error': err or 'unknown', 'status': res.status})
             continue
         pages.append(page)
     store_pages(db, lead_id, pages)
     return {'lead_id': lead_id, 'pages_total': len(pages), 'blocks_total': sum(len(p.blocks) for p in pages),
-            'failures': failures, 'failure_counts': dict(Counter(_fail_bucket(x['error']) for x in failures))}
+            'rendered_pages': sum(p.rendered for p in pages), 'failures': failures, 'failure_counts': dict(Counter(_fail_bucket(x['error']) for x in failures))}
 
 
 def crawl_many(db: sqlite3.Connection, leads, workers: int = 8, max_pages: int = 10, refresh: bool = False,
                fetcher: Fetcher | None = None, progress=None) -> list[dict]:
     """Crawl many leads in a thread pool. Leads sharing a registrable domain run in one task, so a host
     is never fetched in parallel (the per-host lock enforces this anyway). Only this (calling) thread
-    writes to SQLite, one short transaction per lead. A summary is saved to the runs table."""
+    writes to SQLite, one short transaction per lead. A summary is saved to the runs table.
+    The shared headless browser (started only if a page needed it) is closed at the end."""
     f = fetcher or get_fetcher(refresh)
     groups: dict[str, list] = defaultdict(list)
     for ld in leads:
@@ -1516,18 +1787,22 @@ def crawl_many(db: sqlite3.Connection, leads, workers: int = 8, max_pages: int =
 
     started = core.now()
     reports: list[dict] = []
-    with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
-        futs = [ex.submit(work, g) for g in groups.values()]
-        for fut in as_completed(futs):
-            for pages, rep in fut.result():
-                store_pages(db, rep['lead_id'], pages)
-                reports.append(rep)
-                if progress:
-                    progress(rep)
+    try:
+        with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+            futs = [ex.submit(work, g) for g in groups.values()]
+            for fut in as_completed(futs):
+                for pages, rep in fut.result():
+                    store_pages(db, rep['lead_id'], pages)
+                    reports.append(rep)
+                    if progress:
+                        progress(rep)
+    finally:
+        close_browser()
     summary = {'leads': len(reports), 'pages': sum(r['pages_total'] for r in reports),
                'blocks': sum(r['blocks_total'] for r in reports),
                'dead_sites': sum(bool(r.get('dead_site')) for r in reports),
                'js_only': sum(bool(r.get('js_only')) for r in reports),
+               'rendered_pages': sum(r.get('rendered_pages', 0) for r in reports),
                'impressum_found': sum(bool(r.get('found', {}).get('impressum')) for r in reports),
                'kinds': dict(sum((Counter(r['pages']) for r in reports), Counter())),
                'failures': dict(sum((Counter(r['failure_counts']) for r in reports), Counter())),
@@ -1648,7 +1923,8 @@ def topic_crawl_pages(lead, have_urls: list[str], budget: int = TOPIC_BUDGET,
     """Network part: up to `budget` new own-site topic pages for one lead (no DB)."""
     f = fetcher or get_fetcher()
     website = (_lead_get(lead, 'website') or '').strip()
-    rep = {'lead_id': _lead_get(lead, 'id'), 'candidates': 0, 'sitemap_urls': 0, 'fetched': 0, 'kinds': {}}
+    rep = {'lead_id': _lead_get(lead, 'id'), 'candidates': 0, 'sitemap_urls': 0, 'fetched': 0, 'kinds': {},
+           'rendered_pages': 0}
     if not website:
         return [], rep
     home = None
@@ -1657,7 +1933,7 @@ def topic_crawl_pages(lead, have_urls: list[str], budget: int = TOPIC_BUDGET,
         res = f.fetch(cand)                               # usually from the HTTP cache
         if res.ok:
             allowed.add(regdom(res.final_url))
-            home, _ = build_page(res, 'home', keep_footer=True)
+            home, _ = build_page_render(f, res, 'home', keep_footer=True)
             if home:
                 break
     if home is None:
@@ -1667,7 +1943,7 @@ def topic_crawl_pages(lead, have_urls: list[str], budget: int = TOPIC_BUDGET,
     for u in have_urls[:12]:                              # links on pages already read (cache hits)
         if same_site(u, allowed) and not is_pdf_url(u):
             r = f.fetch(u)
-            p, _ = build_page(r, 'other') if r.ok else (None, None)
+            p, _ = build_page_render(f, r, 'other') if r.ok else (None, None)
             if p:
                 links.extend(p.links)
     sm = sitemap_urls(f, home.url)
@@ -1698,7 +1974,7 @@ def topic_crawl_pages(lead, have_urls: list[str], budget: int = TOPIC_BUDGET,
         res = f.fetch(u, max_bytes=MAX_PDF_BYTES if is_pdf_url(u) else MAX_HTML_BYTES)
         if res.final_url and not same_site(res.final_url, allowed):
             continue
-        page, err = build_page(res, kind)
+        page, err = build_page_render(f, res, kind)
         if page is None or err == 'pdf_empty' or any(p.content_hash == page.content_hash for p in pages):
             continue
         pages.append(page)
@@ -1719,6 +1995,7 @@ def topic_crawl_pages(lead, have_urls: list[str], budget: int = TOPIC_BUDGET,
             queue.sort(key=lambda x: (-x[0], len(urlsplit(x[2]).path)))
     rep['fetched'] = len(pages)
     rep['kinds'] = dict(Counter(p.kind for p in pages))
+    rep['rendered_pages'] = sum(p.rendered for p in pages)
     return pages, rep
 
 
