@@ -727,7 +727,7 @@ CARD_SEP = ' · '
 CARD_MAX_WORDS = 120
 CONTACT_WORD_RE = re.compile(r'\b(Durchwahl|DW|Tel|Telefon|Fon|Mobil|Mobilfunk|Handy|Fax|E-?Mail|Mail)\b', re.I)
 SOFT = '\x1e'        # line break inside a block (from <br>/block edges); joined with ' ' unless split
-ZERO_WIDTH_RE = re.compile('[\u200b\u200c\u200d\u2060\ufeff\u00ad\x1e\x1f]')
+ZERO_WIDTH_RE = re.compile('[\u200b\u200c\u200d\u2060\ufeff\u00ad\x00-\x08\x0b\x0c\x0e-\x1f\x7f]')   # + XML-invalid control chars
 
 
 def decode_html(body: bytes, content_type: str = '') -> str:
@@ -1300,12 +1300,19 @@ def pdf_to_text(body: bytes) -> tuple[str, str]:
             except (subprocess.SubprocessError, OSError):
                 text = ''
         if len(re.sub(r'\s', '', text)) >= 80:
-            if multi_column(text):
-                # -layout interleaves the lines of side-by-side text columns; reading order is safer
+            lay_pages = text.split('\f')
+            if any(multi_column(pg) for pg in lay_pages):
+                # -layout interleaves the lines of side-by-side text columns; reading order is safer.
+                # Decided per page: reports mix one-column pages and tables with two-column prose.
                 try:
                     flow = subprocess.run(['pdftotext', '-l', str(PDF_TEXT_PAGES), '-enc', 'UTF-8', str(p), '-'],
                                           capture_output=True, timeout=90).stdout.decode('utf-8', 'replace')
-                    if len(flow) > 0.5 * len(text.replace(' ', '')):
+                    flow_pages = flow.split('\f')
+                    if len(flow_pages) == len(lay_pages):
+                        mixed = [f if multi_column(lp) and len(f) > 0.5 * len(lp.replace(' ', '')) else lp
+                                 for lp, f in zip(lay_pages, flow_pages)]
+                        return '\f'.join(mixed), 'pdftotext_flow'
+                    if multi_column(text) and len(flow) > 0.5 * len(text.replace(' ', '')):
                         return flow, 'pdftotext_flow'
                 except (subprocess.SubprocessError, OSError):
                     pass

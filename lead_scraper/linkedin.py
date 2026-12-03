@@ -58,7 +58,8 @@ def company_ok(company: str, profile_company: str) -> bool:
 def find_profile(db, lead: dict, contact: dict, *, client=None) -> str | None:
     rec = search.run_search(db, 'search.linkedin', lead['id'],
                             prompt(contact['person'], contact.get('role_text'), lead['name'], lead.get('city')),
-                            LINKEDIN_FMT, city=lead.get('city'), client=client)
+                            LINKEDIN_FMT, city=lead.get('city'), client=client,
+                            meta={'person': contact['person'], 'company': lead['name'], 'city': lead.get('city')})
     seen = search._seen(rec)
     for it in rec.get('items') or []:
         url = search.clean_url(it.get('url') or '').rstrip('/')

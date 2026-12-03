@@ -8,16 +8,18 @@ from lead_scraper import core, linkedin, search, serper
 
 
 class FakeOpenAI:
-    """Answers the query-writer call, then the selector call, from canned JSON."""
-    def __init__(self, queries, picks):
-        self.answers = [{'queries': queries}, {'results': picks}]
+    """Answers writer, refine and selector calls (told apart by their instructions) from canned JSON."""
+    def __init__(self, queries, picks, refine=()):
+        self.queries, self.picks, self.refine = list(queries), picks, list(refine)
         self.calls = []
         self.responses = self
 
     def create(self, **kw):
         self.calls.append(kw)
-        return SimpleNamespace(output_text=json.dumps(self.answers.pop(0)),
-                               usage=SimpleNamespace(input_tokens=100, output_tokens=20))
+        ins = kw['instructions']
+        out = ({'queries': self.refine} if ins == serper.REFINE_INSTRUCTIONS else
+               {'queries': self.queries} if ins == serper.QUERY_INSTRUCTIONS else {'results': self.picks})
+        return SimpleNamespace(output_text=json.dumps(out), usage=SimpleNamespace(input_tokens=100, output_tokens=20))
 
 
 class FakeSerper:
@@ -57,9 +59,9 @@ def test_run_search_serper_record_shape_and_cache(db):
     assert search._seen_match('https://muster-hv.de/ablesung', seen)
     assert not search._seen_match('https://erfunden.de/x', seen)          # never trusted
     u = core.rows(db, "SELECT step, model, tool_calls FROM usage ORDER BY id")
-    assert [(r['step'], r['model']) for r in u] == [('search.gap.queries', serper.MODEL), ('search.gap.serper', 'serper'),
-                                                     ('search.gap.select', serper.MODEL)]
-    assert u[1]['tool_calls'] == 2
+    assert [(r['step'], r['model']) for r in u] == [('search.gap.queries', serper.MODEL), ('search.gap.refine', serper.MODEL),
+                                                     ('search.gap.serper', 'serper'), ('search.gap.select', serper.MODEL)]
+    assert u[2]['tool_calls'] == 2
     # cached: no new calls
     oa2, http2 = FakeOpenAI([], []), FakeSerper([])
     rec2 = serper.run_search_serper(db, 'search.gap', 'L1', 'find pages', search.GAP_FMT, client=oa2, session=http2)
@@ -83,7 +85,7 @@ def test_no_results_no_selector_call(db):
     oa = FakeOpenAI(['q1'], [])
     rec = serper.run_search_serper(db, 'search.find_website', 'L1', 'task', search.WEBSITE_FMT, client=oa,
                                    session=FakeSerper([]), api_key='k')
-    assert rec['items'] == [] and len(oa.calls) == 1
+    assert rec['items'] == [] and len(oa.calls) == 1            # no refine round for find_website
 
 
 def test_google_redirect_links_dropped(db):
@@ -99,3 +101,33 @@ def test_google_redirect_links_dropped(db):
 def test_site_queries_capped():
     qs = ['site:a.de x', 'site:a.de y', 'site:a.de z', '"A" Hamburg', 'site:linkedin.com/in "Eva Klein"']
     assert serper._cap_site_queries(qs) == ['site:a.de x', 'site:a.de y', '"A" Hamburg', 'site:linkedin.com/in "Eva Klein"']
+
+
+def test_short_name_drops_legal_form():
+    assert serper.short_name('Jürgens Immobilien GmbH') == 'Jürgens Immobilien'
+    assert serper.short_name('Tiemann & Co. KG') == 'Tiemann'
+    assert serper.short_name('Baugenossenschaft Dennerstraße eG') == 'Baugenossenschaft Dennerstraße'
+    assert serper.short_name('Muster Hausverwaltung GmbH & Co. KG') == 'Muster Hausverwaltung'
+
+
+def test_template_queries_follow_missing_kpis():
+    meta = {'lead': {'name': 'Muster Hausverwaltung GmbH', 'website': 'https://www.muster-hv.de', 'city': 'Hamburg'},
+            'missing': [5, 6, 8, 11]}
+    q = serper.template_queries('search.gap', meta)
+    assert 'site:muster-hv.de filetype:pdf' in q
+    assert '"Muster Hausverwaltung" ista OR Techem OR Brunata OR Minol OR Kalo' in q
+    assert '"Muster Hausverwaltung" Stellenangebot OR Stellenanzeige OR Karriere' in q
+    assert not any('Mitglied' in x for x in q)                 # KPI 10 not missing
+    assert serper.template_queries('search.find_website', meta) == []
+
+
+def test_refine_round_sees_results_and_adds_queries(db):
+    meta = {'lead': {'name': 'Muster HV GmbH', 'website': 'https://muster-hv.de', 'city': 'Hamburg'}, 'missing': [11]}
+    oa = FakeOpenAI(['"Muster HV" Domus'], [], refine=['"Muster HV" Wodis'])
+    http = FakeSerper(ORGANIC)
+    rec = serper.run_search_serper(db, 'search.gap', 'L1', 'find ERP', search.GAP_FMT, client=oa,
+                                   session=http, api_key='k', meta=meta)
+    assert http.calls[-1] == '"Muster HV" Wodis' and rec['queries'][-1] == '"Muster HV" Wodis'
+    refine_input = [c for c in oa.calls if c['instructions'] == serper.REFINE_INSTRUCTIONS][0]['input']
+    assert '-> 2 results' in refine_input and 'Stellenanzeige Objektbetreuer' in refine_input
+    assert http.calls[0].startswith('site:muster-hv.de')       # templates run first

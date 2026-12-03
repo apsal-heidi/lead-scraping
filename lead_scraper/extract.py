@@ -21,6 +21,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from . import core
+from . import checks
 from .checks import Ctx, Page, check_output
 from .core import EXTRACT_MODEL, ident, jdump, log_usage, norm, now, rows
 from .prompts import FIELD_GUIDE, text_format
@@ -83,10 +84,71 @@ def _allocate(pages: list[dict], budget: int) -> list[int]:
     for i, p in enumerate(pages):
         g = min(sizes[i], FIRST_CAP.get(p.get('kind'), OTHER_CAP), left)
         give[i], left = g, left - g
-    for i in range(len(pages)):
-        g = min(sizes[i] - give[i], left)
-        give[i], left = give[i] + g, left - g
+    # leftovers shared evenly, so one long page cannot take everything (it used to go first-come)
+    while left > 0:
+        want = [i for i in range(len(pages)) if sizes[i] > give[i]]
+        if not want:
+            break
+        share = max(left // len(want), 1)
+        for i in want:
+            g = min(sizes[i] - give[i], share, left)
+            give[i], left = give[i] + g, left - g
     return give
+
+
+# ------------------------------------------------------------------ long pages: KPI sections first
+# Long pages (magazine PDFs, annual reports) do not fit the budget. Instead of their first N chars,
+# the model gets the page head, then each block that matches a KPI keyword plus the blocks after
+# it (the section), strongest matches first, then the rest in document order. Output keeps
+# document order; skipped stretches are marked "[…]".
+KPI_STRONG_RE = re.compile('|'.join([
+    checks.METER_READING_WORDS, r'heizkosten|betriebskosten|nebenkosten|warmwasser|funkzähler|funk-|'
+    r'fernables|ausschreibung|messdienstleist|verwaltungssoftware|wohnungswirtschaftliche software',
+    *checks.PROVIDERS, *checks.ERP_SYSTEMS]), re.I)
+KPI_WEAK_RE = re.compile('|'.join([
+    r'\bwohnungen\b|wohneinheiten|wohnungsbestand|verwalte|bewirtschafte|objektbetreu|bestandsbetreu|'
+    r'hauswart|hausmeister|ansprechpartner|durchwahl|weg-verwaltung|wohnungseigentum|mietverwaltung|'
+    r'sondereigentum|abrechnung|mitglied|verband',
+    *checks.ASSOCIATIONS]), re.I)
+HEAD_CHARS = 1500           # page head kept for identity / date
+SECTION_AFTER = 2           # blocks kept after a matching block
+
+
+def kpi_score(text: str) -> int:
+    return 3 * len(set(m.group(0).lower() for m in KPI_STRONG_RE.finditer(text))) + \
+        len(set(m.group(0).lower() for m in KPI_WEAK_RE.finditer(text)))
+
+
+def select_blocks(lines: list[str], room: int) -> list[int]:
+    """Indices (document order) of the lines to send when they do not all fit in `room` chars."""
+    lens = [len(x) + 1 for x in lines]
+    if sum(lens) <= room:
+        return list(range(len(lines)))
+    chosen, used = set(), 0
+
+    def take(j: int) -> bool:
+        nonlocal used
+        if j in chosen:
+            return True
+        if used + lens[j] > room:
+            return False
+        chosen.add(j)
+        used += lens[j]
+        return True
+
+    for j in range(len(lines)):                       # head
+        if used + lens[j] > HEAD_CHARS or not take(j):
+            break
+    scores = [kpi_score(x) for x in lines]
+    for i in sorted((i for i, sc in enumerate(scores) if sc), key=lambda i: (-scores[i], i)):
+        if i > 0 and lens[i - 1] < 200:               # a short line just before is usually the heading
+            take(i - 1)
+        for j in range(i, min(i + 1 + SECTION_AFTER, len(lines))):
+            if not take(j):
+                break
+    for j in range(len(lines)):                        # fill in document order
+        take(j)
+    return sorted(chosen)
 
 
 def build_input(lead: dict, pages: list[dict], refs: list[str] | None = None,
@@ -105,9 +167,19 @@ def build_input(lead: dict, pages: list[dict], refs: list[str] | None = None,
             continue
         out.append(f"\n=== {ref} | {p.get('kind') or 'other'} | {p['url']}"
                    f"{' | Stand ' + p['page_date'] if p.get('page_date') else ''} ===")
+        lines = [f"[{ref}:{b['id']}] {norm(b['text'])}" for b in blocks]
+        if sum(len(x) + 1 for x in lines) > give[i] and give[i] >= 2 * HEAD_CHARS:
+            keep, last = select_blocks(lines, give[i]), -1
+            for j in keep:
+                if j != last + 1:
+                    out.append('[…]')
+                out.append(lines[j])
+                last = j
+            if last != len(lines) - 1:
+                out.append('[... gekürzt]')
+            continue
         used = 0
-        for b in blocks:
-            line = f"[{ref}:{b['id']}] {norm(b['text'])}"
+        for line in lines:
             room = give[i] - used
             if len(line) > room:
                 if room < 60:

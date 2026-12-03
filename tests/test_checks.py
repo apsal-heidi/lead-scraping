@@ -420,3 +420,19 @@ def test_trainee_is_staff_and_personal_line_needs_label():
     r = check_contact(contact('Jan Probe', 'p1:b2', 'Jan Probe · Objektbetreuer · Durchwahl 040 123456-22',
                               role='building_manager', role_text='Objektbetreuer', phone='040 123456-22'), c)
     assert r['role'] == 'building_manager' and r['phone_type'] == 'direct_dial'
+
+
+def test_locate_across_pdf_line_break_hyphens():
+    block = 'einem von den 22 Mit­ gliedern, denen Anja Thiele vom Ver­ mietungsteam hilft. Die fluwog ist ein Wohnungsunter- nehmen in Hamburg.'
+    assert locate(block, 'einem von den 22 Mitgliedern, denen Anja Thiele vom Vermietungsteam hilft')
+    assert locate(block, 'Die fluwog ist ein Wohnungsunternehmen in Hamburg.')
+    assert locate('die neuen Techem- Zähler', 'die neuen Techem- Zähler')     # capital after hyphen: unchanged
+    s, e, _ = locate(block, 'Wohnungsunternehmen in Hamburg')
+    assert block[s:e] == 'Wohnungsunter- nehmen in Hamburg'                           # offsets map to the page text
+
+
+def test_fuzzy_accepts_small_inflection_but_not_wrong_numbers():
+    block = 'Wir planen, rund 2.200 Wohneinheiten mit lokal erzeugtem Strom zu versorgen.'
+    s, e, m = locate(block, 'rund 2.200 Wohneinheiten mit lokal erzeugtem Strom versorgt')
+    assert m == 'fuzzy' and '2.200 Wohneinheiten' in block[s:e]
+    assert locate(block, 'rund 3.200 Wohneinheiten mit lokal erzeugtem Strom versorgt') is None

@@ -202,14 +202,16 @@ def cache_path(model: str, prompt: str, fmt: dict, city: str | None) -> Path:
 
 
 def run_search(db, step: str, lead_id: str | None, prompt: str, fmt: dict, *, city: str | None = None,
-               client=None, refresh: bool = False, model: str | None = None) -> dict:
+               client=None, refresh: bool = False, model: str | None = None, meta: dict | None = None) -> dict:
     """One web-search call (or its cached result). Returns the cache record:
     {query, model, step, lead_id, at, cached, items, citations, sources, opened, queries,
      web_search_calls, usage}. `items` is the model's structured list.
-    With BACKEND == 'serper' the same record comes from serper.run_search_serper."""
+    With BACKEND == 'serper' the same record comes from serper.run_search_serper; `meta` (structured
+    task details for its template queries) is ignored by the OpenAI backend."""
     if BACKEND == 'serper':
         from .serper import run_search_serper
-        return run_search_serper(db, step, lead_id, prompt, fmt, city=city, client=client, refresh=refresh)
+        return run_search_serper(db, step, lead_id, prompt, fmt, city=city, client=client, refresh=refresh,
+                                 meta=meta)
     model = model or core.SEARCH_MODEL
     tool = _tool(city)
     path = cache_path(model, prompt, fmt, city)
@@ -378,8 +380,9 @@ def gap_urls(db, lead, missing_kpis, *, max_urls: int = 6, client=None, refresh:
     missing = [k for k in dict.fromkeys(int(k) for k in missing_kpis) if k in KPI_HINTS]
     if not missing:
         return []
+    meta = {'lead': {k: lead.get(k) for k in ('name', 'website', 'city')}, 'missing': missing}
     rec = run_search(db, 'search.gap', lead.get('id'), gap_prompt(lead, missing, max_urls), GAP_FMT,
-                     city=lead.get('city'), client=client, refresh=refresh)
+                     city=lead.get('city'), client=client, refresh=refresh, meta=meta)
     seen = _seen(rec)
     have = set()
     if lead.get('id'):

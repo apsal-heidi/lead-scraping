@@ -239,3 +239,21 @@ def test_batch_roundtrip(db, tmp_path, monkeypatch):
     res = extract.ingest_batch_results(db, res_path, today=TODAY)
     assert res[0]['facts_found'] == 5
     assert core.rows(db, 'SELECT step FROM usage')[0]['step'] == 'extract_qualify_batch'
+
+
+def test_select_blocks_keeps_head_and_kpi_sections():
+    filler = [f'[p1:b{i}] Unser Sommerfest war ein voller Erfolg mit vielen Gästen und Musik.' * 3 for i in range(60)]
+    lines = filler[:]
+    lines[40] = '[p1:b40] Ablesung'                               # short heading before the section
+    lines[41] = '[p1:b41] Die Ablesekarte der Firma BRUNATA bitte ausgefüllt zurücksenden.'
+    lines[42] = '[p1:b42] Sonst müssen wir den Verbrauch schätzen.'
+    keep = extract.select_blocks(lines, 2400)
+    assert 0 in keep and {40, 41, 42} <= set(keep)               # head + heading + match + section after
+    assert keep == sorted(keep) and sum(len(lines[j]) + 1 for j in keep) <= 2400
+    assert extract.select_blocks(lines[:3], 10_000) == [0, 1, 2]  # fits: everything, in order
+
+
+def test_allocate_shares_leftovers_evenly():
+    big = lambda u: {'url': u, 'kind': 'search', 'blocks_json': json.dumps([{'id': 'b1', 'text': 'x' * 50_000}])}
+    give = extract._allocate([big('https://a.de/1'), big('https://b.de/22')], 40_000)
+    assert abs(give[0] - give[1]) <= 1 and sum(give) == 40_000

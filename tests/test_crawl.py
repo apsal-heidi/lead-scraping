@@ -720,3 +720,16 @@ def test_missing_playwright_disables_fallback(monkeypatch):
     monkeypatch.setattr(C.importlib.util, 'find_spec', lambda name: None)
     assert C.default_renderer() is None
     C.close_browser()                                                   # no browser: nothing to do
+
+
+def test_control_chars_do_not_break_html_parsing():
+    html = '<html><body><main><p>Ablese­termin\x01 im Januar\x0b fuer alle Mieter der Genossenschaft.</p></main></body></html>'
+    blocks = C.html_to_blocks(html)
+    assert any('Ablesetermin im Januar' in b['text'] for b in blocks)
+
+
+def test_pdf_columns_decided_per_page(monkeypatch):
+    two = '\n'.join(['Die Genossenschaft verwaltet Wohnungen     Für zusätzliche Transparenz sorgt die App'] * 12)
+    one = '\n'.join(['Eine lange Zeile ohne zweite Spalte, nur Fließtext für den Bericht.'] * 12)
+    assert C.multi_column(two) and not C.multi_column(one)
+    assert not C.multi_column('\n'.join([one] * 3 + [two]))   # whole-document ratio stays below 0.3

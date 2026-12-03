@@ -22,7 +22,7 @@ from .core import (BILLING, CONTRACT_SIGNAL, METER_SETUP, PHONE_TYPE, QUALIFIER,
                    SEGMENTS, UNIT_TYPE, norm, phone_key)
 
 MAX_WORDS = 50
-FUZZY_MIN = 0.9
+FUZZY_MIN = 0.85            # quote words found in a window of the block (numbers always exact); stored quote is cut from the page
 HISTORICAL_DAYS = 730
 
 # ------------------------------------------------------------------ normalisation + location
@@ -31,13 +31,31 @@ _CHARMAP = {'„': '"', '“': '"', '”': '"', '‟': '"', '«': '"', '»': '"'
             '–': '-', '—': '-', '‑': '-', '‐': '-', '−': '-', '­': '', '​': ''}
 
 
+# Line-break hyphenation from PDFs / narrow columns: "Mit\u00ad gliedern", "Wohnungsunter- nehmen",
+# "Abrech- | nung". The hyphen and the break are dropped (on page text and quote alike), so a quote
+# with the word re-joined still matches. A hyphen before a capital ("Techem- Zähler") stays.
+_SOFT_BREAK_RE = re.compile(r'\u00ad[\s|]*')
+_HARD_BREAK_RE = re.compile(r'(?<=[^\W\d_])[-\u2010\u2011](?:\s*\|)?\s+(?=[a-zäöüß])')
+
+
+def _break_positions(s: str) -> set[int]:
+    out: set[int] = set()
+    for rx in (_SOFT_BREAK_RE, _HARD_BREAK_RE):
+        for m in rx.finditer(s):
+            out.update(range(m.start(), m.end()))
+    return out
+
+
 def norm_map(s: str) -> tuple[str, list[int]]:
     """Lower-cased text with unified quotes/dashes and collapsed whitespace, plus a map from each
     normalised char to its index in `s`."""
     out: list[str] = []
     idx: list[int] = []
     space = True
+    skip = _break_positions(s or '')
     for i, ch in enumerate(s or ''):
+        if i in skip:
+            continue
         for c in unicodedata.normalize('NFKC', ch):
             c = _CHARMAP.get(c, c)
             if not c:
