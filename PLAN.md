@@ -440,7 +440,7 @@ scores, and sales decides whom to filter.
 | Pass | Runs on | Steps (5.1) | Purpose |
 |---|---|---|---|
 | **Qualify** | every lead from Stage 1 | 1–6 | Find the website (if missing), crawl, extract, check in code, catch non-targets the name hid, record associations. Labels the lead (segment found, named person found, site alive, caretaker role) and gives first KPI values. |
-| **Deep** | every non-excluded lead, in wave order (batch by batch), not Fit order | 7–8 | Web search for KPIs still missing, focused on meter reading, contract end, billing method and building-manager contacts per building group. Reviews for sales-test leads only. |
+| **Deep** | every non-excluded lead, in wave order (batch by batch), not Fit order | 7–8 | Topic crawl of the own site (job ads, tenant notices, magazines, portfolio pages), then a web search for every KPI still missing, in Fit priority order. Reviews for sales-test leads only. |
 | **Score and publish** | every lead, after each pass | 9–10 | Compute Fit, Access, tier, research gaps (2.4) and call notes (2.5), and publish to the sheet. Leads appear after Qualify and are updated after Deep. |
 | **Check** | tier-A leads first, then a sample of B | 11 | A person checks the evidence of the priority KPIs and the contact (~2 min per lead). Sets the **Checked** column. Not a gate: unchecked leads still appear. |
 
@@ -488,12 +488,27 @@ scores, and sales decides whom to filter.
 
 **Deep pass**
 
-7. **Gap pass** for KPIs 3–8 still `not_published`, with priority 1–3 KPIs (5, 7, 8, 8b ERP) and
-   building-manager contacts first:
-   - One call with the OpenAI `web_search` tool, which returns URLs only. Typical finds: tenant
-     notices, PDFs, job ads, news, cooperative neighbourhood pages.
-   - The crawler fetches those pages, and steps 3–4 run on them (at least two calls in total).
-   - Snippets are never accepted.
+7. **Deep research** in two parts (changed 3 Dec 2026 after the Hamburg pilot: 83% of the facts the
+   web search found were on the lead's own site, on pages the first crawl skips):
+   - **7a. Topic crawl of the own site** (no API cost). Candidate URLs come from the home page, the
+     pages already read and the site's sitemaps (robots.txt `Sitemap:` lines, `/sitemap.xml`,
+     `/sitemap_index.xml`, `/wp-sitemap.xml`). Code scores each URL by its path and link text:
+     meter/billing words (Ablesung, Heizkosten, Betriebskosten, Zähler, Verbrauch, UVI) > job ads
+     (Karriere, Stellenangebote; billing or building-management jobs higher) > tenant/member
+     magazines, reports and flyers (PDF) > portfolio and reference pages > news. Pages dated older
+     than 2 years, application forms, internships/apprenticeships, Exposés, sample documents and
+     pagination are skipped. Job and news listings are followed one level to matching detail pages.
+     At most 8 pages per lead (per kind: job 3, PDF 3, tenant 4, portfolio 2, news 2). Steps 3–4
+     run on them.
+   - **7b. Web search for every KPI still missing** after 7a, in Fit priority order: 5, 7, 8,
+     8b ERP, 4 (building manager), 6, 1, 2, 10, 3 (personal number). KPI 9 has its own step (8).
+     One call with the OpenAI `web_search` tool, which returns URLs only (job boards, news, PDFs on
+     other hosts, association directories, own-site pages 7a missed). The crawler fetches those
+     pages, and steps 3–4 run on them. Snippets are never accepted.
+   - **Search method test:** OpenAI `web_search` is compared with a plain search API using fixed
+     queries written by code (e.g. `site:<domain> Ablesetermin`, `site:<domain> filetype:pdf
+     Heizkosten`, `"<name>" Stellenanzeige`) on the same 50 leads: facts found per lead and cost.
+     The better one becomes 7b.
 8. **Tenant reviews (sales-test leads only, Google free credits):** for the 30–50 leads picked
    for M3b.
    - One Google Places Text Search per lead ("name, street, city"), with a field mask of only

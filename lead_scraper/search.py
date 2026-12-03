@@ -320,7 +320,10 @@ def best_website(results: list[dict]) -> str | None:
 
 
 # ---------------------------------------------------------------- 5.1 step 7
-KPI_HINTS = {
+KPI_HINTS = {   # every researched KPI (9 = Google reviews has its own step); PLAN 5.1 step 7b
+    1: 'number of apartments the company manages or owns (company total, not group)',
+    2: 'which segments it manages: WEG (Wohnungseigentum), rental (Mietverwaltung) or own housing stock',
+    3: 'direct phone numbers (Durchwahl, mobile) of named staff, especially building managers',
     5: 'how meters are read (Ablesetermin / Ableser notices, Funkzähler or fernablesbar retrofit, '
        'Rauchwarnmelder do NOT count)',
     6: 'which metering company (Messdienst) reads the meters',
@@ -328,6 +331,7 @@ KPI_HINTS = {
     8: 'who prepares the Heizkosten-/Betriebskostenabrechnung (in-house team or an external provider)',
     11: 'which property-management software / ERP the company uses (Domus, Haufe, iX-Haus, Wodis, '
         'Karthago, SAP, ...), e.g. named in its job ads',
+    10: 'membership in an association (VDIV, BVI, VNW, GdW regional association, Haus & Grund, IVD)',
     4: 'named building managers (Objektbetreuer, Verwalter, Bestandsbetreuer, Hauswart contacts '
        'per building or neighbourhood) with their buildings/districts',
 }
@@ -343,11 +347,11 @@ def gap_prompt(lead: dict, missing: list[int], max_urls: int) -> str:
     return (
         f'Company: "{lead["name"]}", {lead.get("street") or ""} {lead.get("postcode") or ""} '
         f'{lead.get("city") or ""}'.strip() + (f'. Website: {site}' if site else '') + '.\n'
-        'Find public pages ABOUT THIS COMPANY that may state:\n' + wanted + '\n'
+        'Find public pages ABOUT THIS COMPANY that may state (most important first):\n' + wanted + '\n'
         'Good sources: tenant notices and Mieterinfo PDFs (Ablesetermin, Heizkostenabrechnung), '
         'tenant FAQ/Mieterservice pages, job ads of this company mentioning Heizkostenabrechnung, '
         'Objektbetreuer or their Verwaltungssoftware, cooperative neighbourhood/Quartier contact pages, news about this '
-        'company switching its Messdienst. '
+        'company switching its Messdienst, association member directories, team/contact pages. '
         + (f'Try site:{site} searches first. ' if site else '')
         + 'Skip pages about other companies, general advice articles, directory listings and '
         f'the plain home page. At most {max_urls} URLs, most promising first; "kpis" = which KPI '
@@ -357,7 +361,7 @@ def gap_prompt(lead: dict, missing: list[int], max_urls: int) -> str:
 def gap_urls(db, lead, missing_kpis, *, max_urls: int = 6, client=None, refresh: bool = False) -> list[dict]:
     """One web-search call for a lead's missing priority KPIs and building-manager contacts.
 
-    missing_kpis: KPI numbers (5, 6, 7, 8, 11 = ERP and 4 for building-manager contacts; others ignored).
+    missing_kpis: KPI numbers (1, 2, 3, 5, 6, 7, 8, 10, 11 = ERP, and 4 for building-manager contacts).
     Returns up to max_urls [{url, why, kpis, seen, host}], skipping directory hosts and pages
     already in the pages table for this lead. The crawler must fetch each URL; nothing here is
     evidence.

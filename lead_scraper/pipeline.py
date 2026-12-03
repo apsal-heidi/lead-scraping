@@ -24,7 +24,9 @@ from pathlib import Path
 
 from lead_scraper import core
 
-PRIORITY_KPIS = (5, 7, 8, 11)
+# search order = Fit priority (PLAN 2.4): meters, contract, billing + ERP (11 = KPI 8b), building
+# manager (4), then the rest. 3 = personal number, 9 (reviews) has its own step.
+SEARCH_KPIS = (5, 7, 8, 11, 4, 6, 1, 2, 10, 3)
 
 
 SAMPLE = None   # set from --sample in main()
@@ -165,12 +167,15 @@ def step_qualify(db, batch, limit=None, workers=8):
 
 
 def missing_kpis(db, lead_id):
-    found = {r['kpi'] for r in core.rows(db, "SELECT kpi FROM facts WHERE lead_id=? AND status='found'", (lead_id,))}
-    miss = [k for k in PRIORITY_KPIS if k not in found]
-    bm = core.rows(db, "SELECT 1 FROM contacts WHERE lead_id=? AND role='building_manager' AND status='found' LIMIT 1", (lead_id,))
-    if not bm:
-        miss.append(4)
-    return miss
+    """KPIs without a found, current fact, in search order. 4 = no building manager named,
+    3 = no confirmed personal number (mobile / Durchwahl)."""
+    found = {r['kpi'] for r in core.rows(db, "SELECT kpi FROM facts WHERE lead_id=? AND status='found' "
+                                             "AND COALESCE(historical, 0)=0", (lead_id,))}
+    if core.rows(db, "SELECT 1 FROM contacts WHERE lead_id=? AND role='building_manager' AND status='found' LIMIT 1", (lead_id,)):
+        found.add(4)
+    if core.rows(db, "SELECT 1 FROM contacts WHERE lead_id=? AND status='found' AND phone_type IN ('mobile','direct_dial') LIMIT 1", (lead_id,)):
+        found.add(3)
+    return [k for k in SEARCH_KPIS if k not in found]
 
 
 def deep_lead(lead):
@@ -178,6 +183,11 @@ def deep_lead(lead):
     from lead_scraper import crawl, extract, search
     db = core.connect()
     try:
+        # 7a. topic crawl of the own site (job ads, news, tenant notices, magazines, portfolio pages)
+        topic = crawl.topic_crawl(db, lead)
+        if topic['page_ids']:
+            extract.extract_lead(db, lead['id'], page_ids=topic['page_ids'], pass_='deep')
+        # 7b. web search for what is still missing
         miss = missing_kpis(db, lead['id'])
         new = []
         if miss:
@@ -192,7 +202,7 @@ def deep_lead(lead):
                 extract.extract_lead(db, lead['id'], page_ids=new, pass_='deep')
         db.execute("UPDATE leads SET research_status='deep_done' WHERE id=?", (lead['id'],))
         db.commit()
-        return {'id': lead['id'], 'missing': miss, 'new_pages': len(new)}
+        return {'id': lead['id'], 'missing': miss, 'topic_pages': len(topic['page_ids']), 'new_pages': len(new)}
     except Exception as e:  # noqa: BLE001 - one lead must not stop the batch; it stays qualify_done
         return {'id': lead['id'], 'error': f'{type(e).__name__}: {e}'}
     finally:
@@ -207,6 +217,7 @@ def step_deep(db, batch, limit=None, workers=8):
         res = list(ex.map(deep_lead, todo))
     errors = [r for r in res if 'error' in r]
     return {'deep_done': len(res) - len(errors), 'errors': errors[:10],
+            'with_topic_pages': sum(1 for r in res if r.get('topic_pages')),
             'with_new_pages': sum(1 for r in res if r.get('new_pages'))}
 
 

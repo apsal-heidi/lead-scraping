@@ -1544,3 +1544,189 @@ if __name__ == '__main__':   # python -m lead_scraper.crawl https://example-haus
     for _u in sys.argv[1:]:
         _rep = crawl_lead(_db, {'id': core.ident('adhoc', _u), 'website': _u})
         print(json.dumps({k: v for k, v in _rep.items() if k != 'failures'}, ensure_ascii=False, indent=1))
+
+
+# ============================================================== topic crawl (deep pass, PLAN 5.1 step 7a)
+# Own-site pages the first crawl skips but that hold KPI evidence: job ads (billing, ERP, roles),
+# news and tenant notices about meters and bills, tenant/member magazines (PDF), portfolio and
+# reference pages. In the Hamburg pilot 83% of the facts the web search found sat on the lead's
+# own site, mostly on such pages.
+
+TOPIC_RULES: list[tuple[int, str, re.Pattern]] = [   # (points, page kind, folded path/anchor pattern)
+    (5, 'tenant', re.compile(r'\b(ablesung\w*|ablese\w*|heizkosten\w*|nebenkosten\w*|betriebskosten\w*|'
+                             r'abrechnung\w*|zaehler\w*|funkzaehler|messdienst\w*|verbrauch\w*|uvi|'
+                             r'unterjaehrig\w*|kalorimeter|waermemess\w*|fernables\w*|heizung)\b')),
+    (4, 'job', re.compile(r'\b(karriere|jobs?|stellen\w*|stellenangebot\w*|stellenausschreibung\w*|'
+                          r'stellenanzeige\w*|offene stellen|job detailseite)\b')),
+    (3, 'pdf', re.compile(r'\b(mieterzeitung|mitgliederzeitung|zeitung|magazin|journal|newsletter|'
+                          r'mieterinfo\w*|geschaeftsbericht\w*|jahresbericht\w*|aktuell|leistungs\w*|'
+                          r'unternehmensflyer|flyer|broschuere)\b')),
+    (2, 'services', re.compile(r'\b(wohnungsbestand|bestand|referenz\w*|verwaltungsobjekt\w*|'
+                               r'zinshaus\w*|weg verwaltung|mietverwaltung|arbeitsbereiche|selbstverwaltung)\b')),
+    (1, 'news', re.compile(r'\b(aktuelles|news|neuigkeiten|nachricht\w*|presse)\b')),
+]
+JOB_DETAIL_RE = re.compile(r'\b(abrechnung\w*|buchhalt\w*|rechnungswesen|objektbetreu\w*|verwalt\w*|'
+                           r'sachbearbeit\w*|immobilienkauf\w*|bestandsbetreu\w*|kundenbetreu\w*|'
+                           r'hausbewirtschaft\w*|wohnanlagenmanag\w*|immobilienmanag\w*)\b')
+TOPIC_SKIP_RE = re.compile(r'\b(expose\w*|immobilienangebote|immobiliensuche|kaufen|bewerbung\w*|'
+                           r'initiativbewerbung|praktik\w*|ausbildung\w*|azubi\w*|duales studium|benefits|'
+                           r'weiterbildung|muster\w*|bedienungsanleitung|bedienung|'
+                           r'login|datenschutz\w*|impressum|agb|tag|tags|category|kategorie|author|page \d+|'
+                           r'feed|kommentar\w*)\b')
+PAGINATION_RE = re.compile(r'(^|&)(start|page|p|seite|offset|paged)=\d+', re.I)
+KIND_CAP = {'job': 3, 'pdf': 3, 'tenant': 4, 'services': 2, 'news': 2}   # pages per kind and lead
+SITEMAP_PATHS = ('/sitemap.xml', '/sitemap_index.xml', '/wp-sitemap.xml')
+MAX_SITEMAPS = 6
+MAX_SITEMAP_URLS = 3000
+TOPIC_BUDGET = 8
+LOC_RE = re.compile(rb'<loc>\s*(?:<!\[CDATA\[)?\s*([^<\]\s]+)\s*(?:\]\]>)?\s*</loc>', re.I)
+
+
+def topic_score(url: str, text: str = '', today_year: int | None = None) -> tuple[int, str]:
+    """(points, page kind) of an own-site URL for the topic crawl; (0, '') = not worth fetching."""
+    s = urlsplit(url)
+    path = unquote(s.path or '/')
+    if FILE_SKIP_RE.search(path):
+        return 0, ''
+    hay = f'{_fold(" ".join(_fold(text).split()[:12]))} || {_fold(path)} {_fold(unquote(s.query))}'
+    if TOPIC_SKIP_RE.search(hay) or classify_link(url, text) == 'skip' or PAGINATION_RE.search(s.query or ''):
+        return 0, ''
+    d = url_date(url, today_year)
+    if not d and (m := re.search(r'/((?:19|20)\d{2})/', path)):
+        d = m.group(1)                                   # /aktuelles/2019/... (year folder)
+    year = today_year or int(core.now()[:4])
+    if d and int(d[:4]) < year - 2:
+        return 0, ''                                     # would be historical evidence anyway
+    pdf = is_pdf_url(url)
+    pts, kind = 0, ''
+    for p, k, rx in TOPIC_RULES:
+        if rx.search(hay):
+            if k == 'pdf' and not pdf:
+                continue
+            if p > pts:
+                pts, kind = p, k
+            else:
+                pts += 1                                 # several topics in one URL
+    if kind == 'job' and JOB_DETAIL_RE.search(hay):
+        pts += 2                                         # a job ad for billing / building management
+    if pdf and kind and kind != 'pdf':
+        kind = 'pdf'
+    if d and int(d[:4]) >= year - 1:
+        pts += 1                                         # recent
+    return pts, kind
+
+
+def sitemap_urls(f: 'Fetcher', home_url: str) -> list[str]:
+    """Page URLs from the site's sitemaps (robots.txt Sitemap: lines, then common paths)."""
+    s = urlsplit(home_url)
+    origin = f'{s.scheme}://{s.netloc}'
+    rp, _ = f.robots(home_url)
+    todo = list((rp.site_maps() if rp else None) or []) + [origin + p for p in SITEMAP_PATHS]
+    seen, out, n = set(), [], 0
+    while todo and n < MAX_SITEMAPS and len(out) < MAX_SITEMAP_URLS:
+        sm = todo.pop(0)
+        if sm in seen or sm.endswith('.gz'):
+            continue
+        seen.add(sm)
+        res = f.fetch(sm, max_bytes=MAX_HTML_BYTES)
+        if not res.ok or b'<loc' not in res.body[:200000].lower():
+            continue
+        n += 1
+        locs = [m.decode('utf-8', 'replace').replace('&amp;', '&') for m in LOC_RE.findall(res.body)]
+        if b'<sitemapindex' in res.body[:2000].lower():
+            # child sitemaps: pages, posts and jobs first; skip image/product/tag maps
+            kids = [u for u in locs if not re.search(r'image|product|tag|category|author|attachment', u, re.I)]
+            kids.sort(key=lambda u: 0 if re.search(r'page|post|job|karriere|news|seite', u, re.I) else 1)
+            todo = kids + todo
+        else:
+            out.extend(locs)
+    return out[:MAX_SITEMAP_URLS]
+
+
+def topic_crawl_pages(lead, have_urls: list[str], budget: int = TOPIC_BUDGET,
+                      fetcher: 'Fetcher | None' = None) -> tuple[list[Page], dict]:
+    """Network part: up to `budget` new own-site topic pages for one lead (no DB)."""
+    f = fetcher or get_fetcher()
+    website = (_lead_get(lead, 'website') or '').strip()
+    rep = {'lead_id': _lead_get(lead, 'id'), 'candidates': 0, 'sitemap_urls': 0, 'fetched': 0, 'kinds': {}}
+    if not website:
+        return [], rep
+    home = None
+    allowed = {regdom(website)}
+    for cand in _home_candidates(website):
+        res = f.fetch(cand)                               # usually from the HTTP cache
+        if res.ok:
+            allowed.add(regdom(res.final_url))
+            home, _ = build_page(res, 'home', keep_footer=True)
+            if home:
+                break
+    if home is None:
+        return [], rep
+    done = {_url_key(u) for u in have_urls} | {_url_key(home.url)}
+    links = list(home.links)
+    for u in have_urls[:12]:                              # links on pages already read (cache hits)
+        if same_site(u, allowed) and not is_pdf_url(u):
+            r = f.fetch(u)
+            p, _ = build_page(r, 'other') if r.ok else (None, None)
+            if p:
+                links.extend(p.links)
+    sm = sitemap_urls(f, home.url)
+    rep['sitemap_urls'] = len(sm)
+    links.extend((u, '') for u in sm)
+
+    year = int(core.now()[:4])
+    best: dict[str, tuple[int, str, str]] = {}
+    for u, text in links:
+        if not same_site(u, allowed):
+            continue
+        k = _url_key(u)
+        if k in done:
+            continue
+        pts, kind = topic_score(u, text, year)
+        if pts >= 2 and (k not in best or pts > best[k][0]):
+            best[k] = (pts, kind, u)
+    rep['candidates'] = len(best)
+    queue = sorted(best.values(), key=lambda x: (-x[0], len(urlsplit(x[2]).path)))
+    pages: list[Page] = []
+    listing_children = 0
+    per_kind: Counter = Counter()
+    while queue and len(pages) < budget:
+        pts, kind, u = queue.pop(0)
+        if _url_key(u) in done or per_kind[kind] >= KIND_CAP.get(kind, 2):
+            continue
+        done.add(_url_key(u))
+        res = f.fetch(u, max_bytes=MAX_PDF_BYTES if is_pdf_url(u) else MAX_HTML_BYTES)
+        if res.final_url and not same_site(res.final_url, allowed):
+            continue
+        page, err = build_page(res, kind)
+        if page is None or err == 'pdf_empty' or any(p.content_hash == page.content_hash for p in pages):
+            continue
+        pages.append(page)
+        per_kind[kind] += 1
+        # job / news listings: follow their detail links that name a topic (one level)
+        if kind in ('job', 'news') and listing_children < budget:
+            for cu, ct in page.links:
+                ck = _url_key(cu)
+                if not same_site(cu, allowed) or ck in done or ck in best:
+                    continue
+                cp, ckind = topic_score(cu, ct, year)
+                if cp and kind == 'job' and JOB_DETAIL_RE.search(_fold(ct) + ' ' + _fold(urlsplit(cu).path)):
+                    cp, ckind = max(cp, 6), 'job' if not is_pdf_url(cu) else 'pdf'
+                if cp >= 4:
+                    best[ck] = (cp, ckind, cu)
+                    queue.append((cp, ckind, cu))
+                    listing_children += 1
+            queue.sort(key=lambda x: (-x[0], len(urlsplit(x[2]).path)))
+    rep['fetched'] = len(pages)
+    rep['kinds'] = dict(Counter(p.kind for p in pages))
+    return pages, rep
+
+
+def topic_crawl(db: sqlite3.Connection, lead, budget: int = TOPIC_BUDGET, fetcher: 'Fetcher | None' = None) -> dict:
+    """Topic crawl for one lead into the pages table; returns the report plus new page ids."""
+    lid = _lead_get(lead, 'id')
+    have = [r['url'] for r in core.rows(db, 'SELECT url FROM pages WHERE lead_id=?', (lid,))]
+    pages, rep = topic_crawl_pages(lead, have, budget=budget, fetcher=fetcher)
+    store_pages(db, lid, pages)
+    rep['page_ids'] = [core.ident(lid, p.url) for p in pages]
+    return rep

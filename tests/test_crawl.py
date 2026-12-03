@@ -565,3 +565,18 @@ def test_url_date_from_path():
     assert url_date('https://x.de/files/Mieterzeitung_2025_03.pdf', 2026) == '2025-03'
     assert url_date('https://x.de/kontakt/', 2026) is None
     assert url_date('https://x.de/a/2099/01/x.pdf', 2026) is None
+
+
+def test_topic_score_picks_kpi_pages():
+    sc = lambda u, t='': C.topic_score(u, t, 2026)
+    assert sc('https://x.de/karriere/sachbearbeiter-betriebskostenabrechnung')[1] == 'tenant'
+    assert sc('https://x.de/karriere/sachbearbeiter-betriebskostenabrechnung')[0] >= 6
+    assert sc('https://x.de/jobs')[1] == 'job'
+    assert sc('https://x.de/file/mitgliederzeitung-2026.pdf')[1] == 'pdf'
+    assert sc('https://x.de/aktuelles/2026/umstellung-funkzaehler/')[0] >= 5
+    assert sc('https://x.de/referenzen')[1] == 'services'
+    assert sc('https://x.de/aktuelles/2019/ablesung/') == (0, '')          # older than 2 years
+    assert sc('https://x.de/immobilienangebote/expose-123') == (0, '')
+    assert sc('https://x.de/datenschutz') == (0, '')
+    assert sc('https://x.de/bild.jpg') == (0, '')
+    assert sc('https://x.de/ueber-uns')[0] < 2                             # first crawl covers it

@@ -134,12 +134,14 @@ def test_gap_urls_filters_and_caps(db):
     assert not any('dasoertliche' in u for u in urls)
     assert all(set(r) >= {'url', 'why', 'kpis'} for r in res)
     prompt = client.calls[0]['input']
-    assert 'KPI 5' in prompt and 'KPI 7' in prompt and 'KPI 1:' not in prompt and 'site:muster-hv.de' in prompt
+    assert 'KPI 5' in prompt and 'KPI 7' in prompt and 'KPI 1:' in prompt and 'KPI 6:' not in prompt
+    assert 'site:muster-hv.de' in prompt
+    assert prompt.index('KPI 5') < prompt.index('KPI 1:')          # priority order kept
 
 
 def test_gap_urls_no_call_without_relevant_kpis(db):
     client = FakeClient()
-    assert search.gap_urls(db, LEAD, [1, 2], client=client) == []
+    assert search.gap_urls(db, LEAD, [9], client=client) == []      # reviews: own step
     assert client.calls == []
 
 
@@ -165,3 +167,13 @@ def test_discovery_respects_cap_and_known_domains(db):
     search.discovery_gap_fill(db, 'Hamburg', ['20095', '20097'], ['Hausverwaltung', 'WEG-Verwaltung'],
                               max_calls=0, client=FakeClient(), stats=st2)
     assert st2['cached'] == 2 and st2['calls_made'] == 0 and st2['skipped_cap'] == 2
+
+
+def test_every_researched_kpi_is_searched():
+    """All KPIs except 9 (Google reviews, own step) are in the gap search, ERP (11 = 8b) included."""
+    from lead_scraper import pipeline
+    want = {1, 2, 3, 4, 5, 6, 7, 8, 10, 11}
+    assert set(search.KPI_HINTS) == want
+    assert set(pipeline.SEARCH_KPIS) == want and len(pipeline.SEARCH_KPIS) == len(want)
+    assert pipeline.SEARCH_KPIS[:4] == (5, 7, 8, 11)
+    assert 'ERP' in search.KPI_HINTS[11]
