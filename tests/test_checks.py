@@ -372,3 +372,25 @@ def test_website_exclusion_guards():
     acc, rej = check_output({'facts': [], 'contacts': [], 'website_check': wc('not_property_manager', 'p1:b1',
                              'Ihr Allrounder für Bau, Garten & Montage')}, c)
     assert not [a for a in acc if a['type'] == 'website'] and 'category or name' in rej[0]['reason']
+
+
+def test_erp_job_ad_found_and_guards():
+    c = ctx(page(b1='Sie haben Kenntnisse in Domus 4000 und Erfahrung in der WEG-Verwaltung.',
+                 b2='Gute Kenntnisse einer Hausverwaltungssoftware, z. B. Karthago oder iX-Haus.',
+                 b3='Wir arbeiten mit Outlook und Teams.',
+                 b4='Die Domus Immobilien GmbH verwaltet Wohnungen.'))
+    r = check_fact(fact(11, 'p1:b1', 'Sie haben Kenntnisse in Domus 4000', erp='Domus 4000'), c)
+    assert r['status'] == 'found' and r['value'] == {'erp': 'Domus'}
+    r = check_fact(fact(11, 'p1:b2', 'Hausverwaltungssoftware, z. B. Karthago oder iX-Haus', erp='Karthago'), c)
+    assert r['status'] == 'found_indirect'
+    r = check_fact(fact(11, 'p1:b3', 'Wir arbeiten mit Outlook und Teams', erp='Outlook'), c)
+    assert r['status'] == 'rejected' and 'known list' in r['reason']
+    r = check_fact(fact(11, 'p1:b4', 'Die Domus Immobilien GmbH verwaltet Wohnungen', erp='Domus'), c)
+    assert r['status'] == 'rejected'
+
+
+def test_erp_in_company_name_rejected():
+    c = ctx(page(b1='Wir arbeiten mit der Software Karthago.'))
+    c.lead['name'] = 'Karthago Hausverwaltung'
+    r = check_fact(fact(11, 'p1:b1', 'Wir arbeiten mit der Software Karthago', erp='Karthago'), c)
+    assert r['status'] == 'rejected' and 'company name' in r['reason']

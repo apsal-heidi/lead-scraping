@@ -28,7 +28,7 @@ SALES_HEADER = [
 ]
 FEEDBACK_COLS = 5
 SEGMENT_DE = {'WEG': 'WEG', 'rental': 'Miete', 'own_stock': 'Eigenbestand'}
-SOURCE_KPI_ORDER = (5, 7, 8, 1, 6, 9, 10, 2)
+SOURCE_KPI_ORDER = (5, 7, 8, 11, 1, 6, 9, 10, 2)
 
 TYPE_COLS = [(t, TYPE_LABEL[t]) for t in SEGMENTS]
 BASE_COLS = ['lead_id', 'name', 'legal_form', 'street', 'postcode', 'city', 'state', 'website',
@@ -40,7 +40,7 @@ FULL_HEADER = (
     + ['Building manager found', 'Call notes', 'Research gaps', 'Research status', 'Checked',
        'caretaker_check']
     + BASE_COLS
-    + [h for k in range(1, 11) for h in (f'{k} {KPI_NAMES[k]}', f'{k} status', f'{k} evidence')]
+    + [h for k in range(1, 12) for h in (f'{k} {KPI_NAMES[k]}', f'{k} status', f'{k} evidence')]
 )
 CONTACTS_HEADER = ['lead_id', 'management type', 'person', 'role', 'role text', 'responsibility',
                    'personal number', 'phone type', 'Access', 'evidence link']
@@ -249,6 +249,8 @@ def fact_value_text(kpi: int, v: dict) -> str:
         return f"{v.get('metering_reviews', 0)}/{v.get('reviews_read', 0)} metering" + (f'; {themes}' if themes else '')
     if kpi == 10:
         return v.get('association') or ''
+    if kpi == 11:
+        return v.get('erp') or ''
     return json.dumps(v, ensure_ascii=False)
 
 
@@ -265,7 +267,7 @@ def full_row(an: dict) -> list:
     base = {**lead, 'lead_id': lead['id'], 'discovery_sources': lead.get('source'),
             'last_researched': s.get('scored_at') or lead.get('updated_at')}
     out += [base.get(k) if base.get(k) is not None else '' for k in BASE_COLS]
-    for k in range(1, 11):
+    for k in range(1, 12):
         out += list(kpi_cell(an, k))
     return out
 
@@ -286,7 +288,7 @@ def _needles(kpi: int, v: dict) -> list[str]:
     out = []
     if isinstance(v.get('number'), (int, float)):
         out += [str(int(v['number'])), fmt_int(v['number'])]
-    for k in ('provider', 'association'):
+    for k in ('provider', 'association', 'erp'):
         if v.get(k):
             out.append(str(v[k]))
     if v.get('date'):

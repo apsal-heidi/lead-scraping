@@ -42,7 +42,7 @@ PHONE_TYPE = ('mobile', 'direct_dial', 'other')
 STATUS = ('found', 'found_indirect', 'not_published', 'not_researched', 'rejected')
 KPI_NAMES = {1: 'portfolio_size', 2: 'segment', 3: 'personal_number', 4: 'contact_role',
              5: 'meter_setup', 6: 'meter_provider', 7: 'contract_end', 8: 'billing_method',
-             9: 'tenant_concerns', 10: 'association'}
+             9: 'tenant_concerns', 10: 'association', 11: 'erp'}   # 11 = KPI 8b, under billing
 
 # ---------------------------------------------------------------- schema
 SCHEMA = '''
@@ -79,7 +79,7 @@ CREATE TABLE IF NOT EXISTS pages (
 CREATE TABLE IF NOT EXISTS facts (
   id TEXT PRIMARY KEY,
   lead_id TEXT NOT NULL,
-  kpi INTEGER NOT NULL,            -- 1..10
+  kpi INTEGER NOT NULL,            -- 1..11 (11 = ERP, KPI 8b)
   value_json TEXT NOT NULL,        -- KPI-specific JSON (see FACT_VALUE_DOC)
   status TEXT NOT NULL,            -- STATUS
   page_id TEXT, url TEXT, block_id TEXT,

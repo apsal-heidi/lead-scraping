@@ -304,6 +304,34 @@ ASSOCIATIONS = {  # alias regex -> canonical name
 }
 
 
+ERP_SYSTEMS = {  # alias regex -> canonical name (property-management software, KPI 8b)
+    r'\bdomus\b': 'Domus', r'powerhaus': 'Haufe PowerHaus', r'\baxera\b': 'Haufe axera',
+    r'\bix[- ]?haus\b': 'iX-Haus', r'\bwodis\b': 'Wodis', r'\brelion\b': 'RELion',
+    r'\bsap\b': 'SAP', r'\bkarthago\b': 'Karthago', r'immoware\s*24|\bimmoware\b': 'Immoware24',
+    r'hausperfekt': 'Hausperfekt', r'\bobjego\b': 'objego', r'\bwincasa\b': 'WinCASA',
+    r'\bfairwalter\b': 'Fairwalter', r'\bgeswo\b|aareon ges\b|\bges[- ]system': 'GES',
+    r'\bhaufe\b': 'Haufe', r'\baareon\b': 'Aareon',
+}
+ERP_CONTEXT = r'software|erp|programm|system|kenntnis|erfahrung|arbeiten mit|umgang mit|anwender|datenbank|verwaltungsprogramm|einsatz'
+
+
+def canon_erp(name: str | None) -> str | None:
+    """Canonical ERP name, or None for anything not on the list (no free-text ERP names)."""
+    n = nz(name or '')
+    for pat, canon in ERP_SYSTEMS.items():
+        if re.search(pat, n):
+            return canon
+    return None
+
+
+def erp_in(text: str, erp: str) -> bool:
+    return any(has(p, text) for p, c in ERP_SYSTEMS.items() if c == erp)
+
+
+def erps_named(text: str) -> set[str]:
+    return {c for p, c in ERP_SYSTEMS.items() if has(p, text)}
+
+
 def canon_provider(name: str | None) -> str | None:
     if not name:
         return None
@@ -522,7 +550,7 @@ def check_fact(item: dict, ctx: Ctx) -> dict:
         out['reason'] = reason
         return out
 
-    if kpi not in (1, 2, 5, 6, 7, 8, 10):
+    if kpi not in (1, 2, 5, 6, 7, 8, 10, 11):
         return reject(f'kpi {kpi} not extracted by model')
     a, err = anchor(ctx, item.get('ref'), item.get('quote'))
     if a:
@@ -609,6 +637,17 @@ def check_fact(item: dict, ctx: Ctx) -> dict:
             if prov and not provider_in(q, prov):
                 prov = None
             value = {'billing': b, 'provider': prov}
+        elif kpi == 11:
+            erp = canon_erp(item.get('erp'))
+            if not erp:
+                return None, ('ERP not on the known list')
+            if not erp_in(q, erp):
+                return None, ('ERP not in quote')
+            if erp_in(ctx.lead.get('name') or '', erp):
+                return None, ('ERP word is part of the company name')
+            if erp in ('SAP', 'Haufe', 'Aareon', 'Domus') and not has(ERP_CONTEXT, q):
+                return None, ('no software wording next to the ERP name')
+            value = {'erp': erp}
         else:  # 10
             assoc = canon_association(item.get('association'))
             if not assoc:
@@ -619,7 +658,7 @@ def check_fact(item: dict, ctx: Ctx) -> dict:
         return value, None
 
     value, why = rules(q)
-    if why and kpi in (5, 6, 7, 8):
+    if why and kpi in (5, 6, 7, 8, 11):
         # topic wording may sit in the neighbouring sentence of the same line ("Der Ableser kommt
         # am ... Bitte ermöglichen Sie den Zutritt."): retry once on the widened span
         wide = widen(a.block, a.start, a.end)
@@ -646,6 +685,10 @@ def check_fact(item: dict, ctx: Ctx) -> dict:
         if on_privacy or example:
             status = 'found_indirect'
             note = 'provider only in privacy notice' if on_privacy else 'provider only in an example list'
+    # ERP: a processor list in the privacy notice is real use; a list of systems ("z. B. Domus oder
+    # Karthago") in a job ad is not
+    if kpi == 11 and (has(EXAMPLE, q) or len(erps_named(q) - {'Haufe', 'Aareon'}) >= 2):
+        status, note = 'found_indirect', 'ERP only in an example list'
     # conditional or legal wording ("sofern Funkzähler verbaut sind") is not a fact about the buildings
     if kpi == 5 and status == 'found' and has(CONDITIONAL, q):
         status, note = 'found_indirect', 'conditional or legal wording, not a statement about the buildings'

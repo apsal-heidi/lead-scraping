@@ -72,6 +72,9 @@ class Fx:
     def assoc(self, a, **kw):
         return self.fact(10, {'association': a}, **kw)
 
+    def erp(self, e, **kw):
+        return self.fact(11, {'erp': e}, **kw)
+
     def an(self, lid='L1', today=TODAY):
         return score.analyse(self.db, lid, today)
 
@@ -473,3 +476,19 @@ def test_score_all_counts_and_skips_excluded(fx):
     fx.lead('L3', excluded='broker')
     assert score.score_all(fx.db, TODAY) == {'A': 1, 'B': 0, 'C': 1}
     assert {r['lead_id'] for r in core.rows(fx.db, 'SELECT lead_id FROM scores')} == {'L1', 'L2'}
+
+
+def test_erp_points_under_billing(fx):
+    fx.billing('in_house', page=None, block='b1')
+    fx.erp('Domus', block='b1')                     # same quote as billing still scores (KPI 8b)
+    fx.erp('Karthago', status='found_indirect')
+    an = fx.an()
+    assert an['fit'] == 15
+    assert an['fit_breakdown'] == 'Abrechnung intern +10; ERP Domus +5'
+    assert an['status'][11] == 'found' and 'Abrechnung' not in an['gaps']
+
+
+def test_erp_alone_is_not_billing(fx):
+    fx.erp('iX-Haus')
+    an = fx.an()
+    assert an['fit'] == 5 and an['status'][8] != 'found'

@@ -34,6 +34,7 @@ PHRASES = {
     'billing_in_house': 'Heizkostenabrechnung in Eigenregie ({src})',
     'billing_in_house_utility': 'Betriebskostenabrechnung in Eigenregie ({src})',
     'billing_mixed': 'Abrechnung teils intern, teils extern ({src})',
+    'erp': 'Verwaltungssoftware: {erp} ({src})',
     'provider': 'Messdienst: {provider} ({src})',
     'provider_in_house': 'Messdienst in Eigenregie ({src})',
     'portfolio': '{units} Wohnungen ({src})',
@@ -112,6 +113,11 @@ def build_notes(an: dict) -> str:
         else:
             heat = re.search(r'heiz|wärme|warmwasser', (f.get('quote') or '').lower())
             points.append((3, _p('billing_in_house' if heat else 'billing_in_house_utility', src=src)))
+
+    # 3b. ERP (KPI 8b, part of the billing setup)
+    f = an['scored'].get(11)
+    if f:
+        points.append((3, _p('erp', erp=f['v']['erp'], src=source_label(f))))
 
     # 4. Tenant metering complaints (KPI 9)
     f = _best(valid.get(9, []), [lambda f: (f['v'].get('metering_reviews') or 0) >= 1])

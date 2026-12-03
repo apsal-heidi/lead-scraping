@@ -54,7 +54,7 @@ Work runs in two stages, in this order:
 | Conversion | **Demo booked** |
 | Exclusions | One list, used everywhere (4.3): brokers (Makler only), metering competitors, cleaning firms, commercial-only managers, closed businesses, and businesses that are not property managers at all (e.g. a fashion showroom filed under real estate). Managers with both apartments and commercial property are kept. Caretakers are kept and flagged, decided case by case. |
 | Research order | Collect and filter first, then research. The Deep pass runs on **every** non-excluded lead, in wave order, not Fit order. The budget is a safety stop only. |
-| Scores | Fit and Access (2.4). Fit order: meters read in person > contract end > billing method > rest. Tender = weakest contract-end signal (2 points). Billing: external 15 > mixed 12 > in-house 10. Contract "hot" window: 12 months. Association scores once (VDIV 5, other 2); all memberships shown. Fit capped at 100. Tier A needs meters read in person or a contract signal. Access targets the **building manager** for every type, one best contact per type, no size dependence. |
+| Scores | Fit and Access (2.4). Fit order: meters read in person > contract end > billing method > rest. Tender = weakest contract-end signal (2 points). Billing: external 15 > mixed 12 > in-house 10; ERP named +5 (KPI 8b, 3 Dec 2026). Contract "hot" window: 12 months. Association scores once (VDIV 5, other 2); all memberships shown. Fit capped at 100. Tier A needs meters read in person or a contract signal. Access targets the **building manager** for every type, one best contact per type, no size dependence. |
 | Call notes | Per lead, in German: only valid, lead-specific points worth knowing before a call, built from evidence. No scripted sentences, no generic points, no fixed order (2.5). |
 
 ---
@@ -76,6 +76,7 @@ Work runs in two stages, in this order:
 | 6 | **Current meter provider** | Metering company used today | normalised name (ista, Techem, Brunata-Metrona, Minol, Kalo, …) or `in_house` | Website, tenant portal links, tenant notices | ~1% |
 | 7 | **End of contract** | End date of the contract with the current provider | date or year; signal (`end_date`, `switch_intent`, `tender`) | Website or news (announced switch), rarely published. A tender only if a crawled page or search result happens to mention one (no dedicated tender search; see 8.9). **Mostly a sales-call field.** | <1% |
 | 8 | **Billing method** | Who prepares the heating/utility cost bill | `in_house`, `external_provider`, `mixed` (part of the portfolio billed in-house and part by an outside provider, e.g. by building or by cost type) | Website (Leistungen, Mieterservice), job ads ("Heizkostenabrechnung") | ~13% |
+| 8b | **ERP** (under billing method) | Property-management software the company works with; the meter data and bill go into it | canonical name from a fixed list (Domus, Haufe PowerHaus, Haufe axera, iX-Haus, Wodis, RELion, SAP, Karthago, Immoware24, Hausperfekt, objego, WinCASA, Fairwalter, GES); others not stored. Rejected when the word is part of the company name; SAP/Haufe/Aareon/Domus need software wording next to them; a list of systems ("z. B. Domus oder Karthago") is indirect. Stored as KPI 11 in the database. | Job ads ("Kenntnisse in Domus"), privacy notice processor lists, partner pages | new |
 | 9 | **Tenant concerns** | Metering complaints tenants post online | count of metering-related reviews / reviews read, themes (late bill, estimated reading, back payment, missed appointment), latest date, quote **without reviewer name** | Google reviews, **sales-test leads only** (5.1 step 8) | new, not collected in Berlin |
 | 10 | **Association** | Membership in a trade or housing association | multi: `VDIV` (+ state branch), `BVI`, `BBU` (Berlin-Brandenburg), other GdW regional associations (VNW, VdW Bayern, VdW Rheinland Westfalen, vbw, …), `Haus & Grund`, `IVD`, other. All memberships are shown. | Association member directories, "Mitglied im …" text and logos on the website | 20% VDIV in Berlin |
 
@@ -143,6 +144,7 @@ would look as good as one whose building manager has a published direct number.
 | | | ends in 24 months or later | 5 |
 | | | `tender` only, no end date | 2 |
 | 3 | Billing method (8) | `external_provider` / `mixed` / `in_house` | **15** / 12 / 10 |
+| 3 | ERP (8b) | ERP named, direct evidence (may come from the same quote as billing) | 5 |
 | 4 | Portfolio size (1) | 1,000+ / 100–999 / under 100 apartments | 10 / 7 / 3 |
 | 4 | Meter provider (6) | external provider named, direct evidence (not `in_house`, not indirect) | 5 |
 | 4 | Tenant concerns (9) | ≥1 metering-related review | 0 for now; weight decided at M4 (reviews exist only for test leads) |
@@ -150,8 +152,8 @@ would look as good as one whose building manager has a published direct number.
 
 Notes on Fit:
 
-- **Maximum** is 35 + 25 + 15 + 10 + 5 + 5 = 95 today (100 if tenant concerns get 5 points at M4).
-  It is capped at 100 as a guard.
+- **Maximum** is 35 + 25 + 15 + 5 (ERP) + 10 + 5 + 5 = 100 today (105 if tenant concerns get 5
+  points at M4). It is capped at 100.
 - At their top values each level outweighs the next on its own (35 > 25 > 15 > 10). Lower values
   can overlap (e.g. `in_house` 10 = 1,000+ apartments 10). The tier A rule below keeps the top
   tier tied to priority 1–2 signals.
@@ -274,6 +276,7 @@ German.
 | Contract end or switch | KPI 7 | "Vertrag mit Techem endet 06/2027" / "Wechsel des Messdienstes angekündigt" |
 | Tenant metering complaints | KPI 9 (sales-test leads for now) | "3 von 5 Google-Bewertungen: verspätete Heizkostenabrechnung" |
 | Billing setup | KPI 8 / 6 | "Abrechnung durch ista" / "Heizkostenabrechnung in Eigenregie" / "teils intern, teils extern" |
+| ERP | KPI 8b | "Verwaltungssoftware: Domus (Stellenanzeige, 10/2026)" |
 | Portfolio size | KPI 1 | "ca. 2.400 Wohnungen (Über uns): Key Account" |
 | VDIV member | KPI 10 | "VDIV-Mitglied: Heidi ist Kooperationspartner" |
 | Contact specifics | KPI 4 | "Frau X betreut die WEGs in Altona/Ottensen" / "Inhaber ist zugleich Verwalter" (only when it adds to the contact columns) |
@@ -485,7 +488,7 @@ scores, and sales decides whom to filter.
 
 **Deep pass**
 
-7. **Gap pass** for KPIs 3–8 still `not_published`, with priority 1–3 KPIs (5, 7, 8) and
+7. **Gap pass** for KPIs 3–8 still `not_published`, with priority 1–3 KPIs (5, 7, 8, 8b ERP) and
    building-manager contacts first:
    - One call with the OpenAI `web_search` tool, which returns URLs only. Typical finds: tenant
      notices, PDFs, job ads, news, cooperative neighbourhood pages.

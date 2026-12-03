@@ -31,7 +31,7 @@ GAP_LABEL = {5: 'Ablesung', 7: 'Vertragsende', 8: 'Abrechnung'}
 GAP_CONTRACT_RENEWED = 'Vertrag verlängert?'
 GAP_BUILDING_MANAGER = 'Objektbetreuer'
 KPI_LABEL = {1: 'Wohnungen', 5: 'Ablesung', 6: 'Messdienst', 7: 'Vertragsende', 8: 'Abrechnung',
-             9: 'Mieterbeschwerden', 10: 'Verband'}
+             9: 'Mieterbeschwerden', 10: 'Verband', 11: 'ERP'}
 
 METER_POINTS = {'not_remote_readable': 35, 'retrofit_planned': 20, 'remote_readable': 0}
 METER_FIT_LABEL = {'not_remote_readable': 'Ablesung vor Ort', 'retrofit_planned': 'Umrüstung geplant',
@@ -39,6 +39,7 @@ METER_FIT_LABEL = {'not_remote_readable': 'Ablesung vor Ort', 'retrofit_planned'
 BILLING_POINTS = {'external_provider': 15, 'mixed': 12, 'in_house': 10}
 BILLING_FIT_LABEL = {'external_provider': 'Abrechnung extern', 'mixed': 'Abrechnung gemischt',
                      'in_house': 'Abrechnung intern'}
+ERP_POINTS = 5                       # KPI 8b, under billing method
 IN_HOUSE = {'in_house', 'in-house', 'inhouse', 'intern', 'eigenregie'}
 TIER_ORDER = {'A': 0, 'B': 1, 'C': 2}
 
@@ -217,7 +218,7 @@ def analyse(db, lead_id: str, today: date | None = None) -> dict:
 
     _fit(an)
     _access(an, _load_contacts(db, lead_id))
-    an['status'] = {k: kpi_status(an, k) for k in range(1, 11)}
+    an['status'] = {k: kpi_status(an, k) for k in range(1, 12)}
     _gaps(an)
     _tier(an)
     return an
@@ -268,6 +269,12 @@ def _fit(an: dict) -> None:
         parts.append((f"{BILLING_FIT_LABEL[f['v']['billing']]} +{pts}", pts))
     elif blocked:
         parts.append((f"{BILLING_FIT_LABEL[f['v']['billing']]} 0 (gleiches Zitat wie {blocked})", 0))
+
+    # 3b. ERP named (part of the billing setup): scores once, even from the billing quote
+    erp = sorted((f for f in valid.get(11, []) if f['v'].get('erp')), key=fact_date, reverse=True)
+    if erp:
+        scored[11] = erp[0]
+        parts.append((f"ERP {erp[0]['v']['erp']} +{ERP_POINTS}", ERP_POINTS))
 
     # 4. Portfolio band (company scope; most recent first)
     def band(f):

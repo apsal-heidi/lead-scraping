@@ -106,6 +106,13 @@ def test_billing_in_house_wording_follows_quote(fx):
     assert '• Betriebskostenabrechnung in Eigenregie (Website)' in text and 'Heizkosten' not in text
 
 
+def test_erp_point_after_billing(fx):
+    fx.billing('external_provider', 'ista')
+    fx.fact(11, {'erp': 'Wodis'})
+    ls = lines(notes.call_notes(fx.db, 'L1', TODAY))
+    assert ls[:2] == ['• Abrechnung durch ista (Website)', '• Verwaltungssoftware: Wodis (Website)']
+
+
 def test_provider_not_repeated_when_billing_names_it(fx):
     fx.billing('external_provider', 'ista')
     fx.provider('ista')

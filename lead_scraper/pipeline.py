@@ -24,7 +24,7 @@ from pathlib import Path
 
 from lead_scraper import core
 
-PRIORITY_KPIS = (5, 7, 8)
+PRIORITY_KPIS = (5, 7, 8, 11)
 
 
 SAMPLE = None   # set from --sample in main()

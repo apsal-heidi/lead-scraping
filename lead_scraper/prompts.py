@@ -11,7 +11,7 @@ from .core import BILLING, CONTRACT_SIGNAL, METER_SETUP, PHONE_TYPE, QUALIFIER, 
 SERVICES = ('residential_management', 'broker_only', 'commercial_only', 'cleaning_only',
             'metering_service', 'not_property_manager', 'unclear')
 CARETAKER_ROLES = ('manages', 'meter_access', 'neither')
-FACT_KPIS = (1, 2, 5, 6, 7, 8, 10)
+FACT_KPIS = (1, 2, 5, 6, 7, 8, 10, 11)
 
 FIELD_GUIDE = """You read the German web pages of ONE property-management company (Hausverwaltung,
 Wohnungsunternehmen, Genossenschaft) and return facts as JSON. Each line of input is
@@ -37,6 +37,9 @@ FACTS (kpi):
   (announced change of provider), tender (Ausschreibung). Rare; never guess.
 8 Billing (Heiz-/Betriebskostenabrechnung): in_house, external_provider (provider if named),
   mixed (part in-house, part external).
+11 ERP / property-management software this company works with (Domus, Haufe PowerHaus, Haufe axera,
+  iX-Haus, Wodis, RELion, SAP, Karthago, Immoware24, Hausperfekt, objego, WinCASA, ...): erp = name
+  as written. Often in job ads ("Kenntnisse in Domus"). Not tenant portals/apps, not DATEV/Office.
 10 Association membership: VDIV (+ Landesverband), BVI, BBU, VNW, VdW Bayern, vbw, GdW,
   Haus & Grund, IVD, other name as written. From "Mitglied im ..." text or logo alt text.
 "Unsere Kunden"/references are never facts about this company's customers or providers.
@@ -92,6 +95,7 @@ FACT_SCHEMA = _obj({
     'date': NSTR,
     'billing': _nullable_enum(BILLING),
     'association': NSTR,
+    'erp': NSTR,
 })
 
 CONTACT_SCHEMA = _obj({

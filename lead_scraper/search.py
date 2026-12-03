@@ -326,6 +326,8 @@ KPI_HINTS = {
     6: 'which metering company (Messdienst) reads the meters',
     7: 'end of the contract with the metering provider, a planned switch of Messdienst, or a tender',
     8: 'who prepares the Heizkosten-/Betriebskostenabrechnung (in-house team or an external provider)',
+    11: 'which property-management software / ERP the company uses (Domus, Haufe, iX-Haus, Wodis, '
+        'Karthago, SAP, ...), e.g. named in its job ads',
     4: 'named building managers (Objektbetreuer, Verwalter, Bestandsbetreuer, Hauswart contacts '
        'per building or neighbourhood) with their buildings/districts',
 }
@@ -343,8 +345,8 @@ def gap_prompt(lead: dict, missing: list[int], max_urls: int) -> str:
         f'{lead.get("city") or ""}'.strip() + (f'. Website: {site}' if site else '') + '.\n'
         'Find public pages ABOUT THIS COMPANY that may state:\n' + wanted + '\n'
         'Good sources: tenant notices and Mieterinfo PDFs (Ablesetermin, Heizkostenabrechnung), '
-        'tenant FAQ/Mieterservice pages, job ads of this company mentioning Heizkostenabrechnung '
-        'or Objektbetreuer, cooperative neighbourhood/Quartier contact pages, news about this '
+        'tenant FAQ/Mieterservice pages, job ads of this company mentioning Heizkostenabrechnung, '
+        'Objektbetreuer or their Verwaltungssoftware, cooperative neighbourhood/Quartier contact pages, news about this '
         'company switching its Messdienst. '
         + (f'Try site:{site} searches first. ' if site else '')
         + 'Skip pages about other companies, general advice articles, directory listings and '
@@ -355,7 +357,7 @@ def gap_prompt(lead: dict, missing: list[int], max_urls: int) -> str:
 def gap_urls(db, lead, missing_kpis, *, max_urls: int = 6, client=None, refresh: bool = False) -> list[dict]:
     """One web-search call for a lead's missing priority KPIs and building-manager contacts.
 
-    missing_kpis: KPI numbers (5, 6, 7, 8 and 4 for building-manager contacts; others ignored).
+    missing_kpis: KPI numbers (5, 6, 7, 8, 11 = ERP and 4 for building-manager contacts; others ignored).
     Returns up to max_urls [{url, why, kpis, seen, host}], skipping directory hosts and pages
     already in the pages table for this lead. The crawler must fetch each URL; nothing here is
     evidence.
