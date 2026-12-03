@@ -229,3 +229,17 @@ def log_usage(db, step: str, lead_id: str | None, model: str, usage, tool_calls:
 
 def jdump(o) -> str:
     return json.dumps(o, ensure_ascii=False, sort_keys=True)
+
+
+def atomic_write(path: Path, data: str | bytes) -> None:
+    """Write via a temp file unique to this process and thread, then rename.
+    Two runs (or threads) writing the same cache key must not share a temp path."""
+    import threading
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f'{path.name}.{os.getpid()}.{threading.get_ident()}.tmp')
+    if isinstance(data, bytes):
+        tmp.write_bytes(data)
+    else:
+        tmp.write_text(data, encoding='utf-8')
+    tmp.replace(path)

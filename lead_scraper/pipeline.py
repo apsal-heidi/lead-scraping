@@ -378,11 +378,15 @@ def main(argv=None):
     p.add_argument('--test-leads', type=int, default=40)
     p.add_argument('--max-requests', type=int, default=60)
     p.add_argument('--dry-run', action='store_true')
+    p.add_argument('--search', choices=['openai', 'serper'], help='search backend (default: LS_SEARCH_BACKEND or openai)')
     p.add_argument('--toy', action='store_true', help='discover: small bbox to validate the code')
     p.add_argument('--full', action='store_true', help='directories: complete member lists')
     a = p.parse_args(argv)
     global SAMPLE
     SAMPLE = a.sample if a.step != 'sample' else None
+    if a.search:
+        from lead_scraper import search
+        search.BACKEND = a.search
     db = core.connect()
     if a.step == 'discover':
         r = step_discover(db, a.city or 'hamburg', a.toy)

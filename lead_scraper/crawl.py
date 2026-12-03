@@ -344,14 +344,10 @@ class Fetcher:
             return
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         body_p, meta_p = self._cache_paths(key or r.url)
-        tmp = body_p.with_suffix('.tmp')
-        tmp.write_bytes(r.body)
-        tmp.replace(body_p)
+        core.atomic_write(body_p, r.body)
         meta = {'url': r.url, 'final_url': r.final_url, 'status': r.status, 'content_type': r.content_type,
                 'error': r.error, 'fetched_at': r.fetched_at, 'cached_ts': time.time(), 'detail': r.detail}
-        tmpm = meta_p.with_suffix('.jtmp')
-        tmpm.write_text(json.dumps(meta))
-        tmpm.replace(meta_p)
+        core.atomic_write(meta_p, json.dumps(meta))
 
     # ---------------------------------------------------------------- robots
     def robots(self, url: str) -> tuple[RobotFileParser | None, str | None]:

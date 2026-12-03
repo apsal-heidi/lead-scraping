@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -25,6 +26,8 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from . import core
 
 SEARCH_CACHE = core.CACHE / 'search'
+# 'openai' = Responses API web_search (default); 'serper' = model-written queries on Google via Serper
+BACKEND = os.environ.get('LS_SEARCH_BACKEND', 'openai')
 REASONING_EFFORT = 'low'          # web_search does not run with 'minimal'
 MAX_OUTPUT_TOKENS = 6000          # includes reasoning tokens
 CONTEXT_SIZE = 'low'
@@ -202,7 +205,11 @@ def run_search(db, step: str, lead_id: str | None, prompt: str, fmt: dict, *, ci
                client=None, refresh: bool = False, model: str | None = None) -> dict:
     """One web-search call (or its cached result). Returns the cache record:
     {query, model, step, lead_id, at, cached, items, citations, sources, opened, queries,
-     web_search_calls, usage}. `items` is the model's structured list."""
+     web_search_calls, usage}. `items` is the model's structured list.
+    With BACKEND == 'serper' the same record comes from serper.run_search_serper."""
+    if BACKEND == 'serper':
+        from .serper import run_search_serper
+        return run_search_serper(db, step, lead_id, prompt, fmt, city=city, client=client, refresh=refresh)
     model = model or core.SEARCH_MODEL
     tool = _tool(city)
     path = cache_path(model, prompt, fmt, city)
@@ -229,9 +236,7 @@ def run_search(db, step: str, lead_id: str | None, prompt: str, fmt: dict, *, ci
            'opened': p['opened'], 'queries': p['queries'], 'web_search_calls': p['web_search_calls'],
            'usage': udict}
     SEARCH_CACHE.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix('.tmp')
-    tmp.write_text(json.dumps(rec, ensure_ascii=False, indent=1))
-    tmp.replace(path)
+    core.atomic_write(path, json.dumps(rec, ensure_ascii=False, indent=1))
     rec['cached'] = False
     return rec
 

@@ -113,10 +113,7 @@ def fetch(bbox, area: str | None = None, refresh: bool = False, cache_dir: Path 
             if attempt == len(RETRY_WAITS):
                 raise OverpassError(f'Overpass failed after {attempt + 1} tries: {e}') from e
             sleep(RETRY_WAITS[attempt])
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix('.tmp')
-    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8')
-    tmp.replace(path)
+    core.atomic_write(path, json.dumps(data, ensure_ascii=False))
     return data
 
 
