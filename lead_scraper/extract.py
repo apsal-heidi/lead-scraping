@@ -29,6 +29,11 @@ from .prompts import FIELD_GUIDE, text_format
 TOKEN_BUDGET = int(os.environ.get('LS_EXTRACT_TOKENS', 20000))
 CHARS_PER_TOKEN = 3.5                      # German web text, conservative
 EFFORT = os.environ.get('LS_EXTRACT_EFFORT', 'low')
+DEEP_EFFORT = os.environ.get('LS_DEEP_EFFORT', EFFORT)          # deep pass may reason longer
+# deep pass: pages longer than this get their own call (full budget); shorter ones are bundled
+DEEP_SPLIT = os.environ.get('LS_DEEP_SPLIT', '0') == '1'
+LONG_PAGE_CHARS = 12000
+BUNDLE_CHARS, BUNDLE_PAGES = 30000, 3
 MAX_OUTPUT_TOKENS = 12000
 PRIORITY = ('impressum', 'ansprechpartner', 'team', 'kontakt', 'services', 'tenant', 'pdf',
             'about', 'home', 'other')
@@ -211,8 +216,9 @@ def prepare(db, lead_id: str, page_ids=None, pass_: str = 'qualify', today: date
 def request_body(prep: Prepared) -> dict:
     body = {'model': EXTRACT_MODEL, 'instructions': FIELD_GUIDE, 'input': prep.input_text,
             'text': text_format(), 'max_output_tokens': MAX_OUTPUT_TOKENS, 'store': False}
-    if EFFORT:
-        body['reasoning'] = {'effort': EFFORT}
+    effort = DEEP_EFFORT if prep.pass_ == 'deep' else EFFORT
+    if effort:
+        body['reasoning'] = {'effort': effort}
     return body
 
 
@@ -261,8 +267,19 @@ def apply(db, prep: Prepared, output: dict) -> dict:
     website = [a for a in accepted if a['type'] == 'website']
     caretaker = [a for a in accepted if a['type'] == 'caretaker']
 
-    db.execute('DELETE FROM facts WHERE lead_id=? AND pass=?', (lead_id, pass_))
-    db.execute('DELETE FROM contacts WHERE lead_id=? AND id LIKE ?', (lead_id, f'{pass_}:%'))
+    if prep.full_scope:
+        db.execute('DELETE FROM facts WHERE lead_id=? AND pass=?', (lead_id, pass_))
+        db.execute('DELETE FROM contacts WHERE lead_id=? AND id LIKE ?', (lead_id, f'{pass_}:%'))
+    else:
+        # a subset of pages (deep pass: topic pages, then search pages, then one call per long page)
+        # replaces only what came from those pages; earlier calls of the same pass stay
+        ph = ','.join('?' * len(prep.page_ids))
+        urls = [pg.url for pg in prep.ctx.pages.values()]
+        db.execute(f'DELETE FROM facts WHERE lead_id=? AND pass=? AND (page_id IN ({ph}) OR '
+                   f"(page_id IS NULL AND url IN ({','.join('?' * len(urls)) or 'NULL'})))",
+                   (lead_id, pass_, *prep.page_ids, *urls))
+        db.execute(f'DELETE FROM contacts WHERE lead_id=? AND id LIKE ? AND page_id IN ({ph})',
+                   (lead_id, f'{pass_}:%', *prep.page_ids))
 
     def put_fact(kpi, value, status, src, reason):
         fid = ident(lead_id, pass_, kpi, src.get('page_id'), src.get('block_id'), src.get('quote'),
@@ -352,6 +369,32 @@ def extract_lead(db, lead_id: str, page_ids=None, pass_: str = 'qualify', client
     output, usage = call_model(client, request_body(prep))
     log_usage(db, f'extract_{pass_}', lead_id, EXTRACT_MODEL, usage)
     return apply(db, prep, output)
+
+
+def page_groups(db, lead_id: str, page_ids) -> list[list[str]]:
+    """Deep-pass call groups: each long page alone, short pages bundled (<= BUNDLE_PAGES, BUNDLE_CHARS)."""
+    groups, cur, size = [], [], 0
+    for p in load_pages(db, lead_id, page_ids):
+        n = sum(len(norm(b['text'])) for b in _blocks(p))
+        if n > LONG_PAGE_CHARS:
+            groups.append([p['id']])
+            continue
+        if cur and (len(cur) >= BUNDLE_PAGES or size + n > BUNDLE_CHARS):
+            groups.append(cur)
+            cur, size = [], 0
+        cur.append(p['id'])
+        size += n
+    if cur:
+        groups.append(cur)
+    return groups
+
+
+def extract_lead_deep(db, lead_id: str, page_ids, client=None, today: date | None = None,
+                      split: bool | None = None) -> list[dict]:
+    """Deep-pass extraction of the given pages: one call, or (DEEP_SPLIT) one call per page group."""
+    split = DEEP_SPLIT if split is None else split
+    groups = page_groups(db, lead_id, page_ids) if split else [list(page_ids)]
+    return [extract_lead(db, lead_id, page_ids=g, pass_='deep', client=client, today=today) for g in groups if g]
 
 
 def extract_many(db, lead_ids, workers: int = 4, pass_: str = 'qualify', client=None,

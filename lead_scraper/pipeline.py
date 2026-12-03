@@ -225,7 +225,7 @@ def deep_lead(lead):
         # 7a. topic crawl of the own site (job ads, news, tenant notices, magazines, portfolio pages)
         topic = crawl.topic_crawl(db, lead)
         if topic['page_ids']:
-            extract.extract_lead(db, lead['id'], page_ids=topic['page_ids'], pass_='deep')
+            extract.extract_lead_deep(db, lead['id'], topic['page_ids'])
         # 7b. web search for what is still missing
         miss = missing_kpis(db, lead['id'])
         new = []
@@ -238,7 +238,7 @@ def deep_lead(lead):
             new = [r['id'] for r in core.rows(db, 'SELECT id FROM pages WHERE lead_id=?', (lead['id'],))
                    if r['id'] not in before]
             if new:
-                extract.extract_lead(db, lead['id'], page_ids=new, pass_='deep')
+                extract.extract_lead_deep(db, lead['id'], new)
         # 7c. LinkedIn profile links for senior people (CEO/owner/Vorstand/head of department)
         li = linkedin.run(db, [(lead, c) for c in linkedin.senior_contacts(db, lead['id'])])
         db.execute("UPDATE leads SET research_status='deep_done' WHERE id=?", (lead['id'],))

@@ -257,3 +257,48 @@ def test_allocate_shares_leftovers_evenly():
     big = lambda u: {'url': u, 'kind': 'search', 'blocks_json': json.dumps([{'id': 'b1', 'text': 'x' * 50_000}])}
     give = extract._allocate([big('https://a.de/1'), big('https://b.de/22')], 40_000)
     assert abs(give[0] - give[1]) <= 1 and sum(give) == 40_000
+
+
+NO_WEBSITE = dict(services='residential_management', ref=None, quote=None, caretaker_firm=False,
+                  caretaker_role=None, caretaker_ref=None, caretaker_quote=None)
+
+
+def test_deep_subsets_do_not_wipe_each_other(db):
+    """Deep pass: topic pages, then search pages (separate calls). The second call used to delete
+    every deep fact of the lead, including the topic-page facts of the first call."""
+    seed(db)
+    db.commit()
+    pid = {r['kind']: r['id'] for r in core.rows(db, 'SELECT id, kind FROM pages')}
+    p1 = extract.prepare(db, 'L1', [pid['services']], 'deep', TODAY)
+    s = ref_of(p1, 'services')
+    out1 = {'facts': [fact(1, f'{s}:b0', 'ca. 1.200 Wohneinheiten', number=1200, qualifier='approx', scope='company')],
+            'contacts': [], 'website_check': NO_WEBSITE}
+    extract.extract_lead(db, 'L1', [pid['services']], 'deep', client=FakeClient(out1), today=TODAY)
+    p2 = extract.prepare(db, 'L1', [pid['tenant']], 'deep', TODAY)
+    t = ref_of(p2, 'tenant')
+    out2 = {'facts': [fact(5, f'{t}:b0', 'Der Ableser kommt am 10.03.2026', setup='not_remote_readable')],
+            'contacts': [], 'website_check': NO_WEBSITE}
+    extract.extract_lead(db, 'L1', [pid['tenant']], 'deep', client=FakeClient(out2), today=TODAY)
+    kpis = {r['kpi'] for r in core.rows(db, "SELECT kpi FROM facts WHERE pass='deep' AND status='found'")}
+    assert kpis == {1, 5}
+    # re-running the first subset replaces only its own facts
+    extract.extract_lead(db, 'L1', [pid['services']], 'deep', client=FakeClient(out1), today=TODAY)
+    assert db.execute("SELECT count(*) FROM facts WHERE pass='deep' AND status='found'").fetchone()[0] == 2
+
+
+def test_page_groups_long_pages_alone(db):
+    add_lead(db)
+    long_id = add_page(db, 'L1', 'search', 'https://a.de/report.pdf', ['Ablesung ' * 2000])
+    short = [add_page(db, 'L1', 'search', f'https://a.de/s{i}', ['kurz']) for i in range(4)]
+    db.commit()
+    groups = extract.page_groups(db, 'L1', [long_id, *short])
+    assert [long_id] in groups
+    assert sorted(sum(groups, [])) == sorted([long_id, *short])
+    assert all(len(g) <= extract.BUNDLE_PAGES for g in groups)
+
+
+def test_deep_effort_only_for_deep(db, monkeypatch):
+    monkeypatch.setattr(extract, 'DEEP_EFFORT', 'medium')
+    seed(db)
+    assert extract.request_body(extract.prepare(db, 'L1', None, 'deep', TODAY))['reasoning'] == {'effort': 'medium'}
+    assert extract.request_body(extract.prepare(db, 'L1', None, 'qualify', TODAY))['reasoning'] == {'effort': extract.EFFORT}
