@@ -75,6 +75,13 @@ CITIES = {
 }
 
 
+def batch_city(batch: str) -> tuple[City, tuple[float, float, float, float]]:
+    """City and bbox of a batch tag as written by run(): '<city>' or '<city>-toy'."""
+    toy = batch.endswith('-toy')
+    city = CITIES[batch.removesuffix('-toy')]
+    return city, (city.toy_bbox if toy else city.bbox)
+
+
 # ---------------------------------------------------------------- 1. Overture extract
 def overture_path(city: City, toy: bool = False) -> Path:
     return OVERTURE_DIR / f'{city.key}{"-toy" if toy else ""}.parquet'
@@ -327,7 +334,9 @@ LEAD_COLS = ('id', 'name', 'street', 'postcode', 'city', 'state', 'website', 'ma
 
 def upsert_leads(db, leads: list[dict]) -> tuple[int, int]:
     """Insert or refresh base fields; never touches research fields. Returns (inserted, updated)."""
-    existing = {r['id'] for r in core.rows(db, 'SELECT id FROM leads WHERE source = ?', ('overture',))}
+    sources = sorted({l['source'] for l in leads})
+    existing = {r['id'] for r in core.rows(
+        db, f'SELECT id FROM leads WHERE source IN ({",".join("?" * len(sources))})', sources)}
     cols = LEAD_COLS + ('updated_at',)
     sets = ', '.join(f'{c} = excluded.{c}' for c in cols if c != 'id')
     sql = (f'INSERT INTO leads ({", ".join(cols)}) VALUES ({", ".join("?" * len(cols))}) '
@@ -377,6 +386,11 @@ GENERIC_TOKENS = LEGAL_TOKENS | {
     'mietverwaltung', 'objektverwaltung', 'haus', 'grund', 'invest', 'immo', 'home', 'homes', 'wohnen',
     'facility', 'projekt', 'projektentwicklung', 'bau', 'nord', 'sued', 'ost', 'west', 'deutschland',
 }
+
+
+# Representative choice: a secondary source never displaces an Overture row of the same firm, so
+# research already done on the Overture lead stays on the kept row (PLAN 4.2 Sources).
+SOURCE_RANK = {'osm': 0}                          # default 1 (overture and anything unlisted)
 
 
 def name_key(name: str | None) -> str:
@@ -467,7 +481,8 @@ def dedup(rows: list[dict], own_reason: dict[str, str | None] | None = None) -> 
             conf = float(json.loads(r.get('raw_json') or '{}').get('confidence') or 0)
         except (ValueError, TypeError, AttributeError):
             pass
-        return (own_reason.get(i) is None, not CARETAKER_RX.search(fold(r['name'])), completeness(r), conf)
+        return (own_reason.get(i) is None, not CARETAKER_RX.search(fold(r['name'])),
+                SOURCE_RANK.get(r.get('source'), 1), completeness(r), conf)
 
     for members in clusters.values():
         rep = max(members, key=rank)        # members are id-sorted, so ties go to the smallest id
@@ -551,6 +566,25 @@ def write_csv(rows: list[dict], path: Path) -> None:
 
 
 # ---------------------------------------------------------------- 6. pipeline + CLI
+def load_source(db, leads: list[dict], batch: str, source: str) -> dict:
+    """Upsert one source's leads into a batch, drop that source's stale rows, rerun clean-up.
+
+    Shared by every Stage 1 source (Overture here, OpenStreetMap in osm.py), so all of them go
+    through the same exclusion rule and the batch-wide dedup (PLAN 4.3). Stale = a row of this
+    source and batch that no longer passes the filter and was never researched, so `leads` must
+    be the source's complete result for the batch.
+    """
+    assert all(l['source'] == source and l['batch'] == batch for l in leads)
+    inserted, updated = upsert_leads(db, leads) if leads else (0, 0)
+    keep_ids = {l['id'] for l in leads}
+    stale = [r['id'] for r in core.rows(db, "SELECT id FROM leads WHERE batch=? AND source=? "
+                                            "AND research_status='not_started'", (batch, source))
+             if r['id'] not in keep_ids]
+    db.executemany('DELETE FROM leads WHERE id=?', [(i,) for i in stale])
+    db.commit()
+    return {'inserted': inserted, 'updated': updated, 'stale': stale, 'clean': apply_cleanup(db, batch)}
+
+
 def process(db, records: list[dict], city: City, batch: str) -> dict:
     """Filter, upsert, clean up. Pure on the given records (no network); returns report dict."""
     rel_counts = {'category': 0, 'name': 0}
@@ -567,14 +601,8 @@ def process(db, records: list[dict], city: City, batch: str) -> dict:
         lead = to_lead(rec, city, batch)
         if lead['name']:
             leads.append(lead)
-    inserted, updated = upsert_leads(db, leads)
-    # drop Overture rows of this batch that no longer pass the filter (only if never researched)
-    keep_ids = {l['id'] for l in leads}
-    stale = [r['id'] for r in core.rows(db, "SELECT id FROM leads WHERE batch=? AND source='overture' "
-                                            "AND research_status='not_started'", (batch,)) if r['id'] not in keep_ids]
-    db.executemany('DELETE FROM leads WHERE id=?', [(i,) for i in stale])
-    db.commit()
-    clean = apply_cleanup(db, batch)
+    loaded = load_source(db, leads, batch, 'overture')
+    inserted, updated, stale, clean = loaded['inserted'], loaded['updated'], loaded['stale'], loaded['clean']
 
     rows = core.rows(db, 'SELECT * FROM leads WHERE batch=?', (batch,))
     kept = [r for r in rows if r['excluded'] is None]
