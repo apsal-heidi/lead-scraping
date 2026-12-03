@@ -57,6 +57,45 @@ def step_discover(db, city, toy=False):
     return discovery.main([city] + (['--toy'] if toy else []))
 
 
+def step_osm(db, batch, dry_run=False):
+    """OpenStreetMap leads (PLAN 4.2); run after discover, which rewrites Overture base fields."""
+    from lead_scraper import osm
+    return osm.main(['--batch', batch] + (['--dry-run'] if dry_run else []))
+
+
+FILL_TERMS = ('Hausverwaltung', 'WEG-Verwaltung')
+
+
+def step_fill(db, batch, max_calls, terms=FILL_TERMS, dry_run=False):
+    """Web-search discovery gap fill (PLAN 4.2): one search per postcode x term for firms the other
+    sources miss. New domains seen in the search trace become leads (source 'search') with the
+    query postcode; name check (classify), Impressum and research follow like any lead."""
+    from lead_scraper import discovery, search
+    city, _ = discovery.batch_city(batch)
+    pcs = sorted({(r['postcode'] or '')[:5] for r in core.rows(db, 'SELECT postcode FROM leads WHERE batch=?', (batch,))
+                  if (r['postcode'] or '')[:5].isdigit() and any(lo <= int(r['postcode'][:5]) <= hi
+                                                                for lo, hi in city.postcode_ranges)})
+    if dry_run:
+        return {'postcodes': len(pcs), 'terms': list(terms), 'max_searches': len(pcs) * len(terms),
+                'capped_at': max_calls}
+    st = {}
+    cands = search.discovery_gap_fill(db, city.name, pcs, terms, max_calls=max_calls, stats=st)
+    leads = []
+    for c in cands:
+        if not c['seen']:
+            continue                                   # URL not in the search trace: never trusted
+        leads.append({'id': core.ident('search', c['domain']), 'name': c['name_guess'] or c['domain'],
+                      'street': None, 'postcode': c['postcode'], 'city': city.name, 'state': city.state,
+                      'website': discovery.normalise_website(c['url']), 'main_phone': None, 'general_email': None,
+                      'lat': None, 'lon': None, 'category': None, 'source': 'search',
+                      'source_ids': core.jdump([{'source': 'search', 'term': c['term'], 'postcode': c['postcode']}]),
+                      'raw_json': core.jdump(c), 'wave': city.wave, 'batch': batch})
+    leads = [l for l in leads if l['website']]
+    ins, upd = discovery.upsert_leads(db, leads) if leads else (0, 0)
+    clean = discovery.apply_cleanup(db, batch) if leads else {}
+    return {**st, 'postcodes': len(pcs), 'new_leads': ins, 'refreshed': upd, 'clusters': clean.get('clusters')}
+
+
 def step_directories(db, city, full=False):
     from lead_scraper import directories
     return directories.main([city, '--match'] + (['--full'] if full else []))
@@ -326,7 +365,7 @@ def step_report(db, batch):
 
 def main(argv=None):
     p = argparse.ArgumentParser(prog='lead_scraper.pipeline')
-    p.add_argument('step', choices=['discover', 'directories', 'classify', 'sample', 'qualify', 'deep', 'score',
+    p.add_argument('step', choices=['discover', 'osm', 'directories', 'fill', 'classify', 'sample', 'qualify', 'deep', 'score',
                                     'reviews', 'linkedin', 'export', 'report'])
     p.add_argument('city', nargs='?')
     p.add_argument('--batch', default='hamburg')
@@ -347,8 +386,12 @@ def main(argv=None):
     db = core.connect()
     if a.step == 'discover':
         r = step_discover(db, a.city or 'hamburg', a.toy)
+    elif a.step == 'osm':
+        r = step_osm(db, a.batch, a.dry_run)
     elif a.step == 'directories':
         r = step_directories(db, a.city or 'hamburg', a.full)
+    elif a.step == 'fill':
+        r = step_fill(db, a.batch, a.max_requests, dry_run=a.dry_run)
     elif a.step == 'classify':
         r = step_classify(db, a.batch, a.limit, a.dry_run)
     elif a.step == 'sample':

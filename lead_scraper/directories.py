@@ -434,7 +434,7 @@ def match_to_leads(db: sqlite3.Connection, candidates: list[dict], city: str = '
     """Match candidates to leads, write one KPI-10 fact per (lead, association), return (matched, unmatched).
 
     Directory facts from the same directory URLs are replaced, so re-runs are idempotent. Unmatched
-    candidates are not inserted as leads (discovery owns lead insertion); they go to a report file.
+    candidates go to a report file; main() then adds them as leads (add_members_as_leads).
     """
     idx = LeadIndex(load_leads(db))
     matched, unmatched = [], []
@@ -458,6 +458,54 @@ def match_to_leads(db: sqlite3.Connection, candidates: list[dict], city: str = '
         write_json(REPORTS / f'directory-unmatched-{city}.json',
                    {'city': city, 'generated_at': ts, 'count': len(unmatched), 'candidates': unmatched})
     return matched, unmatched
+
+
+# ---------------------------------------------------------------- members as leads (PLAN 4.2, decided 3 Dec 2026)
+MEMBER_CATEGORY = {'vdiv_nord': 'property_management', 'bvi': 'property_management',
+                   'wbg_hh': 'housing_cooperative', 'vnw': 'property_management'}
+
+
+def in_batch_city(c: dict, city) -> bool:
+    """Member belongs to the batch city: postcode in the city's ranges, else the city/district name."""
+    pc = re.sub(r'\D', '', str(c.get('postcode') or ''))[:5]
+    if len(pc) == 5:
+        return any(lo <= int(pc) <= hi for lo, hi in city.postcode_ranges)
+    from .discovery import fold
+    town = fold(c.get('city'))
+    return bool(town) and any(town == fold(n) or town.startswith(fold(n)) for n in (city.name, *city.districts))
+
+
+def add_members_as_leads(db: sqlite3.Connection, unmatched: list[dict], city_key: str, batch: str) -> dict:
+    """Association members the lead list misses become leads (source 'directory'). Leads without a
+    website get one in the qualify pass (find_website); the batch dedup runs afterwards, so a member
+    that is an existing lead under another spelling is merged into its cluster, not called twice."""
+    from .discovery import CITIES, apply_cleanup, name_key, normalise_website, upsert_leads
+    city = CITIES[city_key]
+    rows_, skipped = [], 0
+    for c in unmatched:
+        if not in_batch_city(c, city):
+            skipped += 1
+            continue
+        cat = MEMBER_CATEGORY.get(c.get('source'), 'property_management')
+        if c.get('source') == 'vnw' and re.search(r'genossenschaft|\beg\b', (c.get('name') or '').lower()):
+            cat = 'housing_cooperative'
+        rows_.append({
+            'id': ident('directory', c.get('source'), name_key(c.get('name')) or c.get('name')),
+            'name': norm(c.get('name')), 'street': norm(c.get('street')) or None,
+            'postcode': (str(c.get('postcode') or '').strip() or None), 'city': city.name, 'state': city.state,
+            'website': normalise_website(c.get('website')), 'main_phone': c.get('phone') or None,
+            'general_email': None, 'lat': None, 'lon': None, 'category': cat, 'source': 'directory',
+            'source_ids': jdump([{'source': c.get('source'), 'url': c.get('url')}]),
+            'raw_json': jdump(c), 'wave': city.wave, 'batch': batch,
+        })
+    ins, upd = upsert_leads(db, rows_) if rows_ else (0, 0)
+    cleanup = apply_cleanup(db, batch) if rows_ else {}
+    ids = [r['id'] for r in rows_]
+    dup = [r for r in db.execute(f"SELECT id FROM leads WHERE id IN ({','.join('?' * len(ids))}) "
+                                 "AND excluded LIKE 'duplicate of %'", ids)] if ids else []
+    return {'members_unmatched': len(unmatched), 'outside_city': skipped, 'added': ins, 'refreshed': upd,
+            'merged_as_duplicate': len(dup), 'without_website': sum(1 for r in rows_ if not r['website']),
+            'clusters': cleanup.get('clusters')}
 
 
 # ---------------------------------------------------------------- recall (PLAN 4.3 step 3)
@@ -546,6 +594,8 @@ def main(argv=None) -> int:
     ap.add_argument('--max-pages', type=int, help=f'pages fetched per source (toy default {TOY_PAGES})')
     ap.add_argument('--sources', help='comma-separated subset, e.g. vnw,bvi')
     ap.add_argument('--refresh', action='store_true', help='ignore the HTML cache')
+    ap.add_argument('--batch', help='lead batch for new member leads (default: the city key)')
+    ap.add_argument('--no-add-leads', action='store_true', help='only match; do not add unmatched members as leads')
     a = ap.parse_args(argv)
     max_pages = a.max_pages if a.max_pages is not None else (None if a.full else TOY_PAGES)
     limit = a.limit if a.limit is not None else (None if a.full else TOY_ENTRIES)
@@ -582,6 +632,10 @@ def main(argv=None) -> int:
         cp = o['covered_postcodes']
         print(f"  recall in the {cp['postcodes']} postcodes discovery covers: "
               f"{cp['matched']}/{cp['members_unique']} = {cp['recall']}")
+        if not a.no_add_leads:                     # recall above is measured before members are added
+            added = add_members_as_leads(db, unmatched, a.city, a.batch or a.city)
+            print('members as leads:', jdump(added))
+            match_to_leads(db, cands, a.city)      # membership facts for the new leads
     return 0
 
 

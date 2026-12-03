@@ -390,7 +390,7 @@ GENERIC_TOKENS = LEGAL_TOKENS | {
 
 # Representative choice: a secondary source never displaces an Overture row of the same firm, so
 # research already done on the Overture lead stays on the kept row (PLAN 4.2 Sources).
-SOURCE_RANK = {'osm': 0}                          # default 1 (overture and anything unlisted)
+SOURCE_RANK = {'osm': 0, 'directory': 0, 'search': 0}   # default 1 (overture and anything unlisted)
 
 
 def name_key(name: str | None) -> str:
@@ -481,7 +481,9 @@ def dedup(rows: list[dict], own_reason: dict[str, str | None] | None = None) -> 
             conf = float(json.loads(r.get('raw_json') or '{}').get('confidence') or 0)
         except (ValueError, TypeError, AttributeError):
             pass
+        # a researched row always stays the representative (its facts and scores hang on its id)
         return (own_reason.get(i) is None, not CARETAKER_RX.search(fold(r['name'])),
+                (r.get('research_status') or 'not_started') != 'not_started',
                 SOURCE_RANK.get(r.get('source'), 1), completeness(r), conf)
 
     for members in clusters.values():

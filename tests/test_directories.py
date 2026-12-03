@@ -247,3 +247,25 @@ def test_collect_toy_limits(monkeypatch):
     assert {s: st['kept'] for s, st in stats.items()} == {'vdiv_nord': 1, 'bvi': 1, 'vnw': 1, 'wbg_hh': 1}
     assert stats['wbg_hh']['pages'] == 2 and len(fetched) == 5     # wbg: index + 1 detail page
     assert all(c['city'] == 'Hamburg' for c in cands)
+
+
+def test_unmatched_members_become_leads(db):
+    _, unmatched = d.match_to_leads(db, candidates(), write_report=False)
+    unmatched.append(_c('vnw', 'VNW', 'Kieler Wohnungsbau eG', postcode='24103', city='Kiel'))   # outside
+    rep = d.add_members_as_leads(db, unmatched, 'hamburg', 'hamburg')
+    assert rep['added'] == 2 and rep['outside_city'] == 1 and rep['without_website'] == 1
+    new = rows(db, "SELECT * FROM leads WHERE source='directory' ORDER BY name")
+    assert [l['name'] for l in new] == ['Firma Jimdo', 'Muster Hausverwaltung']
+    assert all(l['batch'] == 'hamburg' and l['category'] == 'property_management' for l in new)
+    # second run: the members now match their own leads; nothing is added twice
+    matched, unmatched2 = d.match_to_leads(db, candidates(), write_report=False)
+    assert d.add_members_as_leads(db, unmatched2, 'hamburg', 'hamburg')['added'] == 0
+    assert rows(db, "SELECT count(*) n FROM facts WHERE kpi=10 AND lead_id IN (SELECT id FROM leads WHERE source='directory')")[0]['n'] == 2
+
+
+def test_in_batch_city():
+    from lead_scraper.discovery import CITIES
+    hh = CITIES['hamburg']
+    assert d.in_batch_city({'postcode': '22763'}, hh) and not d.in_batch_city({'postcode': '24103'}, hh)
+    assert d.in_batch_city({'city': 'Hamburg-Altona'}, hh) and d.in_batch_city({'city': 'Ottensen'}, hh)
+    assert not d.in_batch_city({'city': 'Norderstedt'}, hh) and not d.in_batch_city({}, hh)
