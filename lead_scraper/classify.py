@@ -1,6 +1,6 @@
 """Cheap name classifier for borderline names (PLAN 4.4), run before any paid research step.
 
-Only leads whose name has no management term are sent. One nano call labels up to 50 names:
+Only leads whose name has no management term are sent. One gpt-5.4-mini call labels up to 50 names (nano mislabelled bare names in the pilot):
 property_manager | broker | not_property_manager | unclear. Only `broker` and
 `not_property_manager` exclude a lead, and only when the name alone makes it clear; "XY Immobilien"
 stays `unclear` and is decided by the website check in the Qualify pass (5.1 step 5).

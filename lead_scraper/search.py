@@ -41,6 +41,9 @@ DIRECTORY_HOSTS = ('gelbeseiten.de', '11880.com', 'dasoertliche.de', 'dastelefon
                    'stadtbranchenbuch.com', 'hamburg.de', 'berlin.de', 'kununu.com',
                    'vdiv.de', 'bvi-verwalter.de', 'immobilienscout24.de', 'immowelt.de',
                    'immonet.de', 'kleinanzeigen.de', 'wohnungsboerse.net', 'meinsoftware')
+# Association member directories: never the company's own site, but good evidence pages for the
+# gap search (KPI 10 membership, sometimes size and segment), so gap_urls keeps them.
+ASSOCIATION_HOSTS = ('vdiv.de', 'bvi-verwalter.de')
 # Hosts never accepted as a company's own site (social, platforms, job boards, maps).
 PLATFORM_HOSTS = ('facebook.com', 'instagram.com', 'linkedin.com', 'xing.com', 'twitter.com',
                   'x.com', 'youtube.com', 'tiktok.com', 'google.com', 'google.de', 'goo.gl',
@@ -383,7 +386,7 @@ def gap_urls(db, lead, missing_kpis, *, max_urls: int = 6, client=None, refresh:
             continue
         done.add(url)
         hc = host_class(url)
-        if hc == 'directory':
+        if hc == 'directory' and not _host_in(core.domain(url), ASSOCIATION_HOSTS):
             continue
         if urlsplit(url).path in ('', '/') and core.domain(url) == core.domain(lead.get('website')):
             continue                                # the crawler always has the home page

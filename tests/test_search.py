@@ -177,3 +177,12 @@ def test_every_researched_kpi_is_searched():
     assert set(pipeline.SEARCH_KPIS) == want and len(pipeline.SEARCH_KPIS) == len(want)
     assert pipeline.SEARCH_KPIS[:4] == (5, 7, 8, 11)
     assert 'ERP' in search.KPI_HINTS[11]
+
+
+def test_gap_urls_keeps_association_directories(db):
+    items = [{'url': 'https://www.vdiv.de/mitglied/muster-hv', 'kpis': [10], 'why': 'member'},
+             {'url': 'https://www.gelbeseiten.de/muster-hv', 'kpis': [1], 'why': 'listing'}]
+    client = FakeClient(fake_response(items, sources=[i['url'] for i in items]))
+    res = search.gap_urls(db, LEAD, [10, 1], client=client)
+    urls = [r['url'] for r in res]
+    assert any('vdiv.de' in u for u in urls) and not any('gelbeseiten' in u for u in urls)
