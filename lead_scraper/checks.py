@@ -274,6 +274,12 @@ REGION_TERMS = r'mitgliedsunternehmen|mitgliedunternehmen|bundesweit|deutschland
 OWNER_WORDS = r'inhaber|geschäftsführ|eigentümer|gründer|vorstand'
 MANAGER_WORDS = r'verwalter|objektbetreu|bestandsbetreu|kundenbetreu|hausbewirtschaft|ansprechpartner|betreut'
 CONDITIONAL = r'\bsofern\b|\bfalls\b|\bsoweit\b|\bwenn\b|\bbei denen\b|\bsobald\b|\bverpflichtet\b|\bmüssen\b.*\bverordnung|heizkostenverordnung|\bhkvo\b'
+# spot check 3 Dec 2026 (47 accepted facts, 20 contacts): rules for the error patterns found
+METERING_COMPANY_WORDS = r'messdienst|ables|ablesung|zähler|zaehler|heizkostenabrechnung|verbrauchserfassung|heizkostenverteiler|wärmemengenzähler|submeter'
+METER_READING_WORDS = r'ables|ablesung|zähler|zaehler|messdienst|messgerät|heizkostenverteiler|verbrauchserfassung'
+MEMBERSHIP_WORDS = r'mitglied|member|prüfungsverband|pruefungsverband|angeschlossen|zugehörig|organisiert im|verbandszugehörig'
+NOT_MEMBERSHIP_WORDS = r'schulung|fortbildung|seminar|weiterbildung|veranstaltung|angeboten|tagung|kongress|studie|laut|nach angaben|empfiehlt|zitiert|pressemitteilung des'
+TRAINEE_WORDS = r'auszubildend|azubi|ausbildung zum|ausbildung zur|praktikant|werkstudent|trainee|dual(er|e) student'
 PERSONAL_LINE_WORDS = r'durchwahl|direktwahl|\bdirekt\b|tel\.?\s*direkt|direct|persönlich|mobil|handy'
 
 PROVIDERS = {  # alias regex -> canonical name
@@ -607,6 +613,8 @@ def check_fact(item: dict, ctx: Ctx) -> dict:
                 return None, ('provider missing')
             if not provider_in(q, prov):
                 return None, ('provider not in quote')
+            if prov == 'in_house' and not has(METER_READING_WORDS, q):
+                return None, ('in-house wording is about the bill, not meter reading (KPI 8)')
             value = {'provider': prov}
         elif kpi == 7:
             sig = item.get('signal')
@@ -654,6 +662,8 @@ def check_fact(item: dict, ctx: Ctx) -> dict:
                 return None, ('association missing')
             if not association_in(q, assoc):
                 return None, ('association not in quote')
+            if has(NOT_MEMBERSHIP_WORDS, q) and not has(MEMBERSHIP_WORDS, q):
+                return None, ('association named, but not as membership (training, event, citation)')
             value = {'association': assoc}
         return value, None
 
@@ -689,6 +699,11 @@ def check_fact(item: dict, ctx: Ctx) -> dict:
     # Karthago") in a job ad is not
     if kpi == 11 and (has(EXAMPLE, q) or len(erps_named(q) - {'Haufe', 'Aareon'}) >= 2):
         status, note = 'found_indirect', 'ERP only in an example list'
+    # a provider name outside the known metering companies counts only next to metering wording
+    # (e.g. a heating-optimisation firm is not a Messdienst)
+    if kpi == 6 and status == 'found' and value.get('provider') not in set(PROVIDERS.values()) | {'in_house'} \
+            and not has(METERING_COMPANY_WORDS, q):
+        status, note = 'found_indirect', 'not a known metering company and no metering wording'
     # conditional or legal wording ("sofern Funkzähler verbaut sind") is not a fact about the buildings
     if kpi == 5 and status == 'found' and has(CONDITIONAL, q):
         status, note = 'found_indirect', 'conditional or legal wording, not a statement about the buildings'
@@ -762,6 +777,9 @@ def check_contact(item: dict, ctx: Ctx) -> dict:
     if out['role'] != 'staff' and not out['role_text']:
         out['notes'].append(f'role {out["role"]} downgraded to staff: no role text near the name')
         out['role'] = 'staff'
+    if out['role'] != 'staff' and has(TRAINEE_WORDS, out['role_text'] or ''):
+        out['notes'].append(f'role {out["role"]} downgraded to staff: trainee or apprentice')
+        out['role'] = 'staff'
     resp = item.get('responsibility')
     if resp and any(contains(t, resp) for t in context):
         out['responsibility'] = norm(resp)
@@ -815,6 +833,9 @@ def check_contact(item: dict, ctx: Ctx) -> dict:
             else:
                 out['phone_type'] = 'other'
                 out['notes'].append('number next to the name, not confirmed as a personal line')
+    if out['phone_type'] == 'direct_dial' and not has(PERSONAL_LINE_WORDS, out['quote'] or ''):
+        out['phone_type'] = 'other'                      # the stored quote must show the personal-line label
+        out['notes'].append('number next to the name, not confirmed as a personal line')
     email = item.get('email')
     if email:
         if email_in_quote(email, q):
@@ -957,3 +978,37 @@ def check_output(output: dict, ctx: Ctx) -> tuple[list[dict], list[dict]]:
     facts_ok = [x for x in accepted if x['type'] == 'fact']
     wa, wr = check_website(output.get('website_check'), ctx, facts_ok, contacts)
     return accepted + wa, rejected + wr
+
+
+def backfill_spot_check_rules(db) -> dict:
+    """Apply the 3 Dec 2026 spot-check rules to facts and contacts stored before them (no model call):
+    in-house meter provider without meter-reading wording, unknown provider without metering wording,
+    association named but not as membership, trainees as building managers, unlabelled direct dials."""
+    import json as _json
+    n = {'provider_in_house_rejected': 0, 'provider_unknown_indirect': 0, 'association_rejected': 0,
+         'trainee_to_staff': 0, 'direct_dial_to_other': 0}
+    known = set(PROVIDERS.values())
+    for f in db.execute("SELECT id, kpi, value_json, quote FROM facts WHERE status='found' AND kpi IN (6, 10) "
+                        "AND COALESCE(pass,'') <> 'directory'").fetchall():
+        v, q = _json.loads(f[2] or '{}'), f[3] or ''
+        if f[1] == 6 and v.get('provider') == 'in_house' and not has(METER_READING_WORDS, q):
+            db.execute("UPDATE facts SET status='rejected', reason=? WHERE id=?",
+                       ('in-house wording is about the bill, not meter reading (KPI 8)', f[0]))
+            n['provider_in_house_rejected'] += 1
+        elif f[1] == 6 and v.get('provider') not in known | {'in_house'} and not has(METERING_COMPANY_WORDS, q):
+            db.execute("UPDATE facts SET status='found_indirect', reason=? WHERE id=?",
+                       ('not a known metering company and no metering wording', f[0]))
+            n['provider_unknown_indirect'] += 1
+        elif f[1] == 10 and has(NOT_MEMBERSHIP_WORDS, q) and not has(MEMBERSHIP_WORDS, q):
+            db.execute("UPDATE facts SET status='rejected', reason=? WHERE id=?",
+                       ('association named, but not as membership (training, event, citation)', f[0]))
+            n['association_rejected'] += 1
+    for c in db.execute("SELECT id, role, role_text, phone_type, quote FROM contacts WHERE COALESCE(status,'found')='found'").fetchall():
+        if c[1] != 'staff' and has(TRAINEE_WORDS, c[2] or ''):
+            db.execute("UPDATE contacts SET role='staff' WHERE id=?", (c[0],))
+            n['trainee_to_staff'] += 1
+        if c[3] == 'direct_dial' and not has(PERSONAL_LINE_WORDS, c[4] or ''):
+            db.execute("UPDATE contacts SET phone_type='other' WHERE id=?", (c[0],))
+            n['direct_dial_to_other'] += 1
+    db.commit()
+    return n

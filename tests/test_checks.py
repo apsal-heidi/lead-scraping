@@ -394,3 +394,29 @@ def test_erp_in_company_name_rejected():
     c.lead['name'] = 'Karthago Hausverwaltung'
     r = check_fact(fact(11, 'p1:b1', 'Wir arbeiten mit der Software Karthago', erp='Karthago'), c)
     assert r['status'] == 'rejected' and 'company name' in r['reason']
+
+
+def test_spot_check_rules_provider_association():
+    c = ctx(page(b1='Wir statten einen Teil des Bestands mit dem Heizungsoptimierungssystem von Green Fusion aus.',
+                 b2='Wir erstellen rechtssichere Heizkostenabrechnungen und haben die Effizienz der Anbieter im Blick.',
+                 b3='Schulungen, die unter anderem vom VDIV angeboten werden, sichern unsere Standards.',
+                 b4='Wir sind Mitglied im VDIV Nord.'))
+    r = check_fact(fact(6, 'p1:b1', 'Heizungsoptimierungssystem von Green Fusion', provider='Green Fusion'), c)
+    assert r['status'] == 'found_indirect'
+    r = check_fact(fact(6, 'p1:b2', 'Wir erstellen rechtssichere Heizkostenabrechnungen', provider='in_house'), c)
+    assert r['status'] == 'rejected'
+    r = check_fact(fact(10, 'p1:b3', 'Schulungen, die unter anderem vom VDIV angeboten werden', association='VDIV'), c)
+    assert r['status'] == 'rejected'
+    r = check_fact(fact(10, 'p1:b4', 'Wir sind Mitglied im VDIV Nord', association='VDIV'), c)
+    assert r['status'] == 'found'
+
+
+def test_trainee_is_staff_and_personal_line_needs_label():
+    c = ctx(page(kind='team', b1='Hannah Muster · Auszubildende Verwaltung · Tel. 040 123456-19',
+                 b2='Jan Probe · Objektbetreuer · Durchwahl 040 123456-22'))
+    r = check_contact(contact('Hannah Muster', 'p1:b1', 'Hannah Muster · Auszubildende Verwaltung · Tel. 040 123456-19',
+                              role='building_manager', role_text='Auszubildende Verwaltung', phone='040 123456-19'), c)
+    assert r['role'] == 'staff' and r['phone_type'] == 'other'
+    r = check_contact(contact('Jan Probe', 'p1:b2', 'Jan Probe · Objektbetreuer · Durchwahl 040 123456-22',
+                              role='building_manager', role_text='Objektbetreuer', phone='040 123456-22'), c)
+    assert r['role'] == 'building_manager' and r['phone_type'] == 'direct_dial'

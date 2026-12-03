@@ -50,3 +50,21 @@ def test_match_rules(tmp_path):
     assert '"name + city"' in got['d']
     assert got['e'] is None                 # freemail domains never match
     assert r['matched'] == 3
+
+
+def test_filter_sales_csv(tmp_path):
+    import csv
+    path = _export(tmp_path, [
+        ['Muster Verwaltung', 'Neu', 'X', None, 'info@muster-hv.de', '20095', 'Hamburg', 7],
+        ['Beispiel HV', 'Neu', 'Y', '49401112222', None, '22301', 'Hamburg', 8],
+    ])
+    sales = tmp_path / 'sales.csv'
+    rows = [['Tier', 'Firma', 'Bezirk/PLZ', 'Website', 'Telefon direkt', 'Telefon Zentrale', 'E-Mail'],
+            ['A', 'Muster Verwaltung GmbH', '20095', 'https://www.muster-hv.de', '', '', ''],
+            ['A', 'Andere HV', '22301', 'https://andere.de', '', '040 111 2222', ''],
+            ['B', 'Neue HV', '22303', 'https://neue.de', '0171 5555555', '040 999', '']]
+    with sales.open('w', newline='', encoding='utf-8') as f:
+        csv.writer(f).writerows(rows)
+    kept, removed = crm.filter_sales(path, sales)
+    assert [r[1] for r in kept[1:]] == ['Neue HV']
+    assert {x['rule'].split(' ')[0] for x in removed} == {'domain', 'phone'}

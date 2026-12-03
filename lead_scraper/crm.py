@@ -1,9 +1,13 @@
-"""monday.com CRM export: find leads that sales already has (PLAN 9, matching rules only).
+"""monday.com CRM: separate script, not a pipeline step (PLAN 9).
 
-Match order: website/e-mail domain, then phone, then name + postcode, then exact name. The export
-stays local (data/crm/, git-ignored); only the match (monday item id + rule) is stored on the lead.
+The pipeline researches every lead; this script compares the results with the monday export:
+- match: mark leads sales already has (website/e-mail domain, phone, name + postcode, name + city),
+- --merge-file: monday item next to the newly researched details, for writing back into monday,
+- --filter-sales: drop companies already in monday from a sales CSV (test sheets: no double calls).
+The export stays local (data/crm/, git-ignored); only the match (item id + rule) is stored on the lead.
 
     python -m lead_scraper.crm data/crm/monday-export.xlsx --batch hamburg --sample pilot1,pilot2
+    python -m lead_scraper.crm data/crm/monday-export.xlsx --filter-sales data/exports/sales-hamburg.csv
 """
 from __future__ import annotations
 
@@ -114,6 +118,35 @@ def run(db, path, batch: str, samples: list[str] | None = None) -> dict:
     return {'leads_checked': n, 'matched': len(hits), 'by_rule': rules}
 
 
+def filter_sales(path, sales_csv) -> tuple[list[list], list[dict]]:
+    """Sales CSV rows (header first) without companies already in monday; plus what was removed.
+    Matches on the row itself (Website, E-Mail, phones, Firma + PLZ / city), no database needed."""
+    import csv
+    import re as _re
+    idx = index(load_export(path))
+    with open(sales_csv, newline='', encoding='utf-8') as f:
+        rows_ = list(csv.reader(f))
+    head, out, removed = rows_[0], [rows_[0]], []
+    col = {h: i for i, h in enumerate(head)}
+    get = lambda r, k: r[col[k]] if k in col and col[k] < len(r) else ''
+    for r in rows_[1:]:
+        hit = None
+        for d in {registrable(get(r, 'Website')), _domain_of_email(get(r, 'E-Mail'))} - {''}:
+            hit = hit or (idx['domain'].get(d) and (idx['domain'][d], f'domain {d}'))
+        for ph in (get(r, 'Telefon direkt'), get(r, 'Telefon Zentrale')):
+            pk = core.phone_key(_re.sub(r'\(.*?\)', '', ph))
+            hit = hit or (pk and pk in idx['phone'] and (idx['phone'][pk], 'phone'))
+        nk = name_key(get(r, 'Firma'))
+        pc = (_re.search(r'\b\d{5}\b', get(r, 'Bezirk/PLZ')) or [''])[0]
+        if not hit and nk and (nk, pc) in idx['name_pc']:
+            hit = (idx['name_pc'][(nk, pc)], 'name + postcode')
+        if hit:
+            removed.append({'Firma': get(r, 'Firma'), 'monday_id': hit[0]['id'], 'rule': hit[1]})
+        else:
+            out.append(r)
+    return out, removed
+
+
 # monday column <- new value; monday's current value is shown next to the new one
 MERGE_FIELDS = [('Ansprechpartner', 'Ansprechpartner'), ('Funktion', 'Rolle'), ('Telefon', 'Telefon direkt'),
                 ('Anzahl Nutzeinheiten', 'Wohnungen'), ('Aktueller Messdienstanbieter', None),
@@ -159,9 +192,21 @@ def main(argv=None) -> int:
     p.add_argument('export')
     p.add_argument('--batch', default='hamburg')
     p.add_argument('--sample', help='comma-separated sample tags')
+    p.add_argument('--filter-sales', metavar='CSV',
+                   help='write <CSV stem>-ohne-monday.csv without companies already in monday')
     p.add_argument('--merge-file', action='store_true',
                    help='also write data/exports/monday-merge-<batch>.csv (monday items + new details)')
     a = p.parse_args(argv)
+    if a.filter_sales:
+        import csv
+        kept, removed = filter_sales(a.export, a.filter_sales)
+        out = Path(a.filter_sales).with_name(Path(a.filter_sales).stem + '-ohne-monday.csv')
+        with out.open('w', newline='', encoding='utf-8') as f:
+            csv.writer(f).writerows(kept)
+        print(json.dumps({'kept': len(kept) - 1, 'removed': len(removed),
+                          'by_rule': dict(__import__('collections').Counter(x['rule'].split(' ')[0] for x in removed)),
+                          'file': str(out)}, indent=2))
+        return 0
     db = core.connect()
     samples = a.sample.split(',') if a.sample else None
     print(json.dumps(run(db, a.export, a.batch, samples), indent=2))

@@ -7,6 +7,9 @@ access); only profile URLs that appear in the search results are used. Code acce
 - the person's name is in the result's name or the URL slug, and
 - the company is named in the result (first distinctive word of the company name).
 
+Runs inside the deep pass (pipeline.deep_lead, up to MAX_PER_LEAD senior people per lead); the
+`linkedin` pipeline step backfills leads researched before that:
+
     python -m lead_scraper.pipeline linkedin --batch hamburg --sample pilot1,pilot2
 """
 from __future__ import annotations
@@ -18,6 +21,7 @@ from lead_scraper import core, search
 from lead_scraper.discovery import fold, name_stem
 
 SENIOR_ROLES = ('CEO_owner', 'head_of_department')
+MAX_PER_LEAD = 3
 PROFILE_RX = re.compile(r'^https?://([a-z]{2,3}\.)?(www\.)?linkedin\.com/in/[^/?#]+/?$', re.I)
 
 LINKEDIN_FMT = search._schema('linkedin_search', {
@@ -70,6 +74,20 @@ def find_profile(db, lead: dict, contact: dict, *, client=None) -> str | None:
 
 def is_senior(c: dict) -> bool:
     return c.get('role') in SENIOR_ROLES or bool(c.get('same_as_owner'))
+
+
+def senior_contacts(db, lead_id: str, k: int = MAX_PER_LEAD) -> list[dict]:
+    """Up to k named senior people of a lead, CEO/owner/Vorstand first, not yet looked up first."""
+    cs = core.rows(db, "SELECT * FROM contacts WHERE lead_id=? AND COALESCE(status,'found')='found' "
+                       "AND person IS NOT NULL AND person<>'' ORDER BY id", (lead_id,))
+    seen, out = set(), []
+    for c in sorted((c for c in cs if is_senior(c)),
+                    key=lambda c: (c.get('role') != 'CEO_owner', c.get('linkedin') is not None)):
+        key = fold(c['person'])
+        if key not in seen:
+            seen.add(key)
+            out.append(c)
+    return out[:k]
 
 
 def run(db, pairs: list[tuple[dict, dict]], *, client=None) -> dict:

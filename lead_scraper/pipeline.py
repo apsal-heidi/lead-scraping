@@ -180,7 +180,7 @@ def missing_kpis(db, lead_id):
 
 def deep_lead(lead):
     """Deep pass for one lead, on its own connection (safe in a worker thread)."""
-    from lead_scraper import crawl, extract, search
+    from lead_scraper import crawl, extract, linkedin, search
     db = core.connect()
     try:
         # 7a. topic crawl of the own site (job ads, news, tenant notices, magazines, portfolio pages)
@@ -200,9 +200,12 @@ def deep_lead(lead):
                    if r['id'] not in before]
             if new:
                 extract.extract_lead(db, lead['id'], page_ids=new, pass_='deep')
+        # 7c. LinkedIn profile links for senior people (CEO/owner/Vorstand/head of department)
+        li = linkedin.run(db, [(lead, c) for c in linkedin.senior_contacts(db, lead['id'])])
         db.execute("UPDATE leads SET research_status='deep_done' WHERE id=?", (lead['id'],))
         db.commit()
-        return {'id': lead['id'], 'missing': miss, 'topic_pages': len(topic['page_ids']), 'new_pages': len(new)}
+        return {'id': lead['id'], 'missing': miss, 'topic_pages': len(topic['page_ids']), 'new_pages': len(new),
+                'linkedin_found': li['found']}
     except Exception as e:  # noqa: BLE001 - one lead must not stop the batch; it stays qualify_done
         return {'id': lead['id'], 'error': f'{type(e).__name__}: {e}'}
     finally:
@@ -221,18 +224,16 @@ def step_deep(db, batch, limit=None, workers=8):
             'with_new_pages': sum(1 for r in res if r.get('new_pages'))}
 
 
-def step_linkedin(db, batch, tiers=None, n=40, exclude_crm=False):
-    """LinkedIn URLs for senior people (CEO/owner/Vorstand/head of department) shown in the sales
-    view's Weitere Kontakte (PLAN 5.1 step 8b). With --tiers: only the leads of that sales view."""
-    from lead_scraper import export, linkedin
+def step_linkedin(db, batch, tiers=None, n=40):
+    """Backfill: LinkedIn URLs for senior people of leads researched before the deep pass did it
+    (PLAN 5.1 step 7c). With --tiers: only the leads of that sales view."""
+    from lead_scraper import linkedin
     ids = _ids(db, batch)
-    lead_ids = top_tier_leads(db, batch, ids, tiers, n, exclude_crm) if tiers else (ids or [l['id'] for l in _leads(db, batch)])
+    lead_ids = top_tier_leads(db, batch, ids, tiers, n) if tiers else (ids or [l['id'] for l in _leads(db, batch)])
     pairs = []
     for lid in lead_ids:
-        an = export._view(db, lid, None)
-        for c in export.other_contacts_list(an):
-            if linkedin.is_senior(c):
-                pairs.append((an['lead'], c))
+        lead = core.rows(db, 'SELECT * FROM leads WHERE id=?', (lid,))[0]
+        pairs += [(lead, c) for c in linkedin.senior_contacts(db, lid)]
     return {'leads': len(lead_ids), 'senior_contacts': len(pairs), **linkedin.run(db, pairs)}
 
 
@@ -241,10 +242,16 @@ def step_score(db, batch):
     return score.score_all(db, batch=batch, sample=SAMPLE)  # writes Fit, Access, tier, gaps and call notes
 
 
-def step_reviews(db, batch, n, max_requests, dry_run=False):
-    from lead_scraper import export, reviews
-    test = export.select_test_leads(db, batch, n=n, lead_ids=_ids(db, batch))
-    leads = [core.rows(db, 'SELECT * FROM leads WHERE id=?', (lid,))[0] for lid in test]
+def step_reviews(db, batch, max_requests, dry_run=False):
+    """Google reviews (PLAN 5.1 step 8, KPI 9) for researched leads that can reach tier A/B (a segment
+    was found), before scoring. Hard request cap; --dry-run counts what would be sent."""
+    from lead_scraper import reviews
+    ids = set(_ids(db, batch) or [l['id'] for l in _leads(db, batch)])
+    rows_ = core.rows(db, """SELECT DISTINCT l.* FROM leads l JOIN facts f ON f.lead_id=l.id AND f.kpi=2
+                             AND f.status='found' AND COALESCE(f.historical,0)=0
+                             WHERE l.batch=? AND l.excluded IS NULL AND l.research_status='deep_done'
+                             ORDER BY l.id""", (batch,))
+    leads = [r for r in rows_ if r['id'] in ids]
     return reviews.fetch_reviews(db, leads, max_requests=max_requests, dry_run=dry_run)
 
 
@@ -252,15 +259,14 @@ def _ids(db, batch):
     return [l['id'] for l in _leads(db, batch)] if SAMPLE else None
 
 
-def top_tier_leads(db, batch, ids, tiers, n, exclude_crm=False):
+def top_tier_leads(db, batch, ids, tiers, n):
     """Leads of the given tiers only, best first (tier order, then Fit, Access), at most n.
-    exclude_crm: leave out leads already in monday (sales-test sheets: no double calling). Otherwise
-    they stay and are merged with their monday item (crm.merge_rows)."""
+    monday is not part of the pipeline: lead_scraper.crm matches, filters and merges separately."""
     from lead_scraper import export
     pick = []
     for lid in ids if ids is not None else [l['id'] for l in _leads(db, batch)]:
         an = export._view(db, lid, None)
-        if an['score']['tier'] in tiers and not (exclude_crm and an['lead'].get('crm_match')):
+        if an['score']['tier'] in tiers:
             pick.append((tiers.index(an['score']['tier']), -(an['score']['fit'] or 0),
                          -(an['score']['access'] or 0), lid))
     # one row per company: Overture has several records per company (branches, old sites), which
@@ -281,12 +287,12 @@ def top_tier_leads(db, batch, ids, tiers, n, exclude_crm=False):
     return out
 
 
-def step_export(db, batch, n=40, tiers=None, exclude_crm=False):
+def step_export(db, batch, n=40, tiers=None):
     """CSVs: sales view = the sales-test leads only (sales columns), full view = every lead.
     `tiers` (e.g. ['A', 'B']): sales view holds only those tiers, best first, instead of the A/B/C test mix."""
     from lead_scraper import export
     ids = _ids(db, batch)
-    test = top_tier_leads(db, batch, ids, tiers, n, exclude_crm) if tiers else export.select_test_leads(db, batch, n=n, lead_ids=ids)
+    test = top_tier_leads(db, batch, ids, tiers, n) if tiers else export.select_test_leads(db, batch, n=n, lead_ids=ids)
     sales = export.export_batch(db, batch, sales_lead_ids=test, lead_ids=ids,
                                 tag=f"{batch}-{SAMPLE.replace(',', '+')}" if SAMPLE else None)
     return {'sales_rows': len(sales) - 1, 'tag': f"{batch}-{SAMPLE.replace(',', '+')}" if SAMPLE else batch}
@@ -326,7 +332,6 @@ def main(argv=None):
     p.add_argument('--batch', default='hamburg')
     p.add_argument('--sample', help='research sample tag (leads.sample)')
     p.add_argument('--size', type=int, default=150, help='sample: number of leads')
-    p.add_argument('--exclude-crm', action='store_true', help='export: leave out leads already in monday')
     p.add_argument('--tiers', help='export: only these tiers in the sales view, e.g. A,B')
     p.add_argument('--priority', action='store_true', help='sample: members, then housing companies, then managers')
     p.add_argument('--limit', type=int)
@@ -355,11 +360,11 @@ def main(argv=None):
     elif a.step == 'score':
         r = step_score(db, a.batch)
     elif a.step == 'reviews':
-        r = step_reviews(db, a.batch, a.test_leads, a.max_requests, a.dry_run)
+        r = step_reviews(db, a.batch, a.max_requests, a.dry_run)
     elif a.step == 'linkedin':
-        r = step_linkedin(db, a.batch, a.tiers.split(',') if a.tiers else None, a.test_leads, a.exclude_crm)
+        r = step_linkedin(db, a.batch, a.tiers.split(',') if a.tiers else None, a.test_leads)
     elif a.step == 'export':
-        r = step_export(db, a.batch, a.test_leads, a.tiers.split(',') if a.tiers else None, a.exclude_crm)
+        r = step_export(db, a.batch, a.test_leads, a.tiers.split(',') if a.tiers else None)
     else:
         r = step_report(db, a.batch)
     print(json.dumps(r, ensure_ascii=False, indent=2, default=str) if not isinstance(r, int) else r)

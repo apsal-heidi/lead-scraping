@@ -47,7 +47,8 @@ PHRASES = {
 
 # Review themes (KPI 9) are labels from a fixed list; unknown labels are dropped, never echoed.
 THEME_DE = {'late_bill': 'verspätete Heizkostenabrechnung', 'estimated_reading': 'geschätzte Ablesung',
-            'back_payment': 'hohe Nachzahlung', 'missed_appointment': 'verpasster Ablesetermin'}
+            'back_payment': 'hohe Nachzahlung', 'wrong_bill': 'fehlerhafte Abrechnung',
+            'missed_appointment': 'verpasster Ablesetermin'}
 
 
 def _p(kind: str, **kw) -> str:

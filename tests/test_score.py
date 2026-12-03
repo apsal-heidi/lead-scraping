@@ -238,10 +238,16 @@ def test_association_other(fx):
     assert fx.an()['fit'] == 2
 
 
-def test_tenant_concerns_zero(fx):
+def test_tenant_concerns_five(fx):
     fx.fact(9, {'reviews_read': 5, 'metering_reviews': 3, 'themes': ['late_bill'], 'latest': '2026-03-01'})
     an = fx.an()
-    assert an['fit'] == 0 and an['fit_breakdown'] == 'Mieterbeschwerden 0'
+    assert an['fit'] == 5 and an['fit_breakdown'] == 'Mieterbeschwerden +5'
+
+
+def test_only_older_complaints_score_nothing(fx):
+    fx.fact(9, {'reviews_read': 5, 'metering_reviews': 0, 'themes': [], 'latest': None, 'older_complaints': 2},
+            status='not_published')
+    assert fx.an()['fit'] == 0
 
 
 def test_only_found_facts_score(fx):

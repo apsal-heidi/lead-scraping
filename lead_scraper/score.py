@@ -40,6 +40,7 @@ BILLING_POINTS = {'external_provider': 15, 'mixed': 12, 'in_house': 10}
 BILLING_FIT_LABEL = {'external_provider': 'Abrechnung extern', 'mixed': 'Abrechnung gemischt',
                      'in_house': 'Abrechnung intern'}
 ERP_POINTS = 5                       # KPI 8b, under billing method
+TENANT_POINTS = 5                    # KPI 9, recent metering complaints in reviews (decided 3 Dec 2026)
 IN_HOUSE = {'in_house', 'in-house', 'inhouse', 'intern', 'eigenregie'}
 TIER_ORDER = {'A': 0, 'B': 1, 'C': 2}
 
@@ -302,11 +303,11 @@ def _fit(an: dict) -> None:
     elif providers:
         parts.append(('Messdienst intern 0', 0))
 
-    # 4. Tenant concerns: shown, 0 points until M4
+    # 4. Tenant concerns: recent metering/billing complaints in reviews (reviews.py, last 2 years)
     tenant = [f for f in valid.get(9, []) if (f['v'].get('metering_reviews') or 0) >= 1]
     if tenant:
         scored[9] = tenant[0]
-        parts.append(('Mieterbeschwerden 0', 0))
+        parts.append((f'Mieterbeschwerden +{TENANT_POINTS}', TENANT_POINTS))
 
     # 4. Association: scored once, VDIV 5 else any other 2
     assoc = [f for f in valid.get(10, []) if f['v'].get('association')]

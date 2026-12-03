@@ -133,9 +133,9 @@ def test_full_flow_stores_fact_without_names(db, tmp_path):
             review('Die Nebenkosten sind halt hoch, ansonsten ok', author='Anna Anonym', rating=4)]
     http = FakeHTTP({'places': [place(addr='Woanders 1, 20000 Hamburg', web=None, pid='WRONG'),
                                 place(revs=revs)]})
-    oa = FakeOpenAI([{'idx': 0, 'metering': True, 'themes': ['late_bill', 'back_payment']},
-                     {'idx': 1, 'metering': True, 'themes': ['missed_appointment', 'estimated_reading']},
-                     {'idx': 2, 'metering': False, 'themes': []}])
+    oa = FakeOpenAI([{'idx': 0, 'metering': True, 'complaint': True, 'themes': ['late_bill', 'back_payment']},
+                     {'idx': 1, 'metering': True, 'complaint': True, 'themes': ['missed_appointment', 'estimated_reading']},
+                     {'idx': 2, 'metering': True, 'complaint': False, 'themes': []}])
     rep = reviews.fetch_reviews(db, leads(db, 'L1'), 1, session=http, api_key='k', client=oa)
     assert rep['matched'] == 1 and rep['with_reviews'] == 1 and rep['with_metering_reviews'] == 1
     assert rep['keyword_hits'] == 3 and rep['reviews_read'] == 4
@@ -146,7 +146,7 @@ def test_full_flow_stores_fact_without_names(db, tmp_path):
     v = json.loads(f['value_json'])
     assert v == {'reviews_read': 4, 'metering_reviews': 2,
                  'themes': ['back_payment', 'estimated_reading', 'late_bill', 'missed_appointment'],
-                 'latest': '2026-06-10'}
+                 'latest': '2026-06-10', 'older_complaints': 0}
     assert f['kpi'] == 9 and f['status'] == 'found' and f['pass'] == 'review'
     assert f['url'] == 'https://www.google.com/maps/place/?q=place_id:P1'
     assert 'Ableser' in f['quote'] and f['evidence_date'] == '2026-06-10'
@@ -161,7 +161,7 @@ def test_full_flow_stores_fact_without_names(db, tmp_path):
         assert not any(n in txt for n in names) and 'authorAttribution' not in txt
     # the theme call never saw names either, and got only keyword hits
     sent = oa.calls[0]['input']
-    assert not any(n in sent for n in names) and 'Einschätzung' not in sent and oa.calls[0]['model'] == core.SMALL_MODEL
+    assert not any(n in sent for n in names) and 'Einschätzung' not in sent and oa.calls[0]['model'] == reviews.CLASSIFY_MODEL
     # re-run is idempotent and free (places + themes cached)
     oa2 = FakeOpenAI([])
     reviews.fetch_reviews(db, leads(db, 'L1'), 0, session=FakeHTTP({}), api_key='k', client=oa2)
@@ -188,3 +188,11 @@ def test_http_error_not_cached(db, tmp_path):
     http = FakeHTTP({'error': {'message': 'API key not valid'}}, status=400)
     rep = reviews.fetch_reviews(db, leads(db, 'L1'), 1, session=http, api_key='k', client=FakeOpenAI([]))
     assert rep['errors'][0]['status'] == 400 and not list((tmp_path / 'places').glob('*.json'))
+
+
+def test_only_recent_complaints_count():
+    from datetime import date
+    old = review('Heizkostenabrechnung kam zu spät', when='2023-01-10T08:00:00Z')
+    new = review('Abrechnung falsch und unverständlich', when='2026-09-01T08:00:00Z')
+    assert reviews.is_recent(new, date(2026, 12, 3)) and not reviews.is_recent(old, date(2026, 12, 3))
+    assert not reviews.is_recent({'publishTime': None}, date(2026, 12, 3))

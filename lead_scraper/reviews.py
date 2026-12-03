@@ -1,4 +1,8 @@
-"""Tenant reviews from Google Places for the sales-test leads (PLAN 5.1 step 8, KPI 9).
+"""Tenant reviews from Google Places (PLAN 5.1 step 8, KPI 9 tenant concerns, +5 Fit).
+
+Runs after the deep pass for every lead that can reach tier A/B (segment found), before scoring.
+Only recent complaints count: a review from the last REVIEW_MAX_AGE_YEARS that the classifier
+confirms is a tenant complaint about meter reading, heating/utility bills or the metering company.
 
 One Places API (New) Text Search per lead with a fixed field mask (Text Search Enterprise +
 Atmosphere SKU, because of places.reviews). The match is accepted only if postcode + street or the
@@ -28,7 +32,8 @@ FIELD_MASK = ('places.id,places.displayName,places.formattedAddress,places.websi
 PAGE_SIZE = 5                     # billing is per request; fewer results = less to verify
 PLACES_CACHE = core.CACHE / 'places'
 THEMES_CACHE = PLACES_CACHE / 'themes'
-THEMES = ('late_bill', 'estimated_reading', 'back_payment', 'missed_appointment', 'other')
+THEMES = ('late_bill', 'estimated_reading', 'back_payment', 'wrong_bill', 'missed_appointment', 'other')
+REVIEW_MAX_AGE_YEARS = 2          # older complaints are kept in the count but never scored
 PLATFORM_DOMAINS = ('facebook.com', 'instagram.com', 'google.com', 'business.site', 'jimdosite.com',
                     'wixsite.com', 'linkedin.com', 'xing.com')
 
@@ -36,7 +41,8 @@ PLATFORM_DOMAINS = ('facebook.com', 'instagram.com', 'google.com', 'business.sit
 # Lookbehinds drop common false friends (Erzähler, Einschätzung).
 KEYWORDS = re.compile(
     r'ables|abgelesen|ablesung|heizkosten|nebenkosten|betriebskosten|nachzahlung|(?<!er)zähler'
-    r'|messdienst|(?<!ein)schätzung|geschätzt|\bista\b|\btechem\b|\bbrunata|\bminol\b|\bkalo\b',
+    r'|messdienst|(?<!ein)schätzung|geschätzt|\bista\b|\btechem\b|\bbrunata|\bminol\b|\bkalo\b'
+    r'|abrechnung|warmwasserkosten|verbrauchs|heizkörper.?(ableser|messer)',
     re.I)
 
 
@@ -125,37 +131,42 @@ def excerpt(text: str, max_words: int = 40) -> str:
     return ('… ' if lo else '') + ' '.join(words[lo:lo + max_words]) + ' …'
 
 
-# ---------------------------------------------------------------- theme labelling (one nano call)
+# ---------------------------------------------------------------- complaint classifier (one call per lead)
 THEME_FMT = {'type': 'json_schema', 'name': 'review_themes', 'strict': True, 'schema': {
     'type': 'object', 'additionalProperties': False, 'required': ['reviews'],
     'properties': {'reviews': {'type': 'array', 'items': {
-        'type': 'object', 'additionalProperties': False, 'required': ['idx', 'metering', 'themes'],
+        'type': 'object', 'additionalProperties': False, 'required': ['idx', 'metering', 'complaint', 'themes'],
         'properties': {'idx': {'type': 'integer'}, 'metering': {'type': 'boolean'},
+                       'complaint': {'type': 'boolean'},
                        'themes': {'type': 'array', 'items': {'type': 'string', 'enum': list(THEMES)}}}}}}}}
 THEME_PROMPT = (
-    'Tenant reviews of a German property manager. For each review decide: metering = true only if '
-    'it is about meter reading, heating/utility cost bills (Heiz-/Nebenkostenabrechnung) or a '
-    'metering company. themes (only if metering): late_bill (bill late or missing), '
-    'estimated_reading (consumption estimated, no reading), back_payment (Nachzahlung), '
-    'missed_appointment (reading appointment missed/not announced), other. Return JSON.')
+    'Tenant or owner reviews of a German property manager. For each review decide: metering = true '
+    'only if it is about meter reading, heating/water/utility cost bills (Heiz-/Neben-/Betriebskosten'
+    'abrechnung) or a metering company (not about repairs, a broken heating, noise or staff in general). '
+    'complaint = true only if the reviewer is unhappy about that metering/billing topic (praise or a '
+    'neutral mention = false). themes (only if metering): late_bill (bill late or missing), '
+    'estimated_reading (consumption estimated, no reading), back_payment (high Nachzahlung), '
+    'wrong_bill (bill wrong or not understandable), missed_appointment (reading appointment missed or '
+    'not announced), other. Return JSON.')
+CLASSIFY_MODEL = core.EXTRACT_MODEL   # mini: nano mislabelled short texts in the name classifier
 
 
 def label_themes(db, lead_id: str, texts: list[str], client=None) -> list[dict]:
     """[{idx, metering, themes}] for the given review texts; cached by text digest."""
-    key = core.digest(core.jdump({'m': core.SMALL_MODEL, 'p': THEME_PROMPT, 't': texts}))[:32]
+    key = core.digest(core.jdump({'m': CLASSIFY_MODEL, 'p': THEME_PROMPT, 't': texts}))[:32]
     path = THEMES_CACHE / f'{key}.json'
     if path.exists():
         return json.loads(path.read_text())
     client = client or core.openai_client()
     body = '\n\n'.join(f'[{i}] {t[:1500]}' for i, t in enumerate(texts))
-    resp = client.responses.create(model=core.SMALL_MODEL, instructions=THEME_PROMPT, input=body,
+    resp = client.responses.create(model=CLASSIFY_MODEL, instructions=THEME_PROMPT, input=body,
                                    text={'format': THEME_FMT}, reasoning={'effort': 'low'},
                                    max_output_tokens=2000, store=False)
-    core.log_usage(db, 'reviews.themes', lead_id, core.SMALL_MODEL, getattr(resp, 'usage', None))
+    core.log_usage(db, 'reviews.themes', lead_id, CLASSIFY_MODEL, getattr(resp, 'usage', None))
     try:
         out = json.loads(resp.output_text)['reviews']
     except (json.JSONDecodeError, KeyError, TypeError):
-        out = [{'idx': i, 'metering': True, 'themes': ['other']} for i in range(len(texts))]
+        out = [{'idx': i, 'metering': False, 'complaint': False, 'themes': []} for i in range(len(texts))]  # unsure: never scores
     out = [o for o in out if isinstance(o.get('idx'), int) and 0 <= o['idx'] < len(texts)]
     THEMES_CACHE.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(out))
@@ -163,12 +174,23 @@ def label_themes(db, lead_id: str, texts: list[str], client=None) -> list[dict]:
 
 
 # ---------------------------------------------------------------- KPI 9 fact
-def store_fact(db, lead: dict, place: dict, reviews: list[dict], metering: list[tuple[dict, list[str]]]) -> dict:
-    """Write (or replace) the KPI 9 review fact. metering = [(review, themes)] confirmed metering."""
+def is_recent(r: dict, today=None) -> bool:
+    from datetime import date
+    today = today or date.today()
+    d = (r.get('publishTime') or '')[:10]
+    return bool(d) and d >= f'{today.year - REVIEW_MAX_AGE_YEARS:04d}-{today.month:02d}-{today.day:02d}'
+
+
+def store_fact(db, lead: dict, place: dict, reviews: list[dict], complaints: list[tuple[dict, list[str]]],
+               today=None) -> dict:
+    """Write (or replace) the KPI 9 review fact. complaints = [(review, themes)] confirmed metering
+    complaints; only recent ones count as metering_reviews (scored), older ones are counted apart."""
+    older = [x for x in complaints if not is_recent(x[0], today)]
+    metering = [x for x in complaints if is_recent(x[0], today)]
     themes = sorted({t for _, ts in metering for t in ts})
     dates = sorted((r.get('publishTime') or '')[:10] for r, _ in metering if r.get('publishTime'))
     value = {'reviews_read': len(reviews), 'metering_reviews': len(metering), 'themes': themes,
-             'latest': dates[-1] if dates else None}
+             'latest': dates[-1] if dates else None, 'older_complaints': len(older)}
     quote = ev_date = None
     if metering:
         latest = max(metering, key=lambda x: x[0].get('publishTime') or '')[0]
@@ -178,7 +200,8 @@ def store_fact(db, lead: dict, place: dict, reviews: list[dict], metering: list[
         status = 'found'
     else:
         status = 'not_published'
-        reason = 'no metering-related review' if reviews else 'Google place has no reviews'
+        reason = (f'only older metering complaints ({len(older)})' if older else
+                  'no metering complaint in reviews' if reviews else 'Google place has no reviews')
     reason += f"; place rating {place.get('rating')} ({place.get('userRatingCount') or 0} ratings)"
     fid = core.ident(lead['id'], 9, 'review')
     db.execute('INSERT OR REPLACE INTO facts(id,lead_id,kpi,value_json,status,page_id,url,block_id,quote,'
@@ -284,7 +307,7 @@ def fetch_reviews(db, leads, max_requests: int, *, dry_run: bool = False, sessio
             labels = {o['idx']: o for o in label_themes(db, ld['id'], [review_text(r) for r in cand], client)}
             for i, r in enumerate(cand):
                 o = labels.get(i)
-                if o and o.get('metering'):
+                if o and o.get('metering') and o.get('complaint'):
                     ts = [t for t in o.get('themes') or [] if t in THEMES] or ['other']
                     confirmed.append((r, ts))
         res = store_fact(db, ld, place, reviews, confirmed)
