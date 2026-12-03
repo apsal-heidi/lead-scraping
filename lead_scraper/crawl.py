@@ -1842,21 +1842,30 @@ TOPIC_RULES: list[tuple[int, str, re.Pattern]] = [   # (points, page kind, folde
     (2, 'services', re.compile(r'\b(wohnungsbestand|bestand|referenz\w*|verwaltungsobjekt\w*|'
                                r'zinshaus\w*|weg verwaltung|mietverwaltung|arbeitsbereiche|selbstverwaltung)\b')),
     (1, 'news', re.compile(r'\b(aktuelles|news|neuigkeiten|nachricht\w*|presse)\b')),
+    # pages Google rarely surfaces for small firms but that state KPIs: about (members, association,
+    # billing team), privacy policy (named processors: Messdienst, ERP vendor), Impressum
+    # (cooperatives name their auditing association, e.g. VNW)
+    (3, 'about', re.compile(r'\b(ueber uns|uber uns|wir ueber uns|unternehmen|portrait|portraet|'
+                            r'wer wir sind|geschichte|genossenschaft)\b')),
+    (3, 'privacy', re.compile(r'\b(datenschutz\w*)\b')),
+    (2, 'impressum', re.compile(r'\b(impressum)\b')),
 ]
+PRIVACY_RE = re.compile(r'\bdatenschutz(erklaerung|hinweise|information\w*)?\b')
 JOB_DETAIL_RE = re.compile(r'\b(abrechnung\w*|buchhalt\w*|rechnungswesen|objektbetreu\w*|verwalt\w*|'
                            r'sachbearbeit\w*|immobilienkauf\w*|bestandsbetreu\w*|kundenbetreu\w*|'
                            r'hausbewirtschaft\w*|wohnanlagenmanag\w*|immobilienmanag\w*)\b')
 TOPIC_SKIP_RE = re.compile(r'\b(expose\w*|immobilienangebote|immobiliensuche|kaufen|bewerbung\w*|'
                            r'initiativbewerbung|praktik\w*|ausbildung\w*|azubi\w*|duales studium|benefits|'
                            r'weiterbildung|muster\w*|bedienungsanleitung|bedienung|'
-                           r'login|datenschutz\w*|impressum|agb|tag|tags|category|kategorie|author|page \d+|'
+                           r'login|agb|tag|tags|category|kategorie|author|page \d+|'
                            r'feed|kommentar\w*)\b')
 PAGINATION_RE = re.compile(r'(^|&)(start|page|p|seite|offset|paged)=\d+', re.I)
-KIND_CAP = {'job': 3, 'pdf': 3, 'tenant': 4, 'services': 2, 'news': 2}   # pages per kind and lead
+KIND_CAP = {'job': 3, 'pdf': 3, 'tenant': 4, 'services': 2, 'news': 2,   # pages per kind and lead
+            'about': 1, 'privacy': 1, 'impressum': 1}
 SITEMAP_PATHS = ('/sitemap.xml', '/sitemap_index.xml', '/wp-sitemap.xml')
 MAX_SITEMAPS = 6
 MAX_SITEMAP_URLS = 3000
-TOPIC_BUDGET = 8
+TOPIC_BUDGET = 10
 LOC_RE = re.compile(rb'<loc>\s*(?:<!\[CDATA\[)?\s*([^<\]\s]+)\s*(?:\]\]>)?\s*</loc>', re.I)
 
 
@@ -1867,6 +1876,8 @@ def topic_score(url: str, text: str = '', today_year: int | None = None) -> tupl
     if FILE_SKIP_RE.search(path):
         return 0, ''
     hay = f'{_fold(" ".join(_fold(text).split()[:12]))} || {_fold(path)} {_fold(unquote(s.query))}'
+    if PRIVACY_RE.search(_fold(path)) and not is_pdf_url(url) and not PAGINATION_RE.search(s.query or ''):
+        return 3, 'privacy'                              # link classifier skips privacy pages; we want one
     if TOPIC_SKIP_RE.search(hay) or classify_link(url, text) == 'skip' or PAGINATION_RE.search(s.query or ''):
         return 0, ''
     d = url_date(url, today_year)

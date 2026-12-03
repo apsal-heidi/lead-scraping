@@ -34,13 +34,14 @@ SERPER_CACHE = core.CACHE / 'serper'
 RECORD_CACHE = core.CACHE / 'search' / 'serper'
 RESULTS_PER_QUERY = 10
 MODEL = core.SEARCH_MODEL
-VERSION = 2                       # bump when the query plan changes (new record-cache keys)
+VERSION = 3                       # bump when the query plan changes (new record-cache keys)
 # model-written queries per step (round 1); template queries come on top (each query = 1 credit)
 MAX_QUERIES = {'search.gap': 6, 'search.find_website': 2, 'search.linkedin': 2, 'search.discovery': 2}
 REFINE_QUERIES = {'search.gap': 4, 'search.linkedin': 2}    # round 2, written after seeing round 1
 MAX_SITE_QUERIES = 2              # model-written site:<company domain> queries kept per round
 MAX_RESULTS_SHOWN = 90            # results passed to the selector
 WRITER_EFFORT = os.environ.get('LS_SERPER_EFFORT', 'medium')    # query writer + refine round
+WRITER_MODEL = os.environ.get('LS_SERPER_WRITER_MODEL', MODEL)  # e.g. gpt-5.4-nano; selector stays MODEL
 
 QUERY_FMT = {'type': 'json_schema', 'name': 'search_queries', 'strict': True, 'schema': {
     'type': 'object', 'additionalProperties': False, 'required': ['queries'],
@@ -77,6 +78,12 @@ QUERY_INSTRUCTIONS = (
     'Bundesanzeiger, tenders.\n'
     '- Use the vocabulary given per KPI; write the queries for the most important KPIs first.\n'
     '- Do not repeat queries that already ran.\n'
+    'Examples for "Muster Hausverwaltung GmbH", muster-hv.de, Hamburg:\n'
+    '  GOOD: "Muster Hausverwaltung" Heizkostenabrechnung | "Muster Hausverwaltung" Stellenanzeige '
+    'Buchhaltung | site:muster-hv.de Ablesung | "Muster Hausverwaltung" Hamburg Wohnungen | '
+    '"Muster Hausverwaltung" Domus OR Wodis OR "iX-Haus" | stepstone "Muster Hausverwaltung"\n'
+    '  BAD (too many words, finds nothing): site:muster-hv.de "Muster Hausverwaltung GmbH" '
+    'Ablesetermin Ableser PDF Heizkostenabrechnung\n'
     'Return JSON only.')
 
 REFINE_INSTRUCTIONS = QUERY_INSTRUCTIONS + (
@@ -117,9 +124,14 @@ def template_queries(step: str, meta: dict | None) -> list[str]:
         n, d, city = short_name(lead.get('name')), core.domain(lead.get('website')), lead.get('city') or ''
         q = []
         if d:
+            q.append(f'site:{d}')                                   # Google's top pages of the site
             q.append(f'site:{d} filetype:pdf')
             if miss & {5, 6, 7, 8}:
                 q.append(f'site:{d} Heizkosten OR Ablesung OR Zähler')
+            if 8 in miss:
+                q.append(f'site:{d} Betriebskosten OR Nebenkosten OR Abrechnung')
+            if miss & {8, 11, 4}:
+                q.append(f'site:{d} Stellenangebot OR Karriere OR Stellenausschreibung')
             if miss & {3, 4}:
                 q.append(f'site:{d} Ansprechpartner OR Objektbetreuer OR Team')
         if miss & {5, 6, 7}:
@@ -132,7 +144,7 @@ def template_queries(step: str, meta: dict | None) -> list[str]:
         if 1 in miss:
             q.append(f'"{n}" Wohnungen {city}'.strip())
         if 10 in miss:
-            q.append(f'"{n}" Mitglied OR Mitgliedsunternehmen')
+            q.append(f'"{n}" VNW OR VDIV OR BVI OR "Haus & Grund"')
         return q
     if step == 'search.linkedin':
         p, c = meta.get('person') or '', short_name(meta.get('company'))
@@ -182,11 +194,11 @@ def write_queries(db, step: str, lead_id: str | None, prompt: str, n: int, clien
                   meta: dict | None = None, done: list[str] = ()) -> list[str]:
     ran = '\n'.join(f'- {q}' for q in done) or '(none)'
     resp = client.responses.create(
-        model=MODEL, instructions=QUERY_INSTRUCTIONS,
+        model=WRITER_MODEL, instructions=QUERY_INSTRUCTIONS,
         input=f'Write at most {n} Google queries for this task.\n\n{_context(step, meta)}'
               f'ALREADY RUNNING:\n{ran}\n\nTASK:\n{prompt}',
         text={'format': QUERY_FMT}, reasoning={'effort': WRITER_EFFORT}, max_output_tokens=4000, store=False)
-    _usage(db, f'{step}.queries', lead_id, resp)
+    _usage(db, f'{step}.queries', lead_id, resp, WRITER_MODEL)
     qs = [q for q in _parse_queries(resp) if q not in done]
     return _cap_site_queries(qs)[:n]
 
@@ -199,11 +211,11 @@ def refine_queries(db, step: str, lead_id: str | None, prompt: str, n: int, clie
         lines.append(f'- {r["q"]}  -> {r["n"]} results')
         lines += [f'    {t}' for t in r['top'][:3]]
     resp = client.responses.create(
-        model=MODEL, instructions=REFINE_INSTRUCTIONS,
+        model=WRITER_MODEL, instructions=REFINE_INSTRUCTIONS,
         input=f'Write at most {n} NEW Google queries.\n\n{_context(step, meta)}'
               f'QUERIES THAT RAN:\n' + '\n'.join(lines) + f'\n\nTASK:\n{prompt}',
         text={'format': QUERY_FMT}, reasoning={'effort': WRITER_EFFORT}, max_output_tokens=4000, store=False)
-    _usage(db, f'{step}.refine', lead_id, resp)
+    _usage(db, f'{step}.refine', lead_id, resp, WRITER_MODEL)
     done = {r['q'] for r in runs}
     return _cap_site_queries([q for q in _parse_queries(resp) if q not in done])[:n]
 
@@ -265,7 +277,7 @@ def run_search_serper(db, step: str, lead_id: str | None, prompt: str, fmt: dict
     and LinkedIn steps a refine round in which the writer sees round 1's results and writes queries
     for what is still missing. One selector call over all results."""
     from .search import clean_url
-    path = RECORD_CACHE / f'{_key(VERSION, MODEL, WRITER_EFFORT, prompt, fmt, meta, MAX_QUERIES.get(step, 3), REFINE_QUERIES.get(step, 0), QUERY_INSTRUCTIONS, REFINE_INSTRUCTIONS, SELECT_INSTRUCTIONS)}.json'
+    path = RECORD_CACHE / f'{_key(VERSION, MODEL, WRITER_MODEL, WRITER_EFFORT, prompt, fmt, meta, MAX_QUERIES.get(step, 3), REFINE_QUERIES.get(step, 0), QUERY_INSTRUCTIONS, REFINE_INSTRUCTIONS, SELECT_INSTRUCTIONS)}.json'
     if path.exists() and not refresh:
         rec = json.loads(path.read_text())
         rec['cached'] = True

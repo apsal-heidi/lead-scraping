@@ -579,9 +579,10 @@ def test_topic_score_picks_kpi_pages():
     assert sc('https://x.de/referenzen')[1] == 'services'
     assert sc('https://x.de/aktuelles/2019/ablesung/') == (0, '')          # older than 2 years
     assert sc('https://x.de/immobilienangebote/expose-123') == (0, '')
-    assert sc('https://x.de/datenschutz') == (0, '')
+    assert sc('https://x.de/datenschutz') == (3, 'privacy')               # names processors (Messdienst, ERP)
+    assert sc('https://x.de/datenschutz.pdf') == (0, '')
     assert sc('https://x.de/bild.jpg') == (0, '')
-    assert sc('https://x.de/ueber-uns')[0] < 2                             # first crawl covers it
+    assert sc('https://x.de/ueber-uns') == (3, 'about')                   # skipped later if already fetched
 
 
 # ------------------------------------------------------------------ headless-browser fallback (fake renderer)
