@@ -350,6 +350,14 @@ def clear_failures(db, lead_ids, step: str) -> None:
             db.commit()
 
 
+MAX_ATTEMPTS = 3      # a lead failing this often is skipped by normal runs; --retry-failed still takes it (7 Dec 2026)
+
+
+def gave_up_ids(db, step: str) -> set[str]:
+    return {r['lead_id'] for r in rows(db, 'SELECT lead_id FROM lead_failures WHERE step=? AND attempts>=?',
+                                       (step, MAX_ATTEMPTS))}
+
+
 def failed_ids(db, step: str) -> set[str]:
     return {r['lead_id'] for r in rows(db, 'SELECT lead_id FROM lead_failures WHERE step=?', (step,))}
 

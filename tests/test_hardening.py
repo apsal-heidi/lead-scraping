@@ -290,3 +290,79 @@ def test_qualify_failure_recorded_lead_stays_not_started_and_retried(deep_db, mo
     assert core.rows(deep_db, "SELECT research_status FROM leads WHERE id='L1'")[0]['research_status'] == 'not_started'
     pipeline.step_qualify(deep_db, 'b1', workers=2, retry_failed=True)
     assert calls[1] == ['L1'] and core.failed_ids(deep_db, 'qualify') == set()
+
+
+# ------------------------------------------------------------------ attempt cap, overture wiring, overflow (7 Dec 2026)
+def test_gave_up_ids_threshold(deep_db):
+    for _ in range(core.MAX_ATTEMPTS):
+        core.record_failure(deep_db, 'L1', 'deep', 'x')
+    core.record_failure(deep_db, 'L2', 'deep', 'x')
+    assert core.gave_up_ids(deep_db, 'deep') == {'L1'} and core.gave_up_ids(deep_db, 'qualify') == set()
+
+
+def test_deep_skips_gave_up_unless_retry_failed(deep_db, monkeypatch):
+    for _ in range(core.MAX_ATTEMPTS):
+        core.record_failure(deep_db, 'L1', 'deep', 'x')
+    seen = []
+    monkeypatch.setattr(pipeline, 'deep_lead', lambda l: seen.append(l['id']) or {'id': l['id']})
+    r = pipeline.step_deep(deep_db, 'b1', workers=2, limit=3)
+    assert 'L1' not in seen and len(seen) == 3 and r['gave_up'] == 1       # limit counts only runnable leads
+    seen.clear()
+    r = pipeline.step_deep(deep_db, 'b1', workers=2, retry_failed=True)
+    assert seen == ['L1'] and r['gave_up'] == 0
+
+
+def _qualify_stubs(deep_db, monkeypatch):
+    from lead_scraper import broker, context, crawl
+    deep_db.execute("UPDATE leads SET research_status='not_started'")
+    for i in range(3):
+        deep_db.execute("INSERT INTO pages(id, lead_id, url) VALUES(?,?,?)", (f'P{i}', f'L{i}', f'https://x.de/{i}'))
+    deep_db.commit()
+    monkeypatch.setattr(crawl, 'crawl_many', lambda db, leads, workers=1: [])
+    monkeypatch.setattr(context, 'run', lambda db, ids: {})
+    monkeypatch.setattr(context, 'overture_offices', lambda db, ids: {'cities': len(ids)})
+    monkeypatch.setattr(broker, 'run', lambda db, ids: {})
+    seen = []
+    monkeypatch.setattr(extract, 'extract_many',
+                        lambda db, ids, workers=1, guard=None, **kw: seen.append(sorted(ids)) or [{'lead_id': i} for i in ids])
+    return seen
+
+
+def test_qualify_skips_gave_up_and_wires_overture(deep_db, monkeypatch):
+    seen = _qualify_stubs(deep_db, monkeypatch)
+    for _ in range(core.MAX_ATTEMPTS):
+        core.record_failure(deep_db, 'L1', 'qualify', 'bad json')
+    r = pipeline.step_qualify(deep_db, 'b1', workers=2)
+    assert seen == [['L0', 'L2']] and r['gave_up'] == 1 and r['overture_offices'] == {'cities': 2}
+    r = pipeline.step_qualify(deep_db, 'b1', workers=2, retry_failed=True)
+    assert seen[1] == ['L1'] and r['gave_up'] == 0
+
+
+def test_step_context_includes_overture(deep_db, monkeypatch):
+    from lead_scraper import context
+    monkeypatch.setattr(context, 'run', lambda db, ids: {'leads': len(ids)})
+    monkeypatch.setattr(context, 'overture_offices', lambda db, ids: {'skipped': 'no extract'})
+    r = pipeline.step_context(deep_db, 'b1')
+    assert r['leads'] == 6 and r['overture_offices'] == {'skipped': 'no extract'}
+
+
+def test_extract_many_overflow_falls_back_to_extract_lead(tmp_path):
+    from test_extract import FakeClient, seed, TODAY as T, NO_WEBSITE
+    from types import SimpleNamespace
+    db = core.connect(tmp_path / 'o.sqlite')
+    seed(db, 'L1')
+    budgets = []
+
+    class Over(FakeClient):
+        def create(self, **body):
+            budgets.append(body['max_output_tokens'])
+            if len(budgets) == 1:
+                return SimpleNamespace(output_text='', status='incomplete',
+                                       incomplete_details=SimpleNamespace(reason='max_output_tokens'),
+                                       usage=SimpleNamespace(input_tokens=1, output_tokens=1))
+            return super().create(**body)
+    g = core.Guard(max_fail_pct=1, min_leads=1)
+    c = Over({'facts': [], 'contacts': [], 'website_check': NO_WEBSITE})
+    res = extract.extract_many(db, ['L1'], workers=1, client=c, today=T, guard=g)
+    assert not res[0].get('error') and g.reason is None
+    assert budgets == [extract.MAX_OUTPUT_TOKENS, 2 * extract.MAX_OUTPUT_TOKENS]   # no repeat of the failing call

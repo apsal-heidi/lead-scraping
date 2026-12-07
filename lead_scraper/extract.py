@@ -415,13 +415,17 @@ def _no_pages(db, prep: Prepared) -> dict:
 
 # ------------------------------------------------------------------ public API
 def extract_lead(db, lead_id: str, page_ids=None, pass_: str = 'qualify', client=None,
-                 today: date | None = None) -> dict:
+                 today: date | None = None, overflowed: bool = False) -> dict:
+    """overflowed: the caller already got max_output_tokens for this exact request (extract_many), so
+    go straight to the split / double-budget path instead of repeating the failing call."""
     prep = prepare(db, lead_id, page_ids, pass_, today)
     if not prep.page_ids:
         return _no_pages(db, prep)
     client = client or core.openai_client()
     body = request_body(prep)
     try:
+        if overflowed:
+            raise ExtractError('max_output_tokens')
         output, usage = call_model(client, body)
     except ExtractError as e:
         if 'max_output_tokens' not in str(e):
@@ -487,13 +491,17 @@ def _guarded_call(client, body, guard):
         raise Skipped(guard.reason)
     try:
         out = call_model(client, body)
-    except Exception:
-        if guard is not None:
+    except Exception as e:
+        if guard is not None and not _overflow(e):     # an overflow is retried by extract_many: counted there
             guard.record(False)
         raise
     if guard is not None:
         guard.record(True)
     return out
+
+
+def _overflow(e: Exception) -> bool:
+    return isinstance(e, ExtractError) and 'max_output_tokens' in str(e)
 
 
 def extract_many(db, lead_ids, workers: int = 4, pass_: str = 'qualify', client=None,
@@ -524,6 +532,19 @@ def extract_many(db, lead_ids, workers: int = 4, pass_: str = 'qualify', client=
                 results.append({'lead_id': p.lead_id, 'skipped': str(e)})
                 continue
             except Exception as e:                      # one lead's failure never stops the batch
+                if _overflow(e):
+                    # answer too long for one call: one lead = one call here, so hand it to extract_lead's
+                    # split / double-budget path (7 Dec 2026); runs on this thread (DB writes)
+                    try:
+                        results.append(extract_lead(db, p.lead_id, pass_=pass_, client=client, today=today,
+                                                    overflowed=True))
+                        ok = True
+                    except Exception as e2:
+                        results.append({'lead_id': p.lead_id, 'error': f'{type(e2).__name__}: {e2}'[:300]})
+                        ok = False
+                    if guard is not None:
+                        guard.record(ok)
+                    continue
                 results.append({'lead_id': p.lead_id, 'error': f'{type(e).__name__}: {e}'[:300]})
                 continue
             log_usage(db, f'extract_{pass_}', p.lead_id, EXTRACT_MODEL, usage)

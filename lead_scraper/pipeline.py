@@ -35,7 +35,7 @@ SEARCH_KPIS = (5, 7, 8, 11, 4, 6, 1, 2, 10, 3)
 SAMPLE = None   # set from --sample in main()
 
 
-def _leads(db, batch, status=None, limit=None, with_website=None):
+def _leads(db, batch, status=None, limit=None, with_website=None, skip=None):
     sql = 'SELECT * FROM leads WHERE excluded IS NULL AND batch=?'
     args = [batch]
     if SAMPLE:      # one tag or several, comma-separated (export across samples)
@@ -50,6 +50,8 @@ def _leads(db, batch, status=None, limit=None, with_website=None):
     elif with_website is False:
         sql += " AND (website IS NULL OR website='')"
     sql += ' ORDER BY id'
+    if skip:                # leads that gave up (core.MAX_ATTEMPTS) go before the limit is applied
+        return [l for l in core.rows(db, sql, args) if l['id'] not in skip][:int(limit) if limit else None]
     if limit:
         sql += f' LIMIT {int(limit)}'
     return core.rows(db, sql, args)
@@ -194,7 +196,10 @@ def step_qualify(db, batch, limit=None, workers=8, only=None, guard=None, retry_
     if retry_failed:
         only = core.failed_ids(db, 'qualify') if only is None else only & core.failed_ids(db, 'qualify')
     held: set[str] = set()      # failed or not started because of the guard: nothing more happens to them
-    todo = [l for l in _leads(db, batch, status='not_started', limit=limit) if only is None or l['id'] in only]
+    gave = set() if retry_failed else core.gave_up_ids(db, 'qualify')
+    gave_up = len(gave & {l['id'] for l in _leads(db, batch, status='not_started')})
+    todo = [l for l in _leads(db, batch, status='not_started', limit=limit, skip=gave)
+            if only is None or l['id'] in only]
 
     def find_site(lead):
         results = search.find_website(db, lead)
@@ -207,7 +212,7 @@ def step_qualify(db, batch, limit=None, workers=8, only=None, guard=None, retry_
     # step 1: find a website for leads without one
     for lead in [l for l in todo if not l['website']]:
         _attempt(db, lead, 'qualify', lambda lead=lead: find_site(lead), guard, held)
-    todo = [l for l in _leads(db, batch, status='not_started', limit=limit)
+    todo = [l for l in _leads(db, batch, status='not_started', limit=limit, skip=gave)
             if (only is None or l['id'] in only) and l['id'] not in held]
     # step 2: crawl own sites
     reports = crawl.crawl_many(db, [l for l in todo if l['website']], workers=workers)
@@ -247,6 +252,7 @@ def step_qualify(db, batch, limit=None, workers=8, only=None, guard=None, retry_
     # step 6c: code-only context signals (digital, offices, ownership; no API cost)
     from lead_scraper import broker, context
     ctx = context.run(db, ids)
+    ov = context.overture_offices(db, ids)      # KPI 13 from the Germany extract; skips if it is missing
     # step 6b: broker relation; a sister management firm named on the page becomes a new lead
     brokers = [l['id'] for l in todo if l['id'] not in held
                and core.rows(db, 'SELECT broker FROM leads WHERE id=?', (l['id'],))[0]['broker']]
@@ -259,7 +265,8 @@ def step_qualify(db, batch, limit=None, workers=8, only=None, guard=None, retry_
     core.clear_failures(db, none, 'qualify')
     db.commit()
     out = {'qualify_candidates': len(todo), 'extracted': len(ids), 'dead_sites': len(dead),
-           'dead_site_replaced': replaced, 'no_pages': len(none), 'context': ctx, 'brokers': brk,
+           'dead_site_replaced': replaced, 'no_pages': len(none), 'context': ctx, 'overture_offices': ov, 'brokers': brk,
+           'gave_up': gave_up,
            'failed': len(core.failed_ids(db, 'qualify') & {l['id'] for l in todo})}
     if guard is not None:
         out['guard'] = guard.report()
@@ -395,7 +402,9 @@ def step_deep(db, batch, limit=None, workers=8, guard=None, retry_failed=False):
     """Deep pass (PLAN 5.1 step 7) for qualified, non-excluded leads, in batch order. Errors are recorded
     in lead_failures (lead stays qualify_done, retried next run; retry_failed = only those)."""
     from concurrent.futures import ThreadPoolExecutor
-    todo = _leads(db, batch, status='qualify_done', limit=None if retry_failed else limit)
+    gave = set() if retry_failed else core.gave_up_ids(db, 'deep')
+    gave_up = len(gave & {l['id'] for l in _leads(db, batch, status='qualify_done')})
+    todo = _leads(db, batch, status='qualify_done', limit=None if retry_failed else limit, skip=gave)
     if retry_failed:
         failed = core.failed_ids(db, 'deep')
         todo = [l for l in todo if l['id'] in failed][:limit or None]
@@ -406,7 +415,7 @@ def step_deep(db, batch, limit=None, workers=8, guard=None, retry_failed=False):
         core.record_failure(db, r['id'], 'deep', r['error'])
     core.clear_failures(db, [r['id'] for r in res if 'error' not in r and 'skipped' not in r], 'deep')
     done = [r for r in res if 'error' not in r and 'skipped' not in r]
-    out = {'deep_done': len(done), 'failed': len(errors), 'errors': errors[:10],
+    out = {'deep_done': len(done), 'failed': len(errors), 'gave_up': gave_up, 'errors': errors[:10],
            'with_topic_pages': sum(1 for r in res if r.get('topic_pages')),
            'with_new_pages': sum(1 for r in res if r.get('new_pages'))}
     if guard is not None:
@@ -457,7 +466,9 @@ def step_context(db, batch):
     ids = [r['id'] for r in core.rows(db, "SELECT id FROM leads WHERE batch=? AND research_status != 'not_started' "
                                           "AND excluded IS NULL" + (' AND sample=?' if SAMPLE else ''),
                                       (batch, SAMPLE) if SAMPLE else (batch,))]
-    return context.run(db, ids)
+    out = context.run(db, ids)
+    out['overture_offices'] = context.overture_offices(db, ids)
+    return out
 
 
 def step_score(db, batch):
