@@ -60,9 +60,10 @@ PARENT_PAGES = ('impressum', 'about', 'home', 'kontakt')
 DIGITAL = {
     'tool': re.compile(
         r'casavi|facilioo|allthings|(?:eigentümer|mieter|kunden|online|service)-?portal\w*|'
-        r'(?:mieter|eigentümer|kunden)-?app\b|\bapp\b.{0,30}(?:mieter|eigentümer|vermieter)', re.I),
+        r'(?:mieter|eigentümer|kunden)-?apps?\b|\bapps?\b.{0,30}(?:mieter|eigentümer|vermieter|hausverwaltung)|'
+        r'mobile (?:hausverwaltung|verwaltung)', re.I),
     'process': re.compile(
-        r'(?:online|digitale|virtuelle|hybride)[\s-]*(?:eigentümer)?versammlung\w*|'
+        r'(?:online|digitale|virtuelle|hybride?)[\s-]*(?:eigentümer)?versammlung\w*|'
         r'digitale (?:rechnungs|beleg)\w*|papierlos\w*|\be-rechnung\w*|digitale (?:akte|verwaltung|kommunikation)\w*|'
         r'elektronische (?:akte|belegprüfung)|online-?abstimmung\w*|digitale[nr]? (?:schaden|mängel)\w*meldung', re.I),
     'wording': re.compile(r'digitalisier\w*|innovati\w*|\bdigital(?:e[nrs]?)?\b|proptech|zukunftsorientiert\w*', re.I),

@@ -73,3 +73,10 @@ def test_run_lead_replaces_and_forces_tier_c(tmp_path):
     context.run_lead(db, 'L1')                                              # idempotent
     assert db.execute("SELECT count(*) FROM facts WHERE pass='context'").fetchone()[0] == 2
     assert score.analyse(db, 'L1')['forced_c'] == 'vc_pe_owned'
+
+
+def test_digital_apps_and_hybrid_meeting():
+    # 7 Dec 2026, M4b: an app named for the management and a 'Hybridversammlung' were missed
+    assert context.DIGITAL['tool'].search('Die Immo42 Apps - die mobile Hausverwaltung.')
+    assert context.DIGITAL['process'].search('Moderation von Eigentümerversammlungen – auf Wunsch auch als Hybridversammlung')
+    assert not context.DIGITAL['tool'].search('Wir sind ein engagiertes Team aus Architekten')

@@ -21,3 +21,11 @@ decisions later. Each entry: decision, why, how to undo.
    managers. Sample drawn after Qualify, so leads Qualify excluded (not a manager) are not picked.
 7. **Sheet = all 250 sample leads, best first** (tier, then Fit, Access), plus the full view of every
    qualified lead of the 4 cities.
+8. **Smoke run passed** (10 leads per city: 0 failures, $1.25, ~$0.031 per lead incl. website
+   search). Leads without pages were dead sites or robots.txt `Disallow: /` (respected), not crawler bugs.
+9. **Full Qualify per city in PLAN order** (Köln, Düsseldorf, Hilden, Langenfeld) with budget caps
+   $55 / $50 / $8 / $8 and a 5% failure stop after 50 leads. Estimate before the run: $74 (dry run).
+10. **User change (7 Dec 2026): Qualify capped at 500 leads per large city, run in batches of 100.**
+    Köln paused after its website searches ($22, cached, not lost); Düsseldorf 500 first, then Köln 500,
+    then all of Hilden (80) and Langenfeld (64). The first 500 by lead id (effectively random), not by
+    Fit. The 250 Deep sample is drawn from these ~1,150 qualified leads.
