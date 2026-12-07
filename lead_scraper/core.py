@@ -64,6 +64,9 @@ CREATE TABLE IF NOT EXISTS leads (
   name_label TEXT,                 -- name classifier (PLAN 4.4)
   sample TEXT,                     -- research sample tag (e.g. pilot1); NULL = whole batch
   crm_match TEXT,                  -- JSON {monday_id, rule, status} if sales already has it (PLAN 9)
+  broker TEXT,                     -- NULL | how the broker flag was set: name | name_classifier | website (PLAN 4.3)
+  broker_relation TEXT,            -- broker_pm_arm | broker_sister_pm | broker_only (PLAN 5.1 step 6b)
+  broker_link TEXT,                -- JSON: linked lead (sister firm or broker) + evidence
   raw_json TEXT,
   updated_at TEXT
 );
@@ -194,7 +197,8 @@ def connect(path: Path | str = DB_PATH) -> sqlite3.Connection:
     if 'linkedin' not in ccols:                    # profile URL, '' = searched, not found (PLAN 5.1 step 8b)
         db.execute('ALTER TABLE contacts ADD COLUMN linkedin TEXT')
     lcols = {r[1] for r in db.execute('PRAGMA table_info(leads)')}
-    for col in ('name_label', 'sample', 'crm_match'):          # name classifier label (4.4); research sample tag
+    # name classifier label (4.4); research sample tag; broker flag source and relation (5.1 step 6b)
+    for col in ('name_label', 'sample', 'crm_match', 'broker', 'broker_relation', 'broker_link'):
         if col not in lcols:
             db.execute(f'ALTER TABLE leads ADD COLUMN {col} TEXT')
     db.commit()

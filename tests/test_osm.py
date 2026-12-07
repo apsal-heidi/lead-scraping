@@ -106,9 +106,9 @@ def test_process_merges_and_inserts(tmp_path):
     db = core.connect(tmp_path / 't.sqlite')
     d.process(db, overture(), HH, batch='hamburg')
     rep = osm.process(db, canned(), HH, 'hamburg')
-    # 6 in city: 2 merged into Overture, 2 new (way/3, node/4), 2 rule-excluded (broker, metering)
+    # 6 in city: 2 merged into Overture, 2 new (way/3, node/4), 1 broker (kept, flagged), 1 rule-excluded (metering)
     assert rep['fetched'] == 10 and rep['inserted'] == 6
-    assert rep['merged'] == 2 and rep['excluded'] == 2 and rep['new_leads'] == 2
+    assert rep['merged'] == 2 and rep['excluded'] == 1 and rep['new_leads'] == 3
     rows = {r['id']: r for r in core.rows(db, 'SELECT * FROM leads')}
     o1, o2 = core.ident('overture', 'o1'), core.ident('overture', 'o2')
     assert rows[core.ident('osm', 'node/1')]['excluded'] == f'duplicate of {o1}'      # domain
@@ -121,12 +121,13 @@ def test_process_merges_and_inserts(tmp_path):
     assert rep['kept_rows_enriched'] == 2
     new = rows[core.ident('osm', 'way/3')]
     assert new['excluded'] is None and new['cluster_id'] == new['id'] and new['source'] == 'osm'
-    assert rows[core.ident('osm', 'node/7')]['excluded'] == 'broker'
+    assert rows[core.ident('osm', 'node/7')]['excluded'] is None
+    assert rows[core.ident('osm', 'node/7')]['broker'] == 'name'
     assert rows[core.ident('osm', 'node/10')]['excluded'] == 'metering_competitor'
 
     # rerun: idempotent, no new rows, source_ids not doubled
     rep2 = osm.process(db, canned(), HH, 'hamburg')
-    assert rep2['inserted'] == 0 and rep2['merged'] == 2 and rep2['new_leads'] == 2
+    assert rep2['inserted'] == 0 and rep2['merged'] == 2 and rep2['new_leads'] == 3
     assert core.rows(db, 'SELECT COUNT(*) n FROM leads')[0]['n'] == 8
     o1row = core.rows(db, 'SELECT source_ids FROM leads WHERE id=?', (o1,))[0]
     assert len(json.loads(o1row['source_ids'])) == 2
@@ -198,7 +199,7 @@ def test_run_uses_cache_and_logs(tmp_path):
     db = core.connect(tmp_path / 't.sqlite')
     rep = osm.run(db, 'hamburg', cache_dir=tmp_path)
     assert {'fetched', 'new_leads', 'merged', 'excluded'} <= set(rep)
-    assert rep['fetched'] == 10 and rep['new_leads'] == 4 and rep['merged'] == 0
+    assert rep['fetched'] == 10 and rep['new_leads'] == 5 and rep['merged'] == 0   # incl. the flagged broker
     assert core.rows(db, "SELECT step FROM runs")[0]['step'] == 'osm'
 
 

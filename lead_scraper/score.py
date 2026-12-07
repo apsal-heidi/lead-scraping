@@ -444,9 +444,22 @@ def _gaps(an: dict) -> None:
     an['research_gaps'] = ('Fragen: ' + ', '.join(gaps)) if gaps else ''
 
 
+def forced_c(an: dict) -> str | None:
+    """Reason a lead is always tier C (PLAN 2.4, 7 Dec 2026): brokers, and leads owned by a
+    VC- or private-equity-funded acquirer (they buy metering by tender)."""
+    if an['lead'].get('broker'):
+        return 'broker'
+    if any(f['v'].get('ownership') == 'vc_pe_owned' for f in an['valid'].get(14, [])):
+        return 'vc_pe_owned'
+    return None
+
+
 def _tier(an: dict) -> None:
     seg = bool(an['segments'])
-    if seg and (an['meter_in_person'] or an['contract_hot']):
+    an['forced_c'] = forced_c(an)
+    if an['forced_c']:
+        an['tier'] = 'C'
+    elif seg and (an['meter_in_person'] or an['contract_hot']):
         an['tier'] = 'A'
     elif seg and an['fit'] >= 15:
         an['tier'] = 'B'

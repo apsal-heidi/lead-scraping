@@ -498,3 +498,26 @@ def test_erp_alone_is_not_billing(fx):
     fx.erp('iX-Haus')
     an = fx.an()
     assert an['fit'] == 5 and an['status'][8] != 'found'
+
+
+# ---------------------------------------------------------------- forced tier C (7 Dec 2026)
+def test_broker_forced_c_fit_kept(fx):
+    fx.seg(); fx.meter('not_remote_readable')
+    fx.db.execute("UPDATE leads SET broker='name' WHERE id='L1'")
+    a = fx.an()
+    assert a['tier'] == 'C' and a['forced_c'] == 'broker' and a['fit'] >= 35
+
+
+def test_vc_pe_owned_forced_c(fx):
+    fx.seg(); fx.meter('not_remote_readable')
+    fx.fact(14, {'ownership': 'vc_pe_owned', 'owner': 'Buena'})
+    a = fx.an()
+    assert a['tier'] == 'C' and a['forced_c'] == 'vc_pe_owned'
+
+
+def test_group_owner_not_forced(fx):
+    fx.seg(); fx.meter('not_remote_readable')
+    fx.fact(14, {'ownership': 'group', 'owner': 'Muster Holding'})
+    fx.fact(14, {'ownership': 'vc_pe_owned', 'owner': 'Buena'}, status='rejected')
+    a = fx.an()
+    assert a['tier'] == 'A' and a['forced_c'] is None

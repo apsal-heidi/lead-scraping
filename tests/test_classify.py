@@ -41,7 +41,8 @@ def test_classifier_only_sends_names_without_management_term_and_excludes_clear_
     classify.apply(db, classify.label_chunk(fake, db, cands))
     got = {r['id']: (r['name_label'], r['excluded']) for r in core.rows(db, 'SELECT * FROM leads')}
     assert got['b'] == ('unclear', None)
-    assert got['c'] == ('broker', 'broker_name')
+    assert got['c'] == ('broker', None)                  # brokers kept and flagged (7 Dec 2026)
+    assert core.rows(db, "SELECT broker FROM leads WHERE id='c'")[0]['broker'] == 'name_classifier'
     assert got['d'] == ('not_property_manager', 'not_property_manager_name')
     assert got['a'] == (None, None)
     assert classify.candidates(db, 'hh') == []        # labelled leads are not sent again

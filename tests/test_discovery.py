@@ -86,10 +86,10 @@ def test_domain_keys_ignore_platforms_and_freemail():
 # ------------------------------------------------------------ exclusion rule
 @pytest.mark.parametrize('name,status,reason,caretaker', [
     ('Müller Hausverwaltung GmbH', 'open', None, False),
-    ('Schmidt Immobilienmakler', 'open', 'broker', False),
+    ('Schmidt Immobilienmakler', 'open', None, False),        # brokers: flag, not exclusion
     ('Schmidt Immobilien Makler & Verwaltung', 'open', None, False),
-    ('Maklerbüro Nord', None, 'broker', False),
-    ('Engel & Völkers Hamburg Ottensen', 'open', 'broker', False),
+    ('Maklerbüro Nord', None, None, False),
+    ('Engel & Völkers Hamburg Ottensen', 'open', None, False),
     ('ista Deutschland GmbH', 'open', 'metering_competitor', False),
     ('Techem Energy Services', 'open', 'metering_competitor', False),
     ('Wärmemessdienst Nord GmbH', 'open', 'metering_competitor', False),
@@ -173,8 +173,8 @@ def test_process_and_idempotent(tmp_path):
     assert rep['raw_rows_in_bbox'] == 8
     assert rep['relevant'] == 6 and rep['in_city'] == 5
     assert rep['inserted'] == 5 and rep['duplicates_merged'] == 1
-    assert rep['excluded_by_reason'] == {'broker': 1, 'closed': 1}
-    assert rep['caretaker_flags'] == 1 and rep['kept'] == 2
+    assert rep['excluded_by_reason'] == {'closed': 1}
+    assert rep['caretaker_flags'] == 1 and rep['kept'] == 3 and rep['broker_flags'] == 1
     rows = {r['id']: r for r in core.rows(db, 'SELECT * FROM leads')}
     l1 = rows[core.ident('overture', 'o1')]
     assert l1['website'] == 'https://www.mueller-hv.de' and l1['state'] == 'Hamburg' and l1['wave'] == 'pilot'
@@ -203,8 +203,8 @@ def test_sample_for_review(tmp_path):
     d.process(db, records(), HH, batch='t')
     s = d.sample_for_review(db, n=50, seed=1, batch='t')
     assert {r['sample'] for r in s} == {'kept', 'excluded'}
-    assert sum(r['sample'] == 'kept' for r in s) == 2
-    assert sum(r['sample'] == 'excluded' for r in s) == 3     # 2 rule exclusions + 1 duplicate
+    assert sum(r['sample'] == 'kept' for r in s) == 3          # the broker is kept (flagged)
+    assert sum(r['sample'] == 'excluded' for r in s) == 2     # 1 rule exclusion + 1 duplicate
     assert s == d.sample_for_review(db, n=50, seed=1, batch='t')
 
 
@@ -216,3 +216,12 @@ def test_dedup_ignores_listing_subdomains_and_prefers_non_caretaker_name():
     r = d.dedup(rows)
     assert r.cluster['a'] != r.cluster['b']
     assert r.cluster['c'] == r.cluster['d'] == 'd'
+
+
+@pytest.mark.parametrize('name,broker', [
+    ('Schmidt Immobilienmakler', True), ('Engel & Völkers Hamburg Ottensen', True),
+    ('Makler & Hausverwaltung Meyer', False),              # management word: a manager, no flag
+    ('Müller Hausverwaltung GmbH', False),
+])
+def test_is_broker_name(name, broker):
+    assert d.is_broker_name(name) is broker

@@ -169,17 +169,17 @@ def test_idempotent_rerun(db):
 
 def test_exclusion_set_and_cleared(db):
     seed(db)
-    add_page(db, 'L1', 'about', 'https://muster.de/ueber', ['Wir sind Ihr Makler für Verkauf und Vermietung von Eigentumswohnungen.'])
+    add_page(db, 'L1', 'about', 'https://muster.de/ueber', ['Wir verwalten ausschließlich Gewerbeimmobilien und Büroflächen.'])
     db.commit()
     prep = extract.prepare(db, 'L1', today=TODAY)
     a = ref_of(prep, 'about')
     out = {'facts': [], 'contacts': [], 'website_check': dict(
-        services='broker_only', ref=f'{a}:b0', quote='Makler für Verkauf und Vermietung', caretaker_firm=False,
-        caretaker_role=None, caretaker_ref=None, caretaker_quote=None)}
+        services='commercial_only', ref=f'{a}:b0', quote='ausschließlich Gewerbeimmobilien und Büroflächen',
+        caretaker_firm=False, caretaker_role=None, caretaker_ref=None, caretaker_quote=None)}
     extract.extract_lead(db, 'L1', client=FakeClient(out), today=TODAY)
     lead = core.rows(db, 'SELECT * FROM leads')[0]
-    assert lead['excluded'] == 'broker_only'
-    assert 'Makler für Verkauf und Vermietung' in lead['exclusion_evidence'] and 'muster.de/ueber' in lead['exclusion_evidence']
+    assert lead['excluded'] == 'commercial_only'
+    assert 'Gewerbeimmobilien' in lead['exclusion_evidence'] and 'muster.de/ueber' in lead['exclusion_evidence']
     # re-run where the model finds WEG management: the website exclusion is lifted
     extract.extract_lead(db, 'L1', client=FakeClient(model_output(prep)), today=TODAY)
     assert core.rows(db, 'SELECT excluded FROM leads')[0]['excluded'] is None
@@ -382,3 +382,20 @@ def test_deep_pass_keeps_only_relevant_contacts(db):
     s = extract.extract_lead(db, 'L1', [pid], 'deep', client=FakeClient(out), today=TODAY)
     assert s['contacts'] == 1
     assert [r['role'] for r in core.rows(db, "SELECT role FROM contacts WHERE id LIKE 'deep:%'")] == ['CEO_owner']
+
+
+def test_broker_website_flags_not_excludes(db):
+    """Brokers are kept and flagged, always tier C (PLAN 4.3, 7 Dec 2026)."""
+    seed(db)
+    add_page(db, 'L1', 'about', 'https://muster.de/ueber', ['Wir sind Ihr Makler für Verkauf und Vermietung von Eigentumswohnungen.'])
+    db.commit()
+    prep = extract.prepare(db, 'L1', today=TODAY)
+    a = ref_of(prep, 'about')
+    out = {'facts': [], 'contacts': [], 'website_check': dict(
+        services='broker_only', ref=f'{a}:b0', quote='Makler für Verkauf und Vermietung', caretaker_firm=False,
+        caretaker_role=None, caretaker_ref=None, caretaker_quote=None)}
+    extract.extract_lead(db, 'L1', client=FakeClient(out), today=TODAY)
+    lead = core.rows(db, 'SELECT * FROM leads')[0]
+    assert lead['excluded'] is None and lead['broker'] == 'website'
+    ev = json.loads(lead['broker_link'])['flag_evidence']
+    assert 'Makler für Verkauf' in ev['quote'] and ev['url'] == 'https://muster.de/ueber'

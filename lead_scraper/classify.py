@@ -19,7 +19,7 @@ from lead_scraper import core
 from lead_scraper.discovery import MGMT_TERM_RX, fold
 
 LABELS = ('property_manager', 'broker', 'not_property_manager', 'unclear')
-EXCLUDE = {'broker': 'broker_name', 'not_property_manager': 'not_property_manager_name'}
+EXCLUDE = {'not_property_manager': 'not_property_manager_name'}   # broker: flag only (7 Dec 2026)
 CHUNK = 50
 # A broker label needs sales wording in the name itself; "X Immobilien" alone is never enough.
 BROKER_WORDS = re.compile(r'makler|vermittl|verkauf|vermarktung|brokerage|\bagent|engel\s*&\s*v|von poll|re/?max|century\s?21|dahler|mcmakler|homeday', re.I)
@@ -104,6 +104,11 @@ def apply(db, labels: dict[str, str]) -> None:
                    'exclusion_evidence=CASE WHEN ? IS NOT NULL AND excluded IS NULL THEN ? ELSE exclusion_evidence END, '
                    'updated_at=? WHERE id=?',
                    (lab, excl, excl, f'name classifier: {lab}' if excl else None, core.now(), lid))
+        if lab == 'broker':                  # kept and flagged; an old broker exclusion is lifted
+            db.execute("UPDATE leads SET broker=COALESCE(broker, 'name_classifier'), "
+                       "excluded=CASE WHEN excluded='broker_name' THEN NULL ELSE excluded END, "
+                       "exclusion_evidence=CASE WHEN excluded='broker_name' THEN NULL ELSE exclusion_evidence END "
+                       "WHERE id=?", (lid,))
     db.commit()
 
 

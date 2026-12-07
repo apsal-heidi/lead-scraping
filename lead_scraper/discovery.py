@@ -362,9 +362,14 @@ def classify(name: str | None, category: str | None = None, operating_status: st
         return 'cleaning', caretaker
     if COMMERCIAL_RX.search(n) and not RESIDENTIAL_RX.search(n) and not mgmt:
         return 'commercial_only', caretaker
-    if BROKER_RX.search(n) and not mgmt:
-        return 'broker', caretaker
     return None, caretaker
+
+
+def is_broker_name(name: str | None) -> bool:
+    """Broker by name (Makler, brokerage brand) and no management word. Brokers are kept and
+    flagged, always tier C (PLAN 4.3, 7 Dec 2026); they used to be excluded."""
+    n = fold(name)
+    return bool(BROKER_RX.search(n)) and not MGMT_TERM_RX.search(n)
 
 
 def _operating_status(row: dict) -> str | None:
@@ -529,8 +534,14 @@ def apply_cleanup(db, batch: str) -> dict:
             cc = 'flag'
         elif not care[i] and cc == 'flag':
             cc = None
-        updates.append((rep, excl, cc, core.now(), i))
-    db.executemany('UPDATE leads SET cluster_id=?, excluded=?, caretaker_check=?, updated_at=? WHERE id=?', updates)
+        brk = r.get('broker')
+        if is_broker_name(r['name']):
+            brk = brk or 'name'
+        elif brk == 'name':
+            brk = None
+        updates.append((rep, excl, cc, brk, core.now(), i))
+    db.executemany('UPDATE leads SET cluster_id=?, excluded=?, caretaker_check=?, broker=?, updated_at=? WHERE id=?',
+                   updates)
     db.commit()
     return {'blocked': res.blocked, 'group_review': res.group_review,
             'clusters': len(set(res.cluster.values())),
@@ -625,6 +636,7 @@ def process(db, records: list[dict], city: City, batch: str) -> dict:
         'multi_row_clusters': clean['multi_clusters'],
         'excluded_by_reason': dict(sorted(by_reason.items())),
         'caretaker_flags': sum(1 for r in rows if r['caretaker_check'] == 'flag' and r['excluded'] is None),
+        'broker_flags': sum(1 for r in rows if r['broker'] and r['excluded'] is None),
         'kept': len(kept),
         'kept_share_website': share('website'), 'kept_share_phone': share('main_phone'),
         'kept_share_email': share('general_email'),
