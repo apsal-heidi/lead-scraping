@@ -351,6 +351,7 @@ KPI_HINTS = {   # every researched KPI (9 = Google reviews has its own step); PL
         'online owners\' meetings, digital invoices), e.g. a software vendor\'s customer story',
     16: 'a sister or partner company that does the property management (Hausverwaltung) for this broker',
 }
+EXTRA_KPIS = (12, 13, 14, 15, 16)      # context extras: asked after the priority KPIs, never a trigger
 GAP_FMT = _schema('gap_search', {
     'url': {'type': 'string'},
     'kpis': {'type': 'array', 'items': {'type': 'integer', 'enum': sorted(KPI_HINTS)}},
@@ -374,7 +375,13 @@ ONE_SEARCH = ' Use the web search tool exactly once, with several queries in tha
 def gap_prompt(lead: dict, missing: list[int], max_urls: int, round_: int = 1,
                tried: list[str] | None = None) -> str:
     site = core.domain(lead.get('website'))
-    wanted = '\n'.join(f'- KPI {k}: {KPI_HINTS[k]}' for k in missing)
+    main = [k for k in missing if k not in EXTRA_KPIS]
+    extra = [k for k in missing if k in EXTRA_KPIS]
+    # missing scoring KPIs are the priority; context extras only ride along (7 Dec 2026)
+    wanted = 'PRIORITY (most important first):\n' + '\n'.join(f'- KPI {k}: {KPI_HINTS[k]}' for k in main)
+    if extra:
+        wanted += ('\nALSO USEFUL, lower priority (only after the priority pages, or when a page also covers '
+                   'a priority point):\n' + '\n'.join(f'- KPI {k}: {KPI_HINTS[k]}' for k in extra))
     head = (f'Company: "{lead["name"]}", {lead.get("street") or ""} {lead.get("postcode") or ""} '
             f'{lead.get("city") or ""}'.strip() + (f'. Website: {site}' if site else '') + '.\n')
     sources = ('Good sources: tenant notices and Mieterinfo PDFs (Ablesetermin, Heizkostenabrechnung), '
@@ -386,17 +393,17 @@ def gap_prompt(lead: dict, missing: list[int], max_urls: int, round_: int = 1,
             'home page. "kpis" = which KPI numbers the page may answer.')
     if round_ == 1:
         return (head + 'Find as many public pages ABOUT THIS COMPANY as you can that may state any of the '
-                'following (most important first):\n' + wanted + '\n' + sources
+                'following:\n' + wanted + '\n' + sources
                 + (f'Cover its own site with several site:{site} queries (different keywords, PDFs) and the '
                    'wider web. ' if site else 'Use several different keywords. ')
                 + 'One page often answers several points: list every useful page, not one per point. '
-                f'At most {max_urls} URLs, most promising first. ' + skip + ONE_SEARCH)
+                f'At most {max_urls} URLs, pages for PRIORITY points first. ' + skip + ONE_SEARCH)
     seen = '\n'.join(f'- {u}' for u in (tried or [])[:TRIED_IN_PROMPT])
     return (head + f'Search round {round_}. These pages were already read and did NOT answer the points '
             'below; do not return them:\n' + (seen or '- (none)') + '\n'
             'Find OTHER public pages about this company that state:\n' + wanted + '\n' + sources
             + (f'Try site:{site} searches with other keywords, PDFs and sub-pages, then other sites. ' if site else '')
-            + f'At most {max_urls} URLs, most promising first. ' + skip + ONE_SEARCH)
+            + f'At most {max_urls} URLs, pages for PRIORITY points first. ' + skip + ONE_SEARCH)
 
 
 def gap_urls(db, lead, missing_kpis, *, max_urls: int = 6, client=None, refresh: bool = False,

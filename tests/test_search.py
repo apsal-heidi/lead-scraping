@@ -196,3 +196,12 @@ def test_gap_rounds_broad_first_then_missing_only():
     assert 'Search round 2' in p2 and 'https://muster-hv.de/mieter' in p2 and 'do not return' in p2
     assert 'KPI 5:' in p2 and 'KPI 8:' not in p2
     assert [r['model'] for r in search.GAP_ROUNDS] == ['gpt-6-luna', 'gpt-5.4-mini', 'gpt-5.4-mini']
+
+
+def test_round_prompt_puts_missing_scoring_kpis_first_extras_after():
+    p = search.gap_prompt({'name': 'Muster HV', 'city': 'Köln', 'website': 'https://m.de'}, [5, 8, 14, 15], 6, 2,
+                          ['https://m.de/a'])
+    pri, extra = p.index('PRIORITY'), p.index('ALSO USEFUL')
+    assert pri < p.index('KPI 5:') < p.index('KPI 8:') < extra < p.index('KPI 14:')
+    assert 'pages for PRIORITY points first' in p
+    assert 'ALSO USEFUL' not in search.gap_prompt({'name': 'X', 'city': 'Köln'}, [5], 6, 2, [])
