@@ -600,6 +600,9 @@ scores, and sales decides whom to filter.
      available). The Serper code is removed.
      - **Same rounds, more KPIs:** the context KPIs 12–15 and the broker relation are asked in the
        same rounds, after the metering KPIs, not in a separate search step. Metering (5) stays first.
+       They ride along in every round that runs anyway (round 1: all; rounds 2–3: only those still
+       not found) and **never start a round on their own**: a round runs only when a metering or
+       other scoring KPI is missing (decided 7 Dec 2026).
      - **Caps per step** (`search.STEP_CAPS`, `LS_CAP_<STEP>`): gpt-5.4-mini runs one search more than
        the cap (measured 7 Dec 2026: cap 1 → 2 searches, 2 → 3, 3 → 4); gpt-6-luna keeps to it. Each
        search costs $0.01 plus its content tokens, so the caps are set from the 33-lead test.

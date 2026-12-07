@@ -231,12 +231,15 @@ def missing_kpis(db, lead_id):
 FORCED_C_KPIS = (5, 7, 8)          # lighter search for forced tier C leads (PLAN 5.1 step 7b)
 
 
-def context_missing(db, lead) -> list[int]:
-    """Context KPIs asked in search round 1 (after the metering points, never a reason to search):
-    ownership until found, legal events and offices always, digital until found, sister firm for
+def context_missing(db, lead, round_: int = 1) -> list[int]:
+    """Context KPIs that ride along in a search round that runs anyway (after the metering points;
+    never a reason to search, 7 Dec 2026). Round 1: ownership and digital until found, legal events
+    and offices always. Later rounds: only those still without a found fact. Sister firm for
     brokers without one."""
     found = {r['kpi'] for r in core.rows(db, "SELECT DISTINCT kpi FROM facts WHERE lead_id=? AND status='found' "
-                                             "AND kpi IN (12, 14)", (lead['id'],))}
+                                             "AND kpi IN (12, 13, 14, 15)", (lead['id'],))}
+    if round_ == 1:
+        found &= {12, 14}
     row = core.rows(db, 'SELECT broker, broker_relation FROM leads WHERE id=?', (lead['id'],))[0]
     out = [k for k in (14, 15, 13, 12) if k not in found]
     if row['broker'] and row['broker_relation'] in (None, 'broker_only'):
@@ -278,9 +281,8 @@ def deep_lead(lead):
                 break
             if forced and rd['round'] > 1:
                 break
-            if rd['round'] == 1:
-                ctx_k = context_missing(db, lead)
-                todo = todo + ([k for k in ctx_k if k in (14, 16)] if forced else ctx_k)
+            ctx_k = context_missing(db, lead, rd['round'])        # extras ride along, never trigger
+            todo = todo + ([k for k in ctx_k if k in (14, 16)] if forced else ctx_k)
             urls = search.gap_urls(db, lead, todo, max_urls=rd['max_urls'], round_=rd['round'],
                                    model=rd['model'], step=rd['step'])
             urls = [u['url'] if isinstance(u, dict) else u for u in urls]

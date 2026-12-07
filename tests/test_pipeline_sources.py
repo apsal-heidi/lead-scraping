@@ -81,11 +81,21 @@ def _deep_setup(tmp_path, monkeypatch, broker=None, missing=(5, 1)):
     return pipeline, dict(core.rows(db, "SELECT * FROM leads WHERE id='L1'")[0]), asked
 
 
-def test_context_kpis_ride_along_in_round_1_only(tmp_path, monkeypatch):
+def test_context_kpis_ride_along_in_rounds_that_run(tmp_path, monkeypatch):
     pipeline, lead, asked = _deep_setup(tmp_path, monkeypatch)
     pipeline.deep_lead(lead)
     assert asked[0] == (1, [5, 1, 14, 15, 13, 12])
-    assert asked[1] == (2, [5, 1])                      # no round 3: round 2 brought no pages
+    assert asked[1] == (2, [5, 1, 14, 15, 13, 12])     # still unfound; no round 3: round 2 brought no pages
+
+
+def test_later_rounds_skip_found_extras(tmp_path, monkeypatch):
+    from lead_scraper import core
+    pipeline, lead, asked = _deep_setup(tmp_path, monkeypatch)
+    db = core.connect()
+    db.execute("INSERT INTO facts(id,lead_id,kpi,value_json,status,pass) VALUES('f','L1',15,'{}','found','deep')")
+    db.commit()
+    pipeline.deep_lead(lead)
+    assert asked[0][1] == [5, 1, 14, 15, 13, 12] and asked[1][1] == [5, 1, 14, 13, 12]
 
 
 def test_context_alone_never_triggers_a_search(tmp_path, monkeypatch):
