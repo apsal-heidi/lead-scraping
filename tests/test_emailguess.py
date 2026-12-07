@@ -63,3 +63,10 @@ def test_no_guess_without_mx_or_when_person_has_a_published_address(tmp_path):
     db = _db(tmp_path)
     assert eg.run_lead(db, 'L1', {'WEG': {'contact_id': 'c'}}, mx=lambda d: False) == []
     assert eg.run_lead(db, 'L1', {'WEG': {'contact_id': 'd'}}, mx=lambda d: True) == []   # has gmx address
+
+
+def test_generic_address_still_gets_guess():
+    # 7 Dec 2026, M4b: best contact with only info@ got no guess
+    assert not eg.personal_email('info@kiefer-zehner.de')
+    assert not eg.personal_email('Kontakt2@x.de')
+    assert eg.personal_email('p.kiefer@kiefer-zehner.de')

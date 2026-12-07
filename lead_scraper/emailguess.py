@@ -32,6 +32,15 @@ PATTERNS = {                              # name parts -> local part
 FREEMAIL = re.compile(r'^(?:gmx\.(?:de|net|at)|web\.de|t-online\.de|gmail\.com|googlemail\.com|yahoo\.\w+|'
                       r'outlook\.\w+|hotmail\.\w+|aol\.\w+|icloud\.com|me\.com|freenet\.de|arcor\.de|posteo\.de|'
                       r'mail\.de|online\.de|live\.\w+|email\.de|vodafone\.de|kabelmail\.de)$')
+# Shared role addresses: a contact with only one of these still gets a guess (7 Dec 2026, M4b run).
+GENERIC_LOCAL = re.compile(r'^(?:info|kontakt|contact|office|mail|post|service|verwaltung|hausverwaltung|'
+                           r'zentrale|empfang|team|hallo|hello|anfrage|immobilien|vermietung|buero|büro)\d*$')
+
+
+def personal_email(email: str | None) -> bool:
+    return '@' in (email or '') and not GENERIC_LOCAL.match(email.split('@')[0].lower())
+
+
 UMLAUT_STYLES = {
     'ae': str.maketrans({'ä': 'ae', 'ö': 'oe', 'ü': 'ue', 'ß': 'ss'}),
     'a': str.maketrans({'ä': 'a', 'ö': 'o', 'ü': 'u', 'ß': 'ss'}),
@@ -120,10 +129,10 @@ def run_lead(db, lead_id: str, access_by_type: dict, commit: bool = True, mx=has
     out = []
     domains = Counter(d for d in ((c['email'] or '').lower().split('@')[-1] for c in contacts if c.get('email'))
                       if d and not FREEMAIL.match(d))
-    published = {name_parts(c['person']) for c in contacts if c.get('email')} - {None}
+    published = {name_parts(c['person']) for c in contacts if personal_email(c.get('email'))} - {None}
     for t, e in (access_by_type or {}).items():
         c = by_id.get(e.get('contact_id'))
-        if not c or c.get('email') or name_parts(c['person']) in published:
+        if not c or personal_email(c.get('email')) or name_parts(c['person']) in published:
             continue
         for domain, _ in domains.most_common():
             pat = domain_pattern([x for x in contacts if x['id'] != c['id']], domain)
