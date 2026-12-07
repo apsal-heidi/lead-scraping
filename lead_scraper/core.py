@@ -78,6 +78,7 @@ CREATE TABLE IF NOT EXISTS pages (
   kind TEXT,                       -- impressum | ansprechpartner | team | kontakt | about | services | tenant | pdf | home | other | search
   fetched_at TEXT, status INTEGER, content_hash TEXT,
   page_date TEXT,                  -- date printed on page if found
+  page_date_source TEXT,           -- printed | cms | letter | pdf | url | cms_static (static page: verify, not historical)
   blocks_json TEXT                 -- JSON list of {"id": "b0", "text": "..."}
 );
 CREATE TABLE IF NOT EXISTS facts (
@@ -199,6 +200,9 @@ def connect(path: Path | str = DB_PATH) -> sqlite3.Connection:
         db.execute('ALTER TABLE contacts ADD COLUMN linkedin TEXT')
     if 'email_guess' not in ccols:                 # guessed e-mail JSON, never evidence (PLAN 5.1 step 8b)
         db.execute('ALTER TABLE contacts ADD COLUMN email_guess TEXT')
+    pcols = {r[1] for r in db.execute('PRAGMA table_info(pages)')}
+    if 'page_date_source' not in pcols:            # printed | cms | letter | pdf | url | cms_static (7 Dec 2026)
+        db.execute('ALTER TABLE pages ADD COLUMN page_date_source TEXT')
     lcols = {r[1] for r in db.execute('PRAGMA table_info(leads)')}
     # name classifier label (4.4); research sample tag; broker flag source and relation (5.1 step 6b)
     for col in ('name_label', 'sample', 'crm_match', 'broker', 'broker_relation', 'broker_link'):

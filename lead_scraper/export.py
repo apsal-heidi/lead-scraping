@@ -376,7 +376,8 @@ def full_rows(db, batch: str | None = None, today: date | None = None, lead_ids=
                              fact_value_text(int(f['kpi']), f['v']), f['status'],
                              trim_quote(f.get('quote') or '', _needles(int(f['kpi']), f['v'])),
                              f.get('url') or '', f.get('fetched_at') or f.get('created_at') or '',
-                             'yes' if f.get('historical') else 'no'])
+                             'yes' if f.get('historical') else
+                             'verify (static page >5 years)' if 'older than 5 years): verify' in (f.get('reason') or '') else 'no'])
     return leads, contacts, evidence
 
 

@@ -217,3 +217,13 @@ def test_cities_digital_event_group(fx):
     assert '• Digital: casavi (Über uns, 01/2026)' in text
     assert '• Neuer Geschäftsführer 03/2025 (Quelle: handelsregister.de, 03/2025)' in text
     assert '• Teil der meravis Immobiliengruppe (Über uns, 01/2026)' in text
+
+
+def test_old_static_page_point(fx):
+    fx.page('P1', kind='services', page_date='2017-05-16')
+    fx.fact(2, {'segment': 'WEG'}, page='P1')
+    fx.db.execute("UPDATE facts SET reason='static page last changed 2017-05-16 (older than 5 years): verify'")
+    fx.page('P2', kind='tenant', page_date='2026-03-15'); fx.meter('not_remote_readable', page='P2')
+    text = notes.call_notes(fx.db, 'L1', TODAY)
+    assert lines(text)[1] == '• Seite über 5 Jahre nicht geändert (Leistungen, 05/2017), bitte prüfen: Segment'
+    assert score.analyse(fx.db, 'L1', TODAY)['segments'] == ['WEG']          # still scored

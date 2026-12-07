@@ -173,7 +173,8 @@ def build_input(lead: dict, pages: list[dict], refs: list[str] | None = None,
         ref = refs[i] if refs else f'p{i + 1}'
         blocks = _blocks(p)
         ctx_pages[ref] = Page(ref, p['id'], p['url'], p.get('kind'), p.get('page_date'),
-                              {b['id']: b['text'] for b in blocks}, [b['id'] for b in blocks])
+                              {b['id']: b['text'] for b in blocks}, [b['id'] for b in blocks],
+                              date_source=p.get('page_date_source'))
         if give[i] <= 0:
             continue
         out.append(f"\n=== {ref} | {p.get('kind') or 'other'} | {p['url']}"

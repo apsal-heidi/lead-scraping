@@ -451,3 +451,21 @@ def test_legal_event_older_than_5_years_is_historical(db):
                         lambda r: [fact(15, f'{r}:b0', '2015 Umfirmierung zur Muster Hausverwaltung GmbH',
                                         event='renaming', date='2015')])
     assert acc[0]['status'] == 'not_published' and acc[0]['historical'] == 1
+
+
+def test_old_static_page_keeps_fact_but_flags_verify(db):
+    seed(db)
+    pid = core.rows(db, "SELECT id FROM pages WHERE kind='services'")[0]['id']
+    db.execute("UPDATE pages SET page_date='2017-05-16', page_date_source='cms_static' WHERE id=?", (pid,))
+    db.commit()
+    prep = extract.prepare(db, 'L1', [pid], 'deep', TODAY)
+    s_ = ref_of(prep, 'services')
+    out = {'facts': [fact(2, f'{s_}:b2', 'WEG-Verwaltung und Mietverwaltung', segment='WEG')], 'contacts': [],
+           'website_check': NO_WEBSITE}
+    acc = extract.extract_lead(db, 'L1', [pid], 'deep', client=FakeClient(out), today=TODAY)['accepted']
+    f = [a for a in acc if a['type'] == 'fact'][0]
+    assert f['status'] == 'found' and not f['historical'] and 'older than 5 years): verify' in f['reason']
+    db.execute("UPDATE pages SET page_date_source='printed' WHERE id=?", (pid,))
+    db.commit()
+    acc = extract.extract_lead(db, 'L1', [pid], 'deep', client=FakeClient(out), today=TODAY)['accepted']
+    assert [a for a in acc if a['type'] == 'fact'][0]['historical'] == 1

@@ -57,6 +57,7 @@ PHRASES = {
     'broker_only': 'Makler, keine eigene Verwaltung gefunden',
     'sister_of_broker': 'Schwesterfirma des Maklers {name} ({src})',
     'historical': 'Historisch ({src}), bitte prüfen: {text}',
+    'stale_static': 'Seite über 5 Jahre nicht geändert ({src}), bitte prüfen: {kpis}',
 }
 
 # Short phrases for historical facts (PLAN 2.5): past tense where the setup may have changed since.
@@ -73,6 +74,10 @@ HIST_TEXT = {
 HIST_KPIS = (5, 7, 8, 6, 11)            # priority order; one point per KPI at most
 
 # Review themes (KPI 9) are labels from a fixed list; unknown labels are dropped, never echoed.
+KPI_SHORT_DE = {1: 'Wohnungen', 2: 'Segment', 5: 'Ablesung', 6: 'Messdienst', 7: 'Vertrag', 8: 'Abrechnung',
+                10: 'Verband', 11: 'Software', 12: 'Digital', 13: 'Standorte', 14: 'Eigentümer', 15: 'Rechtliches'}
+STALE_MARK = 'older than 5 years): verify'
+
 EVENT_DE = {'takeover': 'Übernahme', 'merger': 'Fusion', 'shareholder_change': 'Gesellschafterwechsel',
             'new_managing_director': 'Neuer Geschäftsführer', 'renaming': 'Umfirmierung',
             'seat_change': 'Sitzverlegung', 'other': 'Rechtliche Änderung'}
@@ -265,6 +270,17 @@ def build_notes(an: dict) -> str:
     if f:
         kind = 'digital_tool' if f['v'].get('kind') in ('tool', 'process') else 'digital_wording'
         points.append((4.8, _p(kind, term=f['v'].get('term') or '', src=context_source(f))))
+
+    # Facts from static pages not changed for over 5 years: still scored, sales verifies (7 Dec 2026)
+    stale: dict[str, list[int]] = {}
+    for k, fs in valid.items():
+        for f in fs:
+            if STALE_MARK in (f.get('reason') or '') and k in KPI_SHORT_DE:
+                stale.setdefault(source_label(f), []).append(k)
+    for src, ks in sorted(stale.items(), key=lambda kv: min(kv[1], key=lambda k: (k not in (5, 7, 8, 2, 1), k))):
+        ks = sorted(set(ks), key=lambda k: (k not in (5, 7, 8, 2, 1), k))
+        prio = 1.6 if set(ks) & {5, 7, 8, 1, 2} else 4.9
+        points.append((prio, _p('stale_static', src=src, kpis=', '.join(KPI_SHORT_DE[k] for k in ks))))
 
     room = MAX_POINTS - (1 if an['gaps'] else 0)
     points.sort(key=lambda p: p[0])                      # stable: keeps the order built above

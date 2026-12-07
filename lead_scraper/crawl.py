@@ -1327,11 +1327,28 @@ def pdf_meta_date(path, today_year: int | None = None) -> str | None:
 
 
 # Static pages (home, Über uns, Leistungen, Impressum, team, contact) are the firm's current
-# statement while they are online, however old their CMS date: only a printed 'Stand' date counts
-# there. CMS, letter and PDF dates are used for dated content (news, job ads, tenant notices, PDFs,
-# pages found by search).
+# statement while they are online. Their CMS date is stored with source 'cms_static': facts from a
+# static page last changed more than 5 years ago keep scoring but are flagged for verification in
+# the call notes (7 Dec 2026). Printed 'Stand' dates and dates of dated content (news, job ads,
+# tenant notices, PDFs, search pages) make facts historical as before.
 STATIC_KINDS = {'home', 'impressum', 'kontakt', 'about', 'services', 'team', 'ansprechpartner', 'privacy',
                 'portfolio'}
+
+
+def page_dating(kind: str, text: str, doc=None, html: str = '', pdf_body: bytes | None = None) -> tuple[str | None, str | None]:
+    """(page_date, source): printed > (dated content: latest of CMS, letter, PDF) | (static: CMS -> 'cms_static')."""
+    printed = detect_page_date(text)
+    if printed:
+        return printed, 'printed'
+    meta = meta_page_date(doc, html) if doc is not None else None
+    if kind in STATIC_KINDS:
+        return (meta, 'cms_static') if meta else (None, None)
+    cands = {'cms': meta, 'letter': letter_date(text), 'pdf': pdf_date(pdf_body) if pdf_body else None}
+    cands = {k: v for k, v in cands.items() if v}
+    if not cands:
+        return None, None
+    src = max(cands, key=cands.get)
+    return cands[src], src
 
 
 def best_page_date(text_date: str | None, *others: str | None) -> str | None:
@@ -1437,6 +1454,7 @@ class Page:
     fetched_at: str
     blocks: list[dict]
     page_date: str | None = None
+    page_date_source: str | None = None   # printed | cms | letter | pdf | url | cms_static
     links: list[tuple[str, str]] = field(default_factory=list)
     title: str = ''
     js_only: bool = False
@@ -1464,17 +1482,18 @@ def build_page(res: FetchResult, kind: str, keep_footer: bool = False) -> tuple[
     if _is_pdf(res):
         text, method = pdf_to_text(res.body)
         blocks = text_to_blocks(text)
+        pd, src = page_dating(kind, text, pdf_body=res.body)
         return Page(url=res.final_url, kind=kind, status=res.status, fetched_at=res.fetched_at, blocks=blocks,
-                    page_date=best_page_date(detect_page_date(text), letter_date(text), pdf_date(res.body)), is_pdf=True,
+                    page_date=pd, page_date_source=src, is_pdf=True,
                     title=method), (None if blocks else 'pdf_empty')
     if ct and not any(x in ct for x in ('html', 'xml', 'text/plain')):
         return None, 'non_html'
     if 'text/plain' in ct:
         text = decode_html(res.body, ct)
         blocks = text_to_blocks(text)
+        pd, src = page_dating(kind, text)
         return Page(url=res.final_url, kind=kind, status=res.status, fetched_at=res.fetched_at, blocks=blocks,
-                    page_date=best_page_date(detect_page_date(text),
-                                             *(() if kind in STATIC_KINDS else (letter_date(text),)))), None
+                    page_date=pd, page_date_source=src), None
     html = decode_html(res.body, ct)
     doc_raw = parse_html(html)
     links = extract_links(doc_raw, res.final_url)
@@ -1484,11 +1503,9 @@ def build_page(res: FetchResult, kind: str, keep_footer: bool = False) -> tuple[
     full_text = '\n'.join(b['text'] for b in blocks)
     js_only = looks_js_only(doc_raw, blocks)
     thin_home = kind == 'home' and len(blocks) < RENDER_HOME_BLOCKS and script_heavy(doc_raw)
+    pd, src = page_dating(kind, full_text, doc_raw, html)
     page = Page(url=res.final_url, kind=kind, status=res.status, fetched_at=res.fetched_at, blocks=blocks,
-                page_date=best_page_date(detect_page_date(full_text),
-                                         *(() if kind in STATIC_KINDS else (meta_page_date(doc_raw, html),
-                                                                             letter_date(full_text)))),
-                links=links, title=title,
+                page_date=pd, page_date_source=src, links=links, title=title,
                 js_only=js_only, needs_render=js_only or thin_home, refresh_to=refresh_to,
                 frames=[normalize_url(urljoin(res.final_url, fr.get('src'))) for fr in doc_raw.iter('frame', 'iframe')
                         if fr.get('src') and not fr.get('src').strip().lower().startswith(('javascript:', 'data:', 'about:'))])
@@ -1792,17 +1809,21 @@ def url_date(url: str | None, today_year: int | None = None) -> str | None:
 
 def store_pages(db: sqlite3.Connection, lead_id: str, pages: list[Page]) -> int:
     """Upsert pages (idempotent: id = ident(lead_id, url)). One short transaction."""
-    rows_ = [(core.ident(lead_id, p.url), lead_id, p.url, p.kind, p.fetched_at, p.status, p.content_hash,
-              p.page_date or url_date(p.url), core.jdump(p.blocks)) for p in pages]
+    rows_ = []
+    for p in pages:
+        pd, src = (p.page_date, p.page_date_source) if p.page_date else (url_date(p.url), 'url' if url_date(p.url) else None)
+        rows_.append((core.ident(lead_id, p.url), lead_id, p.url, p.kind, p.fetched_at, p.status, p.content_hash,
+                      pd, src, core.jdump(p.blocks)))
     if not rows_:
         return 0
     with db:
         db.executemany(
-            '''INSERT INTO pages(id, lead_id, url, kind, fetched_at, status, content_hash, page_date, blocks_json)
-               VALUES(?,?,?,?,?,?,?,?,?)
+            '''INSERT INTO pages(id, lead_id, url, kind, fetched_at, status, content_hash, page_date, page_date_source,
+                                 blocks_json)
+               VALUES(?,?,?,?,?,?,?,?,?,?)
                ON CONFLICT(id) DO UPDATE SET kind=excluded.kind, fetched_at=excluded.fetched_at,
                  status=excluded.status, content_hash=excluded.content_hash, page_date=excluded.page_date,
-                 blocks_json=excluded.blocks_json''', rows_)
+                 page_date_source=excluded.page_date_source, blocks_json=excluded.blocks_json''', rows_)
     return len(rows_)
 
 

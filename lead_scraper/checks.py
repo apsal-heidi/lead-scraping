@@ -415,6 +415,7 @@ class Page:
     page_date: str | None
     blocks: dict[str, str]
     order: list[str]
+    date_source: str | None = None   # 'cms_static': static page, old CMS date -> verify, not historical
 
     def next_blocks(self, block_id: str, n: int = 3) -> list[str]:
         if block_id not in self.order:
@@ -494,9 +495,29 @@ def anchor(ctx: Ctx, ref: str | None, model_quote: str | None) -> tuple[Anchor |
     return Anchor(page, m.group(2), block, slice_unit(block, s, e), method, s, e), None
 
 
-def is_historical(ctx: Ctx, page: Page) -> bool:
+def _old(ctx: Ctx, page: Page) -> bool:
     d = parse_page_date(page.page_date)
     return bool(d) and (ctx.today - d).days > HISTORICAL_DAYS
+
+
+def is_historical(ctx: Ctx, page: Page) -> bool:
+    return page.date_source != 'cms_static' and _old(ctx, page)
+
+
+STALE_NOTE = 'static page last changed {d} (older than 5 years): verify'
+
+
+def is_stale_static(ctx: Ctx, page: Page) -> bool:
+    """Static page (Leistungen, Über uns, ...) whose CMS date is older than 5 years: the fact keeps
+    scoring (the page is still online) but is flagged for verification in the call notes (7 Dec 2026)."""
+    return page.date_source == 'cms_static' and _old(ctx, page)
+
+
+def _with_stale(ctx: Ctx, page: Page, reason: str | None) -> str | None:
+    if not is_stale_static(ctx, page):
+        return reason
+    note = STALE_NOTE.format(d=page.page_date)
+    return f'{reason}; {note}' if reason else note
 
 
 # ------------------------------------------------------------------ fact rules
@@ -739,6 +760,7 @@ def check_fact(item: dict, ctx: Ctx) -> dict:
     out.update(status=status, reason=note)
     if a.method == 'fuzzy':
         out['reason'] = ((note + '; ') if note else '') + 'quote matched fuzzily'
+    out['reason'] = _with_stale(ctx, a.page, out['reason'])
     return out
 
 
@@ -845,7 +867,7 @@ def check_context_fact(item: dict, ctx: Ctx, a, out: dict) -> dict:
         out.update(status='not_published', historical=1,
                    reason=f'page older than 5 years ({a.page.page_date}); status before: found')
         return out
-    out.update(status='found', reason='quote matched fuzzily' if a.method == 'fuzzy' else None)
+    out.update(status='found', reason=_with_stale(ctx, a.page, 'quote matched fuzzily' if a.method == 'fuzzy' else None))
     return out
 
 

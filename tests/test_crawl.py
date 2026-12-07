@@ -751,10 +751,13 @@ def test_meta_and_jsonld_dates_latest_wins_for_dated_content():
     assert _html_page('job', head).page_date == '2019-05-02'
 
 
-def test_static_pages_ignore_cms_dates_but_keep_printed_stand():
+def test_static_pages_cms_date_marked_static_printed_stand_wins():
     head = '<meta property="article:modified_time" content="2017-05-16T10:00:00">'
-    assert _html_page('services', head).page_date is None                  # live page = current statement
-    assert _html_page('services', head, '<p>Stand: 03/2019</p>').page_date == '2019-03'
+    pg = _html_page('services', head)
+    assert (pg.page_date, pg.page_date_source) == ('2017-05-16', 'cms_static')      # verify, not historical
+    pg = _html_page('services', head, '<p>Stand: 03/2019</p>')
+    assert (pg.page_date, pg.page_date_source) == ('2019-03', 'printed')
+    assert _html_page('news', head).page_date_source == 'cms'
 
 
 def test_letter_date_in_tenant_notice():
