@@ -734,3 +734,37 @@ def test_pdf_columns_decided_per_page(monkeypatch):
     one = '\n'.join(['Eine lange Zeile ohne zweite Spalte, nur Fließtext für den Bericht.'] * 12)
     assert C.multi_column(two) and not C.multi_column(one)
     assert not C.multi_column('\n'.join([one] * 3 + [two]))   # whole-document ratio stays below 0.3
+
+
+# ---------------------------------------------------------------- page dates (7 Dec 2026)
+def _html_page(kind, head='', body='<p>Text</p>'):
+    html = f'<html><head>{head}</head><body>{body}</body></html>'
+    res = C.FetchResult(url='https://m.de/x', final_url='https://m.de/x', status=200, content_type='text/html',
+                        body=html.encode())
+    return C.build_page(res, kind)[0]
+
+
+def test_meta_and_jsonld_dates_latest_wins_for_dated_content():
+    head = ('<meta property="article:published_time" content="2018-03-01T10:00:00+01:00">'
+            '<script type="application/ld+json">{"dateModified":"2019-05-02T08:00:00"}</script>')
+    assert _html_page('news', head).page_date == '2019-05-02'
+    assert _html_page('job', head).page_date == '2019-05-02'
+
+
+def test_static_pages_ignore_cms_dates_but_keep_printed_stand():
+    head = '<meta property="article:modified_time" content="2017-05-16T10:00:00">'
+    assert _html_page('services', head).page_date is None                  # live page = current statement
+    assert _html_page('services', head, '<p>Stand: 03/2019</p>').page_date == '2019-03'
+
+
+def test_letter_date_in_tenant_notice():
+    body = '<p>Köln, den 12.03.2026</p><p>Sehr geehrte Mieter, der Ableser kommt am 20.03.2026.</p>'
+    assert _html_page('tenant', body=body).page_date == '2026-03-12'
+    assert C.letter_date('Hamburg, 01.02.2019 · Bremen, 05.06.2020') == '2020-06-05'
+    assert C.letter_date('Preis 12.03.2026') is None
+
+
+def test_best_page_date_prefers_printed_date():
+    assert C.best_page_date('2020-01', '2024-05-01', None) == '2020-01'
+    assert C.best_page_date(None, '2021-01-01', '2024-05-01') == '2024-05-01'
+    assert C.best_page_date(None) is None

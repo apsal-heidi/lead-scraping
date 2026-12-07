@@ -1272,6 +1272,76 @@ def detect_page_date(text: str, today_year: int | None = None) -> str | None:
     return max(found) if found else None
 
 
+# More date sources (7 Dec 2026: only 7% of pages had a date). When several dates are found, the
+# LATEST wins: an old creation date of a maintained service page must not make its facts historical.
+META_DATE_KEYS = {'article:published_time', 'article:modified_time', 'og:updated_time', 'date', 'dc.date',
+                  'dc.date.issued', 'dc.date.modified', 'dcterms.date', 'dcterms.modified', 'dcterms.created',
+                  'last-modified', 'datepublished', 'datemodified', 'publish_date', 'pubdate'}
+LD_DATE_RE = re.compile(r'"date(?:Published|Modified|Created)"\s*:\s*"(\d{4}-\d{2}-\d{2})')
+ISO_RE = re.compile(r'((?:19|20)\d{2})-(\d{2})-(\d{2})')
+LETTER_DATE_RE = re.compile(r'(?:^|\n|\s{2,}|·)\s*[A-ZÄÖÜ][a-zäöüß]+(?:[\s-][A-ZÄÖÜ][a-zäöüß]+)?,\s*'
+                            r'(?:den\s+|im\s+)?(\d{1,2})\.\s?(\d{1,2})\.\s?((?:19|20)\d{2})\b')
+
+
+def _iso_ok(y: int, m: int, d: int, today_year: int) -> str | None:
+    if 1995 <= y <= today_year + 1 and 1 <= m <= 12 and 1 <= d <= 31:
+        return f'{y:04d}-{m:02d}-{d:02d}'
+    return None
+
+
+def meta_page_date(doc, html: str = '', today_year: int | None = None) -> str | None:
+    """Latest publication/modification date from HTML meta tags and JSON-LD (schema.org)."""
+    today_year = today_year or int(core.now()[:4])
+    found = []
+    for m in doc.iter('meta'):
+        key = (m.get('property') or m.get('name') or m.get('itemprop') or '').strip().lower()
+        if key in META_DATE_KEYS and (iso := ISO_RE.search(m.get('content') or '')):
+            found.append(_iso_ok(*map(int, iso.groups()), today_year))
+    for iso in LD_DATE_RE.findall(html or ''):
+        found.append(_iso_ok(*map(int, iso.split('-')), today_year))
+    found = [f for f in found if f]
+    return max(found) if found else None
+
+
+def letter_date(text: str, today_year: int | None = None) -> str | None:
+    """'Köln, den 12.03.2026' at the head of a tenant notice or letter (latest one wins)."""
+    today_year = today_year or int(core.now()[:4])
+    found = [_iso_ok(int(y), int(m), int(d), today_year) for d, m, y in LETTER_DATE_RE.findall(text or '')]
+    found = [f for f in found if f]
+    return max(found) if found else None
+
+
+def pdf_meta_date(path, today_year: int | None = None) -> str | None:
+    """Latest of the PDF's CreationDate / ModDate (pdfinfo -isodates)."""
+    if not shutil.which('pdfinfo'):
+        return None
+    try:
+        out = subprocess.run(['pdfinfo', '-isodates', str(path)], capture_output=True, timeout=30).stdout.decode('utf-8', 'replace')
+    except (subprocess.SubprocessError, OSError):
+        return None
+    today_year = today_year or int(core.now()[:4])
+    found = [_iso_ok(*map(int, m.groups()), today_year) for line in out.splitlines()
+             if line.startswith(('CreationDate', 'ModDate')) for m in [ISO_RE.search(line)] if m]
+    found = [f for f in found if f]
+    return max(found) if found else None
+
+
+# Static pages (home, Über uns, Leistungen, Impressum, team, contact) are the firm's current
+# statement while they are online, however old their CMS date: only a printed 'Stand' date counts
+# there. CMS, letter and PDF dates are used for dated content (news, job ads, tenant notices, PDFs,
+# pages found by search).
+STATIC_KINDS = {'home', 'impressum', 'kontakt', 'about', 'services', 'team', 'ansprechpartner', 'privacy',
+                'portfolio'}
+
+
+def best_page_date(text_date: str | None, *others: str | None) -> str | None:
+    """A printed 'Stand/aktualisiert' date wins; otherwise the latest of the other sources."""
+    if text_date:
+        return text_date
+    others = [o for o in others if o]
+    return max(others) if others else None
+
+
 # ============================================================== PDF -> blocks
 
 def multi_column(layout_text: str) -> bool:
@@ -1285,6 +1355,13 @@ def multi_column(layout_text: str) -> bool:
         if len(parts) == 2 and all(len(x) >= 15 and ' ' in x for x in parts):
             two += 1
     return two / len(lines) > 0.3
+
+
+def pdf_date(body: bytes) -> str | None:
+    with tempfile.TemporaryDirectory(prefix='ls_pdfd_') as td:
+        p = Path(td) / 'doc.pdf'
+        p.write_bytes(body)
+        return pdf_meta_date(p)
 
 
 def pdf_to_text(body: bytes) -> tuple[str, str]:
@@ -1388,7 +1465,7 @@ def build_page(res: FetchResult, kind: str, keep_footer: bool = False) -> tuple[
         text, method = pdf_to_text(res.body)
         blocks = text_to_blocks(text)
         return Page(url=res.final_url, kind=kind, status=res.status, fetched_at=res.fetched_at, blocks=blocks,
-                    page_date=detect_page_date(text), is_pdf=True,
+                    page_date=best_page_date(detect_page_date(text), letter_date(text), pdf_date(res.body)), is_pdf=True,
                     title=method), (None if blocks else 'pdf_empty')
     if ct and not any(x in ct for x in ('html', 'xml', 'text/plain')):
         return None, 'non_html'
@@ -1396,7 +1473,8 @@ def build_page(res: FetchResult, kind: str, keep_footer: bool = False) -> tuple[
         text = decode_html(res.body, ct)
         blocks = text_to_blocks(text)
         return Page(url=res.final_url, kind=kind, status=res.status, fetched_at=res.fetched_at, blocks=blocks,
-                    page_date=detect_page_date(text)), None
+                    page_date=best_page_date(detect_page_date(text),
+                                             *(() if kind in STATIC_KINDS else (letter_date(text),)))), None
     html = decode_html(res.body, ct)
     doc_raw = parse_html(html)
     links = extract_links(doc_raw, res.final_url)
@@ -1407,7 +1485,10 @@ def build_page(res: FetchResult, kind: str, keep_footer: bool = False) -> tuple[
     js_only = looks_js_only(doc_raw, blocks)
     thin_home = kind == 'home' and len(blocks) < RENDER_HOME_BLOCKS and script_heavy(doc_raw)
     page = Page(url=res.final_url, kind=kind, status=res.status, fetched_at=res.fetched_at, blocks=blocks,
-                page_date=detect_page_date(full_text), links=links, title=title,
+                page_date=best_page_date(detect_page_date(full_text),
+                                         *(() if kind in STATIC_KINDS else (meta_page_date(doc_raw, html),
+                                                                             letter_date(full_text)))),
+                links=links, title=title,
                 js_only=js_only, needs_render=js_only or thin_home, refresh_to=refresh_to,
                 frames=[normalize_url(urljoin(res.final_url, fr.get('src'))) for fr in doc_raw.iter('frame', 'iframe')
                         if fr.get('src') and not fr.get('src').strip().lower().startswith(('javascript:', 'data:', 'about:'))])
