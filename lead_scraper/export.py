@@ -55,8 +55,9 @@ EVIDENCE_HEADER = ['lead_id', 'KPI', 'value', 'status', 'quote', 'url', 'date re
 def _leads(db, batch: str | None, lead_ids=None) -> list[dict]:
     sql, args = 'SELECT * FROM leads WHERE excluded IS NULL', []
     if batch is not None:
-        sql += ' AND batch = ?'
-        args.append(batch)
+        bs = [b for b in str(batch).split(',') if b]     # one batch or a comma list
+        sql += f" AND batch IN ({','.join('?' * len(bs))})"
+        args.extend(bs)
     out = rows(db, sql + ' ORDER BY id', args)
     if lead_ids is not None:
         keep = set(lead_ids)

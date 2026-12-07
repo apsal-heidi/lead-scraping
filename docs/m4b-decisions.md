@@ -1,0 +1,23 @@
+# M4b run: decisions taken without review (7 Dec 2026)
+
+The user asked to proceed with best recommendations up to a 250-lead sheet and review the
+decisions later. Each entry: decision, why, how to undo.
+
+1. **Cross-city main lead = earliest batch, re-homed when its Impressum is in the new city.**
+   Why: one lead per firm, research kept; the Impressum (legal address) names the head office.
+   Undo: `excluded = NULL` on the twin and rerun cleanup without the re-home (discovery._rehome).
+2. **Insurer and bank agency domains never match across leads** (allianz.de, ergo.de, ... volksbank*).
+   Why: agencies share one domain but are separate firms (Allianz agency in Düsseldorf was made an
+   office of a Hamburg Hausverwaltung with a wrong listed website).
+3. **Franchise and broker chains (Engel & Völkers, Von Poll, PlanetHome, ...) stay merged across
+   cities** as one lead with offices. Why: they are brokers (forced tier C) and KPI 13 has no Fit points.
+4. **Municipal housing companies: none hard-coded.** GAG, SWD and WGH Hilden are VdW RW members;
+   no Langenfeld municipal company could be verified.
+5. **Gap fill run for all 4 cities** (172 searches, ~$9). Why: Düsseldorf association recall 73%
+   (below the 80% target), Köln 85%.
+6. **250 sample = multi-city firms first (cap 50), then a random mix proportional to each city's
+   qualified leads (2/3 likely managers, 1/3 other).** Brokers (forced tier C) are left out of the
+   sample: their Deep pass is the light tier-C search and the 250 Deep budget is better spent on
+   managers. Sample drawn after Qualify, so leads Qualify excluded (not a manager) are not picked.
+7. **Sheet = all 250 sample leads, best first** (tier, then Fit, Access), plus the full view of every
+   qualified lead of the 4 cities.

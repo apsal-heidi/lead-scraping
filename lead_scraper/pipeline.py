@@ -12,6 +12,8 @@
     python -m lead_scraper.pipeline score --batch hamburg
     python -m lead_scraper.pipeline reviews --batch hamburg --test-leads 40 --max-requests 60 [--dry-run]
     python -m lead_scraper.pipeline export --batch hamburg
+    # several batches: --batch koeln,duesseldorf,hilden,langenfeld; sample_m4b --sample TAG --size 250 --multi-cap 50
+    # export --batch ... --sample TAG --tiers A,B,C --n 250  -> sales view = whole sample, best first
     python -m lead_scraper.pipeline report --batch hamburg
 
 Every step only touches leads that still need it (research_status), so an interrupted run
@@ -35,9 +37,35 @@ SEARCH_KPIS = (5, 7, 8, 11, 4, 6, 1, 2, 10, 3)
 SAMPLE = None   # set from --sample in main()
 
 
+M4B_BATCHES = ('koeln', 'duesseldorf', 'hilden', 'langenfeld')
+
+
+def _batches(batch):
+    """--batch may be one batch or a comma-separated list (M4b: all four cities)."""
+    return [b for b in str(batch).split(',') if b]
+
+
+def _batch_in(batch, col='batch'):
+    bs = _batches(batch)
+    return f"{col} IN ({','.join('?' * len(bs))})", bs
+
+
+def _tag(batch):
+    bs = _batches(batch)
+    return 'm4b' if set(bs) == set(M4B_BATCHES) else '+'.join(bs)
+
+
+def _each(fn, batch, *args, **kw):
+    """Run a per-batch step for every batch of a comma list: single batch = its result, else {batch: result}."""
+    bs = _batches(batch)
+    if len(bs) == 1:
+        return fn(bs[0], *args, **kw)
+    return {b: fn(b, *args, **kw) for b in bs}
+
+
 def _leads(db, batch, status=None, limit=None, with_website=None, skip=None):
-    sql = 'SELECT * FROM leads WHERE excluded IS NULL AND batch=?'
-    args = [batch]
+    cond, args = _batch_in(batch)
+    sql = f'SELECT * FROM leads WHERE excluded IS NULL AND {cond}'
     if SAMPLE:      # one tag or several, comma-separated (export across samples)
         tags = SAMPLE.split(',')
         sql += f" AND sample IN ({','.join('?' * len(tags))})"
@@ -142,31 +170,109 @@ def step_sample_priority(db, batch, tag, size):
     return {'sample': tag, 'size': len(ranked), 'members': by.get(0, 0), 'housing': by.get(1, 0), 'pm': by.get(2, 0)}
 
 
+def _likely_split(db, rows_):
+    """(likely managers, other) ids: category property_management / housing_cooperative, association
+    member, a management term in the name, or name classifier = property_manager."""
+    from lead_scraper.discovery import MGMT_TERM_RX, fold
+    members = {r['lead_id'] for r in core.rows(db, "SELECT DISTINCT lead_id FROM facts WHERE pass='directory'")}
+    likely = [r['id'] for r in rows_ if r['category'] in PRIORITY_CATEGORIES or r['id'] in members
+              or MGMT_TERM_RX.search(fold(r['name'])) or r['name_label'] == 'property_manager']
+    ls = set(likely)
+    return likely, [r['id'] for r in rows_ if r['id'] not in ls]
+
+
+def _draw(rnd, likely, other, need):
+    """2/3 from likely, 1/3 from other, random; a short part is topped up from the other. -> (picked, k_likely)"""
+    k1 = min(len(likely), round(need * 2 / 3))
+    pick = rnd.sample(likely, k1)
+    pick += rnd.sample(other, min(len(other), need - k1))
+    if len(pick) < need:                                  # other part is short: more managers
+        left = [i for i in likely if i not in set(pick)]
+        pick += rnd.sample(left, min(len(left), need - len(pick)))
+    return pick, k1
+
+
 def step_sample(db, batch, tag, size, seed=1):
     """Tag a research sample: 2/3 from leads that look like managers (category property_management /
     housing_cooperative, association member, a management term in the name, or name classifier =
     property_manager),
     1/3 from the rest, random within each part. Already researched leads of the batch stay in."""
     import random
-    from lead_scraper.discovery import MGMT_TERM_RX, fold
     pool = core.rows(db, 'SELECT id, name, category, name_label, research_status, sample FROM leads '
                          'WHERE batch=? AND excluded IS NULL ORDER BY id', (batch,))
     done = [r['id'] for r in pool if r['research_status'] != 'not_started' or r['sample'] == tag]
     rest = [r for r in pool if r['id'] not in set(done)]
-    members = {r['lead_id'] for r in core.rows(db, "SELECT DISTINCT lead_id FROM facts WHERE pass='directory'")}
-    likely = [r['id'] for r in rest if r['category'] in PRIORITY_CATEGORIES or r['id'] in members
-              or MGMT_TERM_RX.search(fold(r['name'])) or r['name_label'] == 'property_manager']
-    other = [r['id'] for r in rest if r['id'] not in set(likely)]
-    rnd = random.Random(seed)
-    need = max(0, size - len(done))
-    k1 = min(len(likely), round(need * 2 / 3))
-    pick = rnd.sample(likely, k1)
-    pick += rnd.sample(other, min(len(other), need - k1))
+    likely, other = _likely_split(db, rest)
+    pick, k1 = _draw(random.Random(seed), likely, other, max(0, size - len(done)))
     ids = done + pick
     db.executemany('UPDATE leads SET sample=? WHERE id=?', [(tag, i) for i in ids])
     db.commit()
     return {'sample': tag, 'size': len(ids), 'already_researched': len(done),
             'likely_managers': k1, 'other': len(pick) - k1}
+
+
+def _quotas(need, counts, caps):
+    """Split `need` over batches proportional to counts (largest remainder), at least 1 per batch with
+    capacity, never above caps; a shortfall goes to batches with spare capacity (largest first)."""
+    total = sum(counts.values()) or 1
+    q = {b: need * c // total for b, c in counts.items()}
+    for b in sorted(counts, key=lambda b: (-(need * counts[b] % total), b))[:need - sum(q.values())]:
+        q[b] += 1
+    for b in counts:
+        if q[b] == 0 and caps[b] > 0 and need >= len(counts):
+            donor = max(q, key=lambda x: q[x])
+            if q[donor] > 1:
+                q[donor] -= 1
+                q[b] = 1
+    q = {b: min(v, caps[b]) for b, v in q.items()}
+    short = need - sum(q.values())
+    for b in sorted(counts, key=lambda b: (-counts[b], b)):
+        add = min(short, caps[b] - q[b])
+        q[b] += add
+        short -= add
+    return q
+
+
+def step_sample_m4b(db, batch, tag, size=250, multi_cap=50, seed=1):
+    """M4b Deep sample across several batches: (a) multi-city firms first (a found KPI 13 office in another
+    city than the lead's own, most distinct office cities first, at most multi_cap), (b) the rest split
+    over the batches proportional to their eligible leads (min 1 each), 2/3 likely managers / 1/3 other.
+    Eligible = not excluded, not a broker, qualify finished. Leads already carrying the tag stay in."""
+    import json
+    import random
+    cond, bs = _batch_in(batch)
+    elig = core.rows(db, f"SELECT id, name, category, name_label, batch, city, sample FROM leads WHERE {cond} "
+                         "AND excluded IS NULL AND (broker IS NULL OR broker='') "
+                         "AND research_status IN ('qualify_done', 'deep_done') ORDER BY id", bs)
+    kept = {r['id'] for r in core.rows(db, f'SELECT id FROM leads WHERE {cond} AND sample=?', bs + [tag])}
+    cities: dict[str, set] = {}
+    for f in core.rows(db, "SELECT lead_id, value_json FROM facts WHERE kpi=13 AND status='found'"):
+        c = core.norm((json.loads(f['value_json']) or {}).get('city')).casefold()
+        if c:
+            cities.setdefault(f['lead_id'], set()).add(c)
+    multi = {}
+    for r in elig:
+        other_cities = cities.get(r['id'], set()) - {core.norm(r['city']).casefold()}
+        if other_cities:
+            multi[r['id']] = len(other_cities)
+    order = sorted(multi, key=lambda i: (-multi[i], i))
+    kept_multi = [i for i in order if i in kept]
+    m_new = [i for i in order if i not in kept][:max(0, min(multi_cap - len(kept_multi), size - len(kept)))]
+    chosen = set(kept) | set(m_new)
+    need = max(0, size - len(chosen))
+    byb = {b: [r for r in elig if r['batch'] == b] for b in bs}
+    pools = {b: [r for r in rs if r['id'] not in chosen] for b, rs in byb.items()}
+    q = _quotas(need, {b: len(rs) for b, rs in byb.items()}, {b: len(p) for b, p in pools.items()})
+    picked = {}
+    for b in bs:
+        likely, other = _likely_split(db, pools[b])
+        picked[b], _ = _draw(random.Random(f'{seed}-{b}'), likely, other, q[b])
+    chosen |= {i for v in picked.values() for i in v}
+    db.executemany('UPDATE leads SET sample=? WHERE id=?', [(tag, i) for i in sorted(chosen)])
+    db.commit()
+    per = {b: core.rows(db, 'SELECT count(*) n FROM leads WHERE batch=? AND sample=?', (b, tag))[0]['n'] for b in bs}
+    return {'sample': tag, 'size': len(chosen), 'per_batch': per, 'multi_city': len(kept_multi) + len(m_new),
+            'eligible': {b: len(rs) for b, rs in byb.items()}, 'kept': len(kept)}
 
 
 def _attempt(db, lead, step, fn, guard, held):
@@ -270,8 +376,9 @@ def step_qualify(db, batch, limit=None, workers=8, only=None, guard=None, retry_
            'failed': len(core.failed_ids(db, 'qualify') & {l['id'] for l in todo})}
     if guard is not None:
         out['guard'] = guard.report()
-    sisters = core.rows(db, "SELECT id FROM leads WHERE batch=? AND source='broker_sister' "
-                            "AND research_status='not_started'", (batch,))
+    cond, bs = _batch_in(batch)
+    sisters = core.rows(db, f"SELECT id FROM leads WHERE {cond} AND source='broker_sister' "
+                            "AND research_status='not_started'", bs)
     if only is None and sisters and not (guard and guard.reason):   # sister firms found just now: same step
         out['broker_sisters'] = step_qualify(db, batch, None, workers, only={r['id'] for r in sisters}, guard=guard)
     return out
@@ -535,9 +642,9 @@ def step_export(db, batch, n=40, tiers=None):
     from lead_scraper import export
     ids = _ids(db, batch)
     test = top_tier_leads(db, batch, ids, tiers, n) if tiers else export.select_test_leads(db, batch, n=n, lead_ids=ids)
-    sales = export.export_batch(db, batch, sales_lead_ids=test, lead_ids=ids,
-                                tag=f"{batch}-{SAMPLE.replace(',', '+')}" if SAMPLE else None)
-    return {'sales_rows': len(sales) - 1, 'tag': f"{batch}-{SAMPLE.replace(',', '+')}" if SAMPLE else batch}
+    tag = f"{_tag(batch)}-{SAMPLE.replace(',', '+')}" if SAMPLE else _tag(batch)
+    sales = export.export_batch(db, batch, sales_lead_ids=test, lead_ids=ids, tag=tag)
+    return {'sales_rows': len(sales) - 1, 'tag': tag}
 
 
 def step_report(db, batch):
@@ -574,13 +681,15 @@ def _guard(a):
 
 def main(argv=None):
     p = argparse.ArgumentParser(prog='lead_scraper.pipeline')
-    p.add_argument('step', choices=['discover', 'osm', 'directories', 'fill', 'classify', 'sample', 'qualify', 'deep', 'context', 'score',
+    p.add_argument('step', choices=['discover', 'osm', 'directories', 'fill', 'classify', 'sample', 'sample_m4b', 'qualify', 'deep', 'context', 'score',
                                     'reviews', 'linkedin', 'export', 'report', 'cache'])
     p.add_argument('city', nargs='?')
     p.add_argument('--batch', default='hamburg')
     p.add_argument('--sample', help='research sample tag (leads.sample)')
     p.add_argument('--size', type=int, default=150, help='sample: number of leads')
     p.add_argument('--tiers', help='export: only these tiers in the sales view, e.g. A,B')
+    p.add_argument('--multi-cap', type=int, default=50, help='sample_m4b: max multi-city firms')
+    p.add_argument('--n', type=int, help='export/linkedin with --tiers: leads in the sales view (default --test-leads)')
     p.add_argument('--priority', action='store_true', help='sample: members, then housing companies, then managers')
     p.add_argument('--limit', type=int)
     p.add_argument('--workers', type=int, default=8)
@@ -598,7 +707,7 @@ def main(argv=None):
     p.add_argument('--full', action='store_true', help='directories: complete member lists')
     a = p.parse_args(argv)
     global SAMPLE
-    SAMPLE = a.sample if a.step != 'sample' else None
+    SAMPLE = a.sample if a.step not in ('sample', 'sample_m4b') else None
     db = core.connect()
     if a.step == 'discover':
         r = step_discover(db, a.city or 'hamburg', a.toy)
@@ -612,6 +721,8 @@ def main(argv=None):
         r = step_classify(db, a.batch, a.limit, a.dry_run)
     elif a.step == 'sample':
         r = (step_sample_priority if a.priority else step_sample)(db, a.batch, a.sample or 'pilot1', a.size)
+    elif a.step == 'sample_m4b':
+        r = step_sample_m4b(db, a.batch, a.sample or 'm4b-deep', a.size if a.size != 150 else 250, a.multi_cap)
     elif a.step in ('qualify', 'deep') and a.dry_run:
         r = estimate_cost(db, a.batch, a.step, a.limit, a.retry_failed)
     elif a.step == 'qualify':
@@ -621,17 +732,17 @@ def main(argv=None):
     elif a.step == 'cache':
         r = step_cache(db, a.prune, a.days, a.apply)
     elif a.step == 'context':
-        r = step_context(db, a.batch)
+        r = _each(lambda b: step_context(db, b), a.batch)
     elif a.step == 'score':
-        r = step_score(db, a.batch)
+        r = _each(lambda b: step_score(db, b), a.batch)
     elif a.step == 'reviews':
-        r = step_reviews(db, a.batch, a.max_requests, a.dry_run)
+        r = _each(lambda b: step_reviews(db, b, a.max_requests, a.dry_run), a.batch)
     elif a.step == 'linkedin':
-        r = step_linkedin(db, a.batch, a.tiers.split(',') if a.tiers else None, a.test_leads)
+        r = step_linkedin(db, a.batch, a.tiers.split(',') if a.tiers else None, a.n or a.test_leads)
     elif a.step == 'export':
-        r = step_export(db, a.batch, a.test_leads, a.tiers.split(',') if a.tiers else None)
+        r = step_export(db, a.batch, a.n or a.test_leads, a.tiers.split(',') if a.tiers else None)
     else:
-        r = step_report(db, a.batch)
+        r = _each(lambda b: step_report(db, b), a.batch)
     print(json.dumps(r, ensure_ascii=False, indent=2, default=str) if not isinstance(r, int) else r)
 
 
