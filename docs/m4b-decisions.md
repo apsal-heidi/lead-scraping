@@ -15,7 +15,7 @@ decisions later. Each entry: decision, why, how to undo.
    no Langenfeld municipal company could be verified.
 5. **Gap fill run for all 4 cities** (172 searches, ~$9). Why: Düsseldorf association recall 73%
    (below the 80% target), Köln 85%.
-6. **250 sample = multi-city firms first (cap 50), then a random mix proportional to each city's
+6. **Deep sample (cut to 100 by the user, 7 Dec 2026; was 250) = multi-city firms first (cap 20), then a random mix proportional to each city's
    qualified leads (2/3 likely managers, 1/3 other).** Brokers (forced tier C) are left out of the
    sample: their Deep pass is the light tier-C search and the 250 Deep budget is better spent on
    managers. Sample drawn after Qualify, so leads Qualify excluded (not a manager) are not picked.
@@ -29,3 +29,7 @@ decisions later. Each entry: decision, why, how to undo.
     Köln paused after its website searches ($22, cached, not lost); Düsseldorf 500 first, then Köln 500,
     then all of Hilden (80) and Langenfeld (64). The first 500 by lead id (effectively random), not by
     Fit. The 250 Deep sample is drawn from these ~1,150 qualified leads.
+11. **User change: speed over size.** Qualify cut to Düsseldorf 200, Köln 200, Hilden and Langenfeld all;
+    Deep on 100 (multi-city cap 20) instead of 250. Purpose of the run: check that the extras
+    (KPIs 12–16, brokers, guessed e-mail) are fetched properly. Deep can be topped up to 250 later
+    (sample_m4b is idempotent: rerun with --size 250 keeps the 100).

@@ -366,3 +366,89 @@ def test_extract_many_overflow_falls_back_to_extract_lead(tmp_path):
     res = extract.extract_many(db, ['L1'], workers=1, client=c, today=T, guard=g)
     assert not res[0].get('error') and g.reason is None
     assert budgets == [extract.MAX_OUTPUT_TOKENS, 2 * extract.MAX_OUTPUT_TOKENS]   # no repeat of the failing call
+
+
+# ------------------------------------------------------------------ parallel website search in qualify (7 Dec 2026)
+def _par_setup(deep_db, monkeypatch, *, nosite=True):
+    from lead_scraper import broker, context, crawl, search
+    deep_db.execute("UPDATE leads SET research_status='not_started', website=?", ('' if nosite else 'https://old.de',))
+    deep_db.commit()
+    monkeypatch.setattr(crawl, 'crawl_many', lambda db, leads, workers=1: [])
+    monkeypatch.setattr(crawl, 'fetch_urls', lambda *a, **k: {})
+    monkeypatch.setattr(context, 'run', lambda db, ids: {})
+    monkeypatch.setattr(context, 'overture_offices', lambda db, ids: {})
+    monkeypatch.setattr(broker, 'run', lambda db, ids: {})
+    monkeypatch.setattr(extract, 'extract_many', lambda db, ids, workers=1, guard=None, **kw: [])
+    return search, crawl
+
+
+def test_qualify_site_search_parallel_applies_and_records_failures(deep_db, monkeypatch):
+    search, _ = _par_setup(deep_db, monkeypatch)
+    state = {'cur': 0, 'max': 0}
+    lock = threading.Lock()
+
+    def fake_find(db, lead):
+        with lock:
+            state['cur'] += 1
+            state['max'] = max(state['max'], state['cur'])
+        time.sleep(0.15)
+        with lock:
+            state['cur'] -= 1
+        if lead['id'] == 'L2':
+            raise RuntimeError('boom')
+        return [{'url': f"https://{lead['id'].lower()}.de", 'kind': 'own_site', 'confidence': 'high', 'seen': True}]
+    monkeypatch.setattr(search, 'find_website', fake_find)
+    pipeline.step_qualify(deep_db, 'b1', workers=4)
+    assert state['max'] > 1
+    sites = {r['id']: r['website'] for r in core.rows(deep_db, 'SELECT id, website FROM leads')}
+    assert sites['L0'] == 'https://l0.de/' and sites['L5'] == 'https://l5.de/' and not sites['L2']
+    assert core.failed_ids(deep_db, 'qualify') == {'L2'}
+
+
+def test_qualify_site_search_respects_guard(deep_db, monkeypatch):
+    search, _ = _par_setup(deep_db, monkeypatch)
+    calls = []
+
+    class G:
+        n = 0
+
+        def can_start(self):
+            return len(calls) + len(pend) < 2
+
+        def record(self, ok):
+            pass
+
+        def report(self):
+            return {}
+    pend = []
+    monkeypatch.setattr(search, 'find_website', lambda db, lead: calls.append(lead['id']) or [])
+    pipeline.step_qualify(deep_db, 'b1', workers=1, guard=G())
+    assert len(calls) == 2
+
+
+def test_qualify_dead_site_replacement_parallel(deep_db, monkeypatch):
+    search, crawl = _par_setup(deep_db, monkeypatch, nosite=False)
+    crawled = []
+
+    def fake_crawl(db, leads, workers=1):
+        crawled.append(sorted((l['id'], l['website']) for l in leads))
+        if len(crawled) == 1:
+            return [{'lead_id': l['id'], 'dead_site': True} for l in leads if l['id'] in ('L0', 'L1')]
+        return []
+    monkeypatch.setattr(crawl, 'crawl_many', fake_crawl)
+    state = {'cur': 0, 'max': 0}
+    lock = threading.Lock()
+
+    def fake_find(db, lead):
+        with lock:
+            state['cur'] += 1
+            state['max'] = max(state['max'], state['cur'])
+        time.sleep(0.15)
+        with lock:
+            state['cur'] -= 1
+        return [{'url': f"https://new-{lead['id'].lower()}.de", 'kind': 'own_site', 'confidence': 'high', 'seen': True}]
+    monkeypatch.setattr(search, 'find_website', fake_find)
+    r = pipeline.step_qualify(deep_db, 'b1', workers=4)
+    assert state['max'] > 1 and r['dead_site_replaced'] == 2
+    assert crawled[1] == [('L0', 'https://new-l0.de/'), ('L1', 'https://new-l1.de/')]
+    assert core.rows(deep_db, "SELECT website FROM leads WHERE id='L0'")[0]['website'] == 'https://new-l0.de/'

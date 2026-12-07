@@ -294,6 +294,54 @@ def _attempt(db, lead, step, fn, guard, held):
     return out
 
 
+def _search_parallel(db, leads, search_fn, workers, guard, held):
+    """Run search_fn(conn, lead) for each lead in worker threads (window of `workers` in flight, guard.can_start
+    checked before each submit). Each call gets its own sqlite connection (threads must not share db).
+    Returns [(lead, result)] for successes, in completion order; failures are recorded and the lead held."""
+    import sqlite3
+    from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+    path = next((r[2] for r in db.execute('PRAGMA database_list') if r[1] == 'main'), '')
+
+    def work(lead):
+        if not path:                    # in-memory db: cannot open a second connection
+            return search_fn(db, lead)
+        conn = sqlite3.connect(path, timeout=120)
+        conn.row_factory = sqlite3.Row
+        conn.execute('PRAGMA busy_timeout=120000')
+        try:
+            return search_fn(conn, lead)
+        finally:
+            conn.close()
+    done_ok, pending = [], {}
+    queue = list(leads)
+
+    def collect(fs):
+        for f in fs:
+            lead = pending.pop(f)
+            try:
+                res = f.result()
+            except Exception as e:  # noqa: BLE001 - one lead must not stop the batch
+                core.record_failure(db, lead['id'], 'qualify', f'{type(e).__name__}: {e}')
+                held.add(lead['id'])
+                if guard is not None:
+                    guard.record(False)
+                continue
+            if guard is not None:
+                guard.record(True)
+            done_ok.append((lead, res))
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+        while queue or pending:
+            while queue and len(pending) < max(1, workers):
+                lead = queue.pop(0)
+                if guard is not None and not guard.can_start():
+                    held.add(lead['id'])
+                    continue
+                pending[ex.submit(work, lead)] = lead
+            if pending:
+                collect(wait(list(pending), return_when=FIRST_COMPLETED).done)
+    return done_ok
+
+
 def step_qualify(db, batch, limit=None, workers=8, only=None, guard=None, retry_failed=False):
     """Qualify pass (PLAN 5.1 steps 1-6c) for leads not yet qualified. A lead that raises is recorded in
     lead_failures and stays not_started, so the next run picks it up; retry_failed runs only those.
@@ -307,17 +355,17 @@ def step_qualify(db, batch, limit=None, workers=8, only=None, guard=None, retry_
     todo = [l for l in _leads(db, batch, status='not_started', limit=limit, skip=gave)
             if only is None or l['id'] in only]
 
-    def find_site(lead):
-        results = search.find_website(db, lead)
+    def find_site(lead, results):
         site = search.best_website(results)
         if site:
             db.execute('UPDATE leads SET website=? WHERE id=?', (site, lead['id']))
             db.commit()
         elif results:
             crawl.fetch_urls(db, lead, [r['url'] for r in results[:4]], kind='search')
-    # step 1: find a website for leads without one
-    for lead in [l for l in todo if not l['website']]:
-        _attempt(db, lead, 'qualify', lambda lead=lead: find_site(lead), guard, held)
+    # step 1: find a website for leads without one (searches in parallel, results applied on this thread)
+    for lead, results in _search_parallel(db, [l for l in todo if not l['website']], search.find_website,
+                                          workers, guard, held):
+        _attempt(db, lead, 'qualify', lambda lead=lead, results=results: find_site(lead, results), None, held)
     todo = [l for l in _leads(db, batch, status='not_started', limit=limit, skip=gave)
             if (only is None or l['id'] in only) and l['id'] not in held]
     # step 2: crawl own sites
@@ -331,19 +379,26 @@ def step_qualify(db, batch, limit=None, workers=8, only=None, guard=None, retry_
             and not r.get('error')}
     replaced = 0
 
-    def replace_site(lead):
+    to_crawl = []
+
+    def replace_site(lead, results):
         nonlocal replaced
-        results = search.find_website(db, lead)
         site = search.best_website(results)
         if site and core.domain(site) != core.domain(lead['website']):
             db.execute('UPDATE leads SET website=? WHERE id=?', (site, lead['id']))
             db.commit()
-            crawl.crawl_many(db, [{**lead, 'website': site}], workers=1)
+            to_crawl.append({**lead, 'website': site})
             replaced += 1
         elif results:
             crawl.fetch_urls(db, lead, [r['url'] for r in results[:4]], kind='search')
-    for lead in [l for l in todo if l['id'] in dead]:
-        _attempt(db, lead, 'qualify', lambda lead=lead: replace_site(lead), guard, held)
+    for lead, results in _search_parallel(db, [l for l in todo if l['id'] in dead], search.find_website,
+                                          workers, guard, held):
+        _attempt(db, lead, 'qualify', lambda lead=lead, results=results: replace_site(lead, results), None, held)
+    if to_crawl:
+        for r in crawl.crawl_many(db, to_crawl, workers=workers) or []:
+            if r.get('error'):
+                core.record_failure(db, r['lead_id'], 'qualify', r['error'])
+                held.add(r['lead_id'])
     todo = [l for l in todo if l['id'] not in held]
     # steps 3-6: extract + checks + non-target check + associations
     ids = [l['id'] for l in todo if core.rows(db, 'SELECT 1 FROM pages WHERE lead_id=? LIMIT 1', (l['id'],))]
