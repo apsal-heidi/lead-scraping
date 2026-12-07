@@ -44,7 +44,8 @@ DIRECTORY_HOSTS = ('gelbeseiten.de', '11880.com', 'dasoertliche.de', 'dastelefon
                    'yelp.de', 'yelp.com', 'werkenntdenbesten.de', 'firmenwissen.de',
                    'northdata.de', 'northdata.com', 'unternehmensregister.de',
                    'handelsregister.de', 'companyhouse.de', 'firmania.de', 'wlw.de',
-                   'stadtbranchenbuch.com', 'hamburg.de', 'berlin.de', 'kununu.com',
+                   'stadtbranchenbuch.com', 'hamburg.de', 'berlin.de', 'koeln.de', 'stadt-koeln.de',
+                   'duesseldorf.de', 'hilden.de', 'langenfeld.de', 'kununu.com',
                    'vdiv.de', 'bvi-verwalter.de', 'immobilienscout24.de', 'immowelt.de',
                    'immonet.de', 'kleinanzeigen.de', 'wohnungsboerse.net', 'meinsoftware')
 # Association member directories: never the company's own site, but good evidence pages for the

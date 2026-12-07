@@ -219,3 +219,12 @@ def test_city_area_decides_for_elements_without_address():
     q = osm.build_query(HH.bbox, osm.CITY_AREAS['hamburg'])
     assert '"ISO3166-2"="DE-HH"' in q and f'make {osm.AREA_MARKER}' in q
     assert osm.cache_path(HH.bbox) != osm.cache_path(HH.bbox, osm.CITY_AREAS['hamburg'])
+
+
+def test_nrw_city_areas():
+    for key, ags in (('koeln', '05315000'), ('duesseldorf', '05111000'), ('hilden', '05158016'),
+                     ('langenfeld', '05158020')):
+        city, bbox = d.batch_city(key)
+        q = osm.build_query(bbox, osm.CITY_AREAS[key])
+        assert f'["boundary"="administrative"]["de:amtlicher_gemeindeschluessel"="{ags}"]' in q
+        assert f'make {osm.AREA_MARKER}' in q and f'[bbox:{bbox[1]},{bbox[0]},{bbox[3]},{bbox[2]}]' in q

@@ -52,7 +52,12 @@ NAMED_KEYS = ('office', 'shop', 'company')    # any of these + a management name
 # Most OSM offices carry no addr:* tags, so the bbox alone can't tell Hamburg from Norderstedt.
 # The same query also lists which elements lie inside the city's boundary area; it decides for
 # elements without postcode and city. Cities without an entry use the address rule only.
-CITY_AREAS = {'hamburg': '["ISO3166-2"="DE-HH"]["boundary"="administrative"]'}
+# M4b (7 Dec 2026): the NRW cities by amtlicher Gemeindeschluessel (checked on Overpass:
+# Duesseldorf and Koeln admin_level 6, Hilden and Langenfeld (Rheinland) admin_level 8).
+CITY_AREAS = {'hamburg': '["ISO3166-2"="DE-HH"]["boundary"="administrative"]',
+              **{k: f'["boundary"="administrative"]["de:amtlicher_gemeindeschluessel"="{ags}"]'
+                 for k, ags in (('duesseldorf', '05111000'), ('koeln', '05315000'),
+                                ('hilden', '05158016'), ('langenfeld', '05158020'))}}
 AREA_MARKER = 'in_city_area'
 
 

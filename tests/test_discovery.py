@@ -225,3 +225,67 @@ def test_dedup_ignores_listing_subdomains_and_prefers_non_caretaker_name():
 ])
 def test_is_broker_name(name, broker):
     assert d.is_broker_name(name) is broker
+
+
+# ------------------------------------------------------------ M4b cities (7 Dec 2026)
+def test_nrw_cities_configured():
+    for key, name in (('koeln', 'Köln'), ('duesseldorf', 'Düsseldorf'), ('hilden', 'Hilden'),
+                      ('langenfeld', 'Langenfeld')):
+        c = d.CITIES[key]
+        assert c.name == name and c.state == 'Nordrhein-Westfalen' and c.region == 'DE-NW'
+        assert c.wave == 'm4b' and c.postcode_sufficient and c.toy_bbox
+        assert d.batch_city(key) == (c, c.bbox) and d.batch_city(key + '-toy')[1] == c.toy_bbox
+    assert not d.CITIES['hamburg'].postcode_sufficient
+
+
+@pytest.mark.parametrize('key,kw,expected', [
+    ('koeln', dict(locality='Ehrenfeld', postcode='50823'), True),      # district not listed
+    ('koeln', dict(locality='Porz', postcode='51145'), True),
+    ('koeln', dict(locality='Cologne', postcode='50667'), True),        # alias
+    ('koeln', dict(locality='Koeln', postcode=None), True),
+    ('koeln', dict(locality='Leverkusen', postcode='51373'), False),
+    ('duesseldorf', dict(locality='Oberkassel', postcode='40545'), True),
+    ('duesseldorf', dict(locality='Dusseldorf', postcode='40213'), True),
+    ('duesseldorf', dict(locality='Meerbusch', postcode='40667'), False),
+    ('duesseldorf', dict(locality='Neuss', postcode='41460'), False),
+    ('hilden', dict(locality='Hilden', postcode='40721'), True),
+    ('hilden', dict(locality='Mitte', postcode='40723'), True),
+    ('hilden', dict(locality='Monheim am Rhein', postcode='40789'), False),
+    ('langenfeld', dict(locality='Langenfeld (Rheinland)', postcode='40764'), True),
+    ('langenfeld', dict(locality='Richrath', postcode='40764'), True),
+    ('langenfeld', dict(locality='Monheim am Rhein', postcode='40789'), False),
+    ('koeln', dict(country='AT', postcode='50667'), False),
+])
+def test_in_city_nrw(key, kw, expected):
+    assert d.in_city(rec('x', 'Foo Hausverwaltung', **kw), d.CITIES[key]) is expected
+
+
+def test_city_words_generic():
+    for w in ('koeln', 'duesseldorf', 'hilden', 'langenfeld', 'rheinland', 'nrw'):
+        assert w in d.GENERIC_TOKENS
+    assert d.name_stem('Kölner Hausverwaltung Müller GmbH') == d.name_stem('Hausverwaltung Müller GmbH')
+
+
+def test_germany_domain_index(tmp_path):
+    import duckdb
+    p = tmp_path / 'de.parquet'
+    c = duckdb.connect()
+    c.execute("""COPY (SELECT * FROM (VALUES
+        ('a', {'primary': 'Acme Hausverwaltung Köln'}, ['https://www.acme-hv.de/koeln'], ['x'], [],
+         [{'locality': 'Köln', 'postcode': '50667', 'country': 'DE'}]),
+        ('b', {'primary': 'Acme Hausverwaltung Hamburg'}, ['http://acme-hv.de'], [], ['info@acme-hv.de'],
+         [{'locality': 'Hamburg', 'postcode': '20095', 'country': 'DE'}]),
+        ('c', {'primary': 'Solo'}, ['https://facebook.com/solo'], [], [],
+         [{'locality': 'Bonn', 'postcode': '53111', 'country': 'DE'}])
+    ) t(id, names, websites, phones, emails, addresses)) TO '%s' (FORMAT parquet)""" % p)
+    idx = d.germany_domain_index(p)
+    assert set(idx) == {'acme-hv.de'}
+    assert [(e['id'], e['city'], e['postcode']) for e in idx['acme-hv.de']] == \
+        [('a', 'Köln', '50667'), ('b', 'Hamburg', '20095')]
+    assert idx['acme-hv.de'][0]['name'] == 'Acme Hausverwaltung Köln'
+
+
+def test_fetch_overture_germany_cached(tmp_path):
+    out = tmp_path / 'germany-re.parquet'
+    out.write_bytes(b'')
+    assert d.fetch_overture_germany(out=out) == out      # cached: no network

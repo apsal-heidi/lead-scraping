@@ -40,6 +40,10 @@ class City:
     districts: tuple[str, ...] = ()                   # localities that count as the city
     toy_bbox: tuple[float, float, float, float] | None = None
     wave: str = 'pilot'
+    # 7 Dec 2026 (M4b, PLAN 4.2): postcode ranges that belong to no other municipality decide alone,
+    # so a record in range counts even when its locality is a district name we do not list.
+    postcode_sufficient: bool = False
+    aliases: tuple[str, ...] = ()                     # extra locality spellings ('Cologne', ...)
 
 
 HAMBURG_DISTRICTS = (
@@ -71,6 +75,36 @@ CITIES = {
         postcode_ranges=((20000, 21149), (22000, 22799), (27499, 27499)),
         districts=HAMBURG_DISTRICTS,
         toy_bbox=(9.90, 53.54, 9.96, 53.57),           # Altona
+    ),
+    # M4b test run, 7 Dec 2026: four NRW cities. Postcode ranges are exclusive to the city
+    # (checked against neighbours Leverkusen 51xxx, Meerbusch 40667, Neuss 41xxx, Monheim 40789).
+    'koeln': City(
+        key='koeln', name='Köln', state='Nordrhein-Westfalen', region='DE-NW', wave='m4b',
+        bbox=(6.77, 50.83, 7.17, 51.09),
+        postcode_ranges=((50667, 50999), (51061, 51149)),
+        postcode_sufficient=True, aliases=('Cologne', 'Koeln'),
+        toy_bbox=(6.93, 50.93, 6.97, 50.95),           # Altstadt / Neustadt
+    ),
+    'duesseldorf': City(
+        key='duesseldorf', name='Düsseldorf', state='Nordrhein-Westfalen', region='DE-NW', wave='m4b',
+        bbox=(6.68, 51.12, 6.95, 51.36),
+        postcode_ranges=((40210, 40629),),
+        postcode_sufficient=True, aliases=('Dusseldorf', 'Duesseldorf'),
+        toy_bbox=(6.77, 51.21, 6.81, 51.24),           # Stadtmitte / Carlstadt
+    ),
+    'hilden': City(
+        key='hilden', name='Hilden', state='Nordrhein-Westfalen', region='DE-NW', wave='m4b',
+        bbox=(6.89, 51.14, 6.99, 51.20),
+        postcode_ranges=((40721, 40724),),
+        postcode_sufficient=True,
+        toy_bbox=(6.93, 51.16, 6.96, 51.18),           # Zentrum
+    ),
+    'langenfeld': City(
+        key='langenfeld', name='Langenfeld', state='Nordrhein-Westfalen', region='DE-NW', wave='m4b',
+        bbox=(6.90, 51.06, 7.02, 51.14),
+        postcode_ranges=((40764, 40764),),
+        postcode_sufficient=True, aliases=('Langenfeld (Rheinland)', 'Langenfeld Rheinland'),
+        toy_bbox=(6.94, 51.10, 6.97, 51.12),           # Zentrum
     ),
 }
 
@@ -204,8 +238,12 @@ def in_city(rec: dict, city: City) -> bool:
         pc_ok = any(lo <= n <= hi for lo, hi in city.postcode_ranges)
     if pc_ok is False:
         return False
-    loc_is_city = bool(loc) and (loc.startswith(cname) or loc in {_loc_key(d) for d in city.districts})
+    names = {cname} | {_loc_key(x) for x in city.aliases}
+    loc_is_city = bool(loc) and (any(loc.startswith(n) for n in names)
+                                 or loc in {_loc_key(d) for d in city.districts})
     if loc_is_city:
+        return True
+    if pc_ok and city.postcode_sufficient:  # exclusive postcode range, locality may be any district
         return True
     if not loc and pc_ok:  # no locality: trust a valid postcode only with the state code
         return (a.get('region') or '').upper() in {city.region, ''}
@@ -223,6 +261,7 @@ SOCIAL_HOSTS = {  # not a company website: website left empty, URL kept in raw_j
     'placestars.com', 'eatbu.com', 'eze.network', 'cylex.de', 'cylex-branchenbuch.de', 'firmania.de',
     'werkenntdenbesten.de', 'stadtbranchenbuch.com', 'branchenbuch.de', 'yellowmap.de', 'hotfrog.de',
     'hamburg.de', 'berlin.de',
+    'koeln.de', 'stadt-koeln.de', 'duesseldorf.de', 'hilden.de', 'langenfeld.de',
 }
 SHARED_HOSTS = {  # real site, but the registrable domain is shared: never matched in dedup
     'jimdo.com', 'jimdosite.com', 'jimdofree.com', 'wix.com', 'wixsite.com', 'business.site',
@@ -235,7 +274,8 @@ FREEMAIL = {
     'gmx.de', 'gmx.net', 'gmx.at', 'web.de', 't-online.de', 'gmail.com', 'googlemail.com', 'yahoo.de',
     'yahoo.com', 'hotmail.de', 'hotmail.com', 'outlook.de', 'outlook.com', 'live.de', 'icloud.com',
     'me.com', 'aol.com', 'aol.de', 'freenet.de', 'arcor.de', 'posteo.de', 'mail.de', 'online.de',
-    'email.de', 'kabelmail.de', 'vodafone.de', 'versanet.de', 'alice.de', 'hamburg.de', '1und1.de',
+    'email.de', 'kabelmail.de', 'vodafone.de', 'versanet.de', 'alice.de', 'hamburg.de',
+    'koeln.de', 'stadt-koeln.de', 'duesseldorf.de', 'hilden.de', 'langenfeld.de', '1und1.de',
     'ewetel.net', 'htp-tel.de', 'wtnet.de', 'mailbox.org', 'protonmail.com', 'proton.me', 'msn.com',
 }
 PLATFORMS = SOCIAL_HOSTS | SHARED_HOSTS
@@ -297,6 +337,69 @@ def domain_keys(website: str | None, email: str | None) -> set[str]:
         if d and d not in PLATFORMS and d not in FREEMAIL:
             keys.add(d)
     return keys
+
+
+# Germany-wide extract (PLAN 4.2 row "Overture places, Germany-wide domain match", added 7 Dec 2026):
+# finds other offices of the same firm by website domain (KPI 13). Slim columns, DE only.
+GERMANY_BBOX = (5.8, 47.2, 15.1, 55.1)
+GERMANY_PARQUET = OVERTURE_DIR / 'germany-re.parquet'
+GERMANY_COLUMNS = 'id, names, websites, phones, emails, addresses, taxonomy'
+# Server-side name prefilter (SQL regex on the folded name); the precise rule is MGMT_NAME_RX.
+GERMANY_NAME_SQL = ('verwalt|bewirtschaft|management|wohnungsbau|wohnungsunternehmen|'
+                    'wohnungsgesellschaft|genossenschaft|bauverein')
+
+
+def _sql_list(items) -> str:
+    return '[' + ', '.join("'" + i.replace("'", "''") + "'" for i in sorted(items)) + ']'
+
+
+def fetch_overture_germany(refresh: bool = False, out: Path | None = None) -> Path:
+    """Copy target-category / management-name places in Germany to one local Parquet (cached)."""
+    out = out or GERMANY_PARQUET
+    if out.exists() and not refresh:
+        return out
+    import duckdb
+    x0, y0, x1, y1 = GERMANY_BBOX
+    cats = _sql_list(TARGET_CATEGORIES)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_suffix('.tmp.parquet')
+    c = duckdb.connect()
+    c.execute("INSTALL httpfs; LOAD httpfs; SET s3_region='us-west-2';")
+    folded = ("replace(replace(replace(replace(lower(names.primary), 'ä', 'ae'), 'ö', 'oe'), "
+              "'ü', 'ue'), 'ß', 'ss')")
+    c.execute(f"""COPY (
+        SELECT {GERMANY_COLUMNS}
+        FROM read_parquet('{S3_PLACES}', hive_partitioning=1)
+        WHERE bbox.xmin >= {float(x0)} AND bbox.xmax <= {float(x1)}
+          AND bbox.ymin >= {float(y0)} AND bbox.ymax <= {float(y1)}
+          AND list_extract(addresses, 1).country = 'DE'
+          AND (taxonomy.primary IN {cats}
+               OR list_has_any(taxonomy.alternates, {cats})
+               OR regexp_matches({folded}, '{GERMANY_NAME_SQL}'))
+    ) TO '{tmp}' (FORMAT parquet)""")
+    tmp.replace(out)
+    return out
+
+
+def germany_domain_index(path: Path | None = None) -> dict[str, list[dict]]:
+    """{registrable domain: [{name, city, postcode, id}, ...]} from the Germany extract.
+
+    Domains from websites and emails (platform hosts and freemail never count, see domain_keys);
+    the first address gives city and postcode. Rows without a usable domain are skipped.
+    """
+    index: dict[str, list[dict]] = {}
+    for rec in load_records(Path(path or GERMANY_PARQUET)):
+        a = first_address(rec)
+        entry = {'name': (rec.get('names') or {}).get('primary'), 'city': a.get('locality'),
+                 'postcode': a.get('postcode'), 'id': rec.get('id')}
+        keys = set()
+        for site in rec.get('websites') or ():
+            keys |= domain_keys(site, None)
+        for email in rec.get('emails') or ():
+            keys |= domain_keys(None, email)
+        for k in keys:
+            index.setdefault(k, []).append(entry)
+    return index
 
 
 # ---------------------------------------------------------------- 3. Overture record -> lead
@@ -384,7 +487,10 @@ LEGAL_TOKENS = {'gmbh', 'mbh', 'co', 'kg', 'ag', 'ug', 'eg', 'ek', 'e', 'k', 'v'
                 'se', 'partg', 'mbb', 'haftungsbeschraenkt', 'inh', 'inhaber', 'und', 'gesellschaft', 'ges'}
 GENERIC_TOKENS = LEGAL_TOKENS | {
     'hausverwaltung', 'hausverwaltungen', 'immobilien', 'immobilienverwaltung', 'verwaltung', 'verwaltungs',
-    'verwaltungsgesellschaft', 'hamburg', 'hamburger', 'management', 'property', 'service', 'services',
+    'verwaltungsgesellschaft', 'hamburg', 'hamburger', 'management',
+    # M4b cities (7 Dec 2026), folded
+    'koeln', 'koelner', 'cologne', 'duesseldorf', 'duesseldorfer', 'hilden', 'hildener', 'langenfeld',
+    'langenfelder', 'rheinland', 'rheinische', 'nrw', 'westfalen', 'property', 'service', 'services',
     'the', 'der', 'die', 'das', 'fuer', 'von', 'real', 'estate', 'weg', 'makler', 'immobilienmakler',
     'gruppe', 'group', 'holding', 'consulting', 'partner', 'wohnungsbau', 'wohnungsbaugesellschaft',
     'wohnungsbaugenossenschaft', 'baugenossenschaft', 'genossenschaft', 'grundstuecksverwaltung',
