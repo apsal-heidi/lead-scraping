@@ -179,3 +179,26 @@ def test_other_contacts_column():
     assert lines == ['Ben Ott – WEG-Verwalter – Barmbek – 0171 222',
                      'Cem Kaya – Betriebskostenabrechnung – 040 123456-9 (bei Name angegeben)',   # unconfirmed: marked
                      'Eva Mai – Leiterin Mietverwaltung']
+
+
+def test_full_view_context_columns(fx):
+    import json
+    fx.db.execute("UPDATE leads SET broker='website', broker_relation='broker_sister_pm', broker_link=? WHERE id='L1'",
+                  (json.dumps({'sister': {'lead_id': 'S1', 'name': 'Schmidt HV GmbH', 'website': 'https://s-hv.de',
+                                          'city': 'Hamburg'}}),))
+    fx.fact(14, {'ownership': 'vc_pe_owned', 'owner': 'Buena', 'source_type': 'news', 'publisher': 'KPMG Law'},
+            page=None, url='https://kpmg-law.de/x')
+    fx.fact(12, {'digital': True, 'kind': 'tool', 'term': 'casavi', 'source_type': 'own_site'})
+    fx.db.execute("UPDATE contacts SET email_guess=? WHERE lead_id='L1'",
+                  (json.dumps({'address': 'max.m@hv.de', 'confidence': 'high', 'pattern': 'first.last'}),))
+    score.score_lead(fx.db, 'L1', TODAY)                    # the score step runs before the export
+    leads, contacts, evidence = export.full_rows(fx.db, 'b1', TODAY)
+    row = dict(zip(leads[0], leads[1 + [r[leads[0].index('lead_id')] for r in leads[1:]].index('L1')]))
+    assert row['Tier'] == 'C' and row['Forced tier C'] == 'broker'
+    assert row['Broker relation'] == 'broker_sister_pm: Schmidt HV GmbH | https://s-hv.de | Hamburg | Lead S1'
+    assert row['Owner'].startswith('vc_pe_owned: Buena (Quelle: KPMG Law') and 'kpmg-law.de/x' in row['Owner']
+    assert row['Digital'] == 'yes: casavi'
+    assert row['E-Mail (geraten)'] == 'max.m@hv.de (geraten, hoch; Muster: first.last)'
+    assert any(e[1] == '14 ownership' and e[2] == 'vc_pe_owned: Buena [news, KPMG Law]' for e in evidence)
+    gi = contacts[0].index('E-Mail (geraten)')
+    assert any(c[0] == 'L1' and c[gi].startswith('max.m@hv.de (geraten') for c in contacts[1:])

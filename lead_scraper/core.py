@@ -42,7 +42,8 @@ PHONE_TYPE = ('mobile', 'direct_dial', 'other')
 STATUS = ('found', 'found_indirect', 'not_published', 'not_researched', 'rejected')
 KPI_NAMES = {1: 'portfolio_size', 2: 'segment', 3: 'personal_number', 4: 'contact_role',
              5: 'meter_setup', 6: 'meter_provider', 7: 'contract_end', 8: 'billing_method',
-             9: 'tenant_concerns', 10: 'association', 11: 'erp'}   # 11 = KPI 8b, under billing
+             9: 'tenant_concerns', 10: 'association', 11: 'erp',   # 11 = KPI 8b, under billing
+             12: 'digital', 13: 'cities_active', 14: 'ownership', 15: 'legal_history'}   # context, 0 points
 
 # ---------------------------------------------------------------- schema
 SCHEMA = '''

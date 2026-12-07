@@ -180,3 +180,40 @@ def test_only_fixed_phrases(fx):
     assert len(ls) == 5
     for l in ls:
         assert any(r.match(l.removeprefix('• ')) for r in regs), l
+
+
+# ---------------------------------------------------------------- context points (7 Dec 2026)
+def test_vc_owner_first_with_third_party_source(fx):
+    fx.seg(); fx.page('P1', kind='tenant', page_date='2026-03-15'); fx.meter('not_remote_readable', page='P1')
+    fx.fact(14, {'ownership': 'vc_pe_owned', 'owner': 'Buena', 'date': '2026-02', 'source_type': 'news',
+                 'publisher': 'KPMG Law'}, page=None)
+    first = lines(notes.call_notes(fx.db, 'L1', TODAY))[0]
+    assert first == '• Gehört zu Buena seit 02/2026 (Quelle: KPMG Law, 02/2026): Ausschreibung wahrscheinlich'
+
+
+def test_broker_sister_and_reverse_link(fx):
+    import json
+    fx.db.execute("UPDATE leads SET broker='name', broker_relation='broker_sister_pm', broker_link=? WHERE id='L1'",
+                  (json.dumps({'sister': {'lead_id': 'L2', 'name': 'Schmidt Hausverwaltung GmbH', 'source': 'own_site'}}),))
+    fx.lead('L2', name='Schmidt Hausverwaltung GmbH')
+    fx.db.execute("UPDATE leads SET broker_link=? WHERE id='L2'",
+                  (json.dumps({'broker_of': {'lead_id': 'L1', 'name': 'Schmidt Immobilienmakler', 'url': 'https://s.de'}}),))
+    assert '• Makler; Schwesterfirma Schmidt Hausverwaltung GmbH (Lead, Website)' in notes.call_notes(fx.db, 'L1', TODAY)
+    assert '• Schwesterfirma des Maklers Schmidt Immobilienmakler (Website)' in notes.call_notes(fx.db, 'L2', TODAY)
+
+
+def test_cities_digital_event_group(fx):
+    fx.db.execute("UPDATE leads SET city='Köln' WHERE id='L1'")
+    fx.page('P1', kind='about', page_date='2026-01-10')
+    fx.fact(13, {'city': 'Bonn', 'source_type': 'own_site'}, page='P1', block='b1')
+    fx.fact(13, {'city': 'Düsseldorf', 'source_type': 'own_site'}, page='P1', block='b2')
+    fx.fact(12, {'digital': True, 'kind': 'wording', 'term': 'Digitalisierung', 'source_type': 'own_site'}, page='P1', block='b3')
+    fx.fact(12, {'digital': True, 'kind': 'tool', 'term': 'casavi', 'source_type': 'own_site'}, page='P1', block='b4')
+    fx.fact(15, {'event': 'new_managing_director', 'date': '2025-03', 'source_type': 'register',
+                 'publisher': 'handelsregister.de'}, page=None)
+    fx.fact(14, {'ownership': 'group', 'owner': 'meravis Immobiliengruppe', 'source_type': 'own_site'}, page='P1', block='b5')
+    text = notes.call_notes(fx.db, 'L1', TODAY)
+    assert '• Aktiv in 3 Städten: Köln, Bonn, Düsseldorf' in text
+    assert '• Digital: casavi (Über uns, 01/2026)' in text
+    assert '• Neuer Geschäftsführer 03/2025 (Quelle: handelsregister.de, 03/2025)' in text
+    assert '• Teil der meravis Immobiliengruppe (Über uns, 01/2026)' in text

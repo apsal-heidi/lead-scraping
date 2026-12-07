@@ -222,6 +222,7 @@ def analyse(db, lead_id: str, today: date | None = None) -> dict:
     an['status'] = {k: kpi_status(an, k) for k in range(1, 12)}
     _gaps(an)
     _tier(an)
+    an['context'] = context_summary(an)
     return an
 
 
@@ -442,6 +443,43 @@ def _gaps(an: dict) -> None:
         gaps.append(GAP_BUILDING_MANAGER)
     an['gaps'] = gaps
     an['research_gaps'] = ('Fragen: ' + ', '.join(gaps)) if gaps else ''
+
+
+def context_source(f: dict) -> str:
+    """Source label for context facts; third-party sources are always named (PLAN 2.2)."""
+    v = f.get('v') or {}
+    st = v.get('source_type')
+    if st in (None, 'own_site'):
+        return source_label(f)
+    d = fmt_month(v.get('date') or f.get('evidence_date') or f.get('page_date'))
+    if st == 'acquirer_site':
+        who = f"{v.get('owner')}-Website" if v.get('owner') else 'Käufer-Website'
+    else:
+        who = norm(v.get('publisher')) or st
+    return f"Quelle: {who}{', ' + d if d else ''}"
+
+
+def context_summary(an: dict) -> dict:
+    """Context KPIs 12-15 and the broker relation for the sheet and the call notes (0 Fit points)."""
+    valid, lead = an['valid'], an['lead']
+    dig = sorted(valid.get(12, []), key=lambda f: ('tool', 'process', 'wording').index(f['v'].get('kind') or 'wording'))
+    cities = [lead.get('city')] if lead.get('city') else []
+    for f in valid.get(13, []):
+        c = norm(f['v'].get('city'))
+        if c and c.casefold() not in {x.casefold() for x in cities}:
+            cities.append(c)
+    own = valid.get(14, [])
+    vc = [f for f in own if f['v'].get('ownership') == 'vc_pe_owned']
+    owner = (vc or own or [None])[0]
+    events = sorted(valid.get(15, []), key=lambda f: str(f['v'].get('date') or ''), reverse=True)
+    link = {}
+    try:
+        link = json.loads(lead.get('broker_link') or '{}')
+    except (TypeError, ValueError):
+        pass
+    return {'digital': dig[0] if dig else None, 'digital_all': dig, 'cities': cities, 'owner': owner,
+            'events': events, 'broker': lead.get('broker'), 'broker_relation': lead.get('broker_relation'),
+            'broker_link': link}
 
 
 def forced_c(an: dict) -> str | None:

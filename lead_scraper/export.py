@@ -13,7 +13,7 @@ from datetime import date
 from pathlib import Path
 
 from .core import DATA, KPI_NAMES, SEGMENTS, domain, norm, phone_key, rows
-from .score import (ROLE_LABEL, TIER_ORDER, TYPE_LABEL, _personal_phone, analyse, fact_date,
+from .score import (ROLE_LABEL, TIER_ORDER, TYPE_LABEL, _personal_phone, analyse, context_source, fact_date,
                     fmt_int, score_lead, units_text)
 
 EXPORTS = DATA / 'exports'
@@ -31,6 +31,9 @@ SEGMENT_DE = {'WEG': 'WEG', 'rental': 'Miete', 'own_stock': 'Eigenbestand'}
 SOURCE_KPI_ORDER = (5, 7, 8, 11, 1, 6, 9, 10, 2)
 
 TYPE_COLS = [(t, TYPE_LABEL[t]) for t in SEGMENTS]
+# context KPIs 12-15 and flags (PLAN 5.3, 7 Dec 2026): fields only, 0 Fit points
+CONTEXT_COLS = ['Forced tier C', 'Broker relation', 'Digital', 'Cities active', 'Owner', 'Legal history',
+                'E-Mail (geraten)']
 BASE_COLS = ['lead_id', 'name', 'legal_form', 'street', 'postcode', 'city', 'state', 'website',
              'main_phone', 'general_email', 'source_ids', 'discovery_sources', 'cluster_id', 'wave',
              'batch', 'last_researched']
@@ -39,11 +42,12 @@ FULL_HEADER = (
     + [h for _, lab in TYPE_COLS for h in (f'Contact {lab}', f'Access {lab}', f'Access label {lab}')]
     + ['Building manager found', 'Call notes', 'Research gaps', 'Research status', 'Checked',
        'caretaker_check']
+    + CONTEXT_COLS
     + BASE_COLS
     + [h for k in range(1, 12) for h in (f'{k} {KPI_NAMES[k]}', f'{k} status', f'{k} evidence')]
 )
 CONTACTS_HEADER = ['lead_id', 'management type', 'person', 'role', 'role text', 'responsibility',
-                   'personal number', 'phone type', 'Access', 'evidence link']
+                   'personal number', 'phone type', 'Access', 'E-Mail (geraten)', 'LinkedIn', 'evidence link']
 EVIDENCE_HEADER = ['lead_id', 'KPI', 'value', 'status', 'quote', 'url', 'date read', 'historical']
 
 
@@ -251,7 +255,58 @@ def fact_value_text(kpi: int, v: dict) -> str:
         return v.get('association') or ''
     if kpi == 11:
         return v.get('erp') or ''
+    src = f" [{v['source_type']}{', ' + v['publisher'] if v.get('publisher') else ''}]" \
+        if v.get('source_type') not in (None, 'own_site') else ''
+    if kpi == 12:
+        return f"{v.get('kind')}: {v.get('term') or ''}{src}"
+    if kpi == 13:
+        return f"{v.get('city') or ''}{src}"
+    if kpi == 14:
+        return f"{v.get('ownership')}: {v.get('owner') or ''}{src}"
+    if kpi == 15:
+        return f"{v.get('event')} {v.get('date') or ''}{src}".strip()
     return json.dumps(v, ensure_ascii=False)
+
+
+def email_guess_text(raw) -> str:
+    """'max.muster@hv.de (geraten, hoch; Muster: first.last)'. Always labelled as a guess (5.1 step 8b)."""
+    try:
+        g = json.loads(raw) if raw else None
+    except (TypeError, ValueError):
+        g = None
+    if not g:
+        return ''
+    conf = {'high': 'hoch', 'low': 'niedrig'}.get(g.get('confidence'), g.get('confidence') or '')
+    return f"{g['address']} (geraten, {conf}; Muster: {g.get('pattern')})"
+
+
+def context_cells(an: dict) -> list:
+    cx, link = an.get('context') or {}, (an.get('context') or {}).get('broker_link') or {}
+    broker = ''
+    if cx.get('broker'):
+        sis = link.get('sister') or {}
+        broker = cx.get('broker_relation') or 'broker'
+        if sis:
+            broker += ': ' + ' | '.join(x for x in (sis.get('name'), sis.get('website'), sis.get('city'),
+                                                    sis.get('lead_id') and f"Lead {sis['lead_id']}") if x)
+    elif link.get('broker_of'):
+        b = link['broker_of']
+        broker = 'sister of broker: ' + ' | '.join(x for x in (b.get('name'), b.get('website'), b.get('city'),
+                                                               f"Lead {b['lead_id']}") if x)
+    dig = cx.get('digital_all') or []
+    owner = cx.get('owner')
+    own = ''
+    if owner:
+        v = owner['v']
+        own = f"{v.get('ownership')}: {v.get('owner')} ({context_source(owner)}; {owner.get('url') or ''})"
+    events = '\n'.join(f"{f['v'].get('event')} {f['v'].get('date') or ''} ({context_source(f)}; {f.get('url') or ''})"
+                       for f in (cx.get('events') or [])[:3])
+    cities = cx.get('cities') or []
+    best = an.get('best_contact') or {}
+    return [an.get('forced_c') or '', broker,
+            ('yes: ' + ', '.join(dict.fromkeys(f['v'].get('term') or '' for f in dig))) if dig else 'no',
+            f"{len(cities)}: {', '.join(cities)}" if cities else '', own, events,
+            email_guess_text(best.get('email_guess'))]
 
 
 def full_row(an: dict) -> list:
@@ -264,6 +319,7 @@ def full_row(an: dict) -> list:
     out += ['yes' if s.get('building_manager_found') else 'no', s.get('call_notes') or '',
             s.get('research_gaps') or '', lead.get('research_status') or '', s.get('checked') or 'not_checked',
             lead.get('caretaker_check') or '']
+    out += context_cells(an)
     base = {**lead, 'lead_id': lead['id'], 'discovery_sources': lead.get('source'),
             'last_researched': s.get('scored_at') or lead.get('updated_at')}
     out += [base.get(k) if base.get(k) is not None else '' for k in BASE_COLS]
@@ -311,7 +367,8 @@ def full_rows(db, batch: str | None = None, today: date | None = None, lead_ids=
                              norm(c.get('role_text')), norm(c.get('responsibility')),
                              norm(c.get('phone')) if personal else '',
                              (c.get('phone_type') or '') if personal else '',
-                             an['contact_access'].get(c['id'], ''), c.get('url') or ''])
+                             an['contact_access'].get(c['id'], ''), email_guess_text(c.get('email_guess')),
+                             c.get('linkedin') or '', c.get('url') or ''])
         for f in an['facts']:
             if f['status'] == 'rejected':          # kept in the DB, removed from the sheet (PLAN 2.2)
                 continue

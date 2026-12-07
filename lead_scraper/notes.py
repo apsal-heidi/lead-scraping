@@ -14,7 +14,7 @@ import re
 from datetime import date
 
 from .core import norm
-from .score import (ROLE_LABEL, TYPE_LABEL, analyse, fact_date, fmt_month, is_in_house,
+from .score import (ROLE_LABEL, TYPE_LABEL, analyse, context_source, fact_date, fmt_month, is_in_house,
                     source_label, units_text)
 
 MAX_POINTS = 5
@@ -46,6 +46,16 @@ PHRASES = {
     'owner_is_manager': 'Inhaber ist zugleich Verwalter ({src})',
     'type_contact': '{person} ({role}) zuständig für {type}{resp} ({src})',
     'questions': 'Fragen: {gaps}',
+    'vc_owner': 'Gehört zu {owner}{since} ({src}): Ausschreibung wahrscheinlich',
+    'group_owner': 'Teil der {owner} ({src})',
+    'event': '{event}{when} ({src})',
+    'digital_tool': 'Digital: {term} ({src})',
+    'digital_wording': 'Digital-affin: „{term}“ ({src})',
+    'cities': 'Aktiv in {n} Städten: {cities}',
+    'broker_sister': 'Makler; Schwesterfirma {name} ({src})',
+    'broker_arm': 'Makler mit eigener Verwaltung ({src})',
+    'broker_only': 'Makler, keine eigene Verwaltung gefunden',
+    'sister_of_broker': 'Schwesterfirma des Maklers {name} ({src})',
     'historical': 'Historisch ({src}), bitte prüfen: {text}',
 }
 
@@ -63,6 +73,10 @@ HIST_TEXT = {
 HIST_KPIS = (5, 7, 8, 6, 11)            # priority order; one point per KPI at most
 
 # Review themes (KPI 9) are labels from a fixed list; unknown labels are dropped, never echoed.
+EVENT_DE = {'takeover': 'Übernahme', 'merger': 'Fusion', 'shareholder_change': 'Gesellschafterwechsel',
+            'new_managing_director': 'Neuer Geschäftsführer', 'renaming': 'Umfirmierung',
+            'seat_change': 'Sitzverlegung', 'other': 'Rechtliche Änderung'}
+
 THEME_DE = {'late_bill': 'verspätete Heizkostenabrechnung', 'estimated_reading': 'geschätzte Ablesung',
             'back_payment': 'hohe Nachzahlung', 'wrong_bill': 'fehlerhafte Abrechnung',
             'missed_appointment': 'verpasster Ablesetermin'}
@@ -215,6 +229,42 @@ def build_notes(an: dict) -> str:
         text = _hist_text(k, f['v']) if f else ''
         if text:
             points.append((prio, _p('historical', src=source_label(f), text=text)))
+
+    # Context (KPIs 12-15, broker flag; 0 Fit points). Broker and VC/PE owner explain tier C: first.
+    cx = an.get('context') or {}
+    f = cx.get('owner')
+    if f and f['v'].get('ownership') == 'vc_pe_owned':
+        since = fmt_month(f['v'].get('since') or f['v'].get('date'))
+        points.append((0.5, _p('vc_owner', owner=f['v']['owner'], since=f' seit {since}' if since else '',
+                               src=context_source(f))))
+    elif f:
+        points.append((4.6, _p('group_owner', owner=f['v']['owner'], src=context_source(f))))
+    link = cx.get('broker_link') or {}
+    if cx.get('broker'):
+        rel = cx.get('broker_relation')
+        if rel == 'broker_sister_pm' and link.get('sister'):
+            sis = link['sister']
+            src = 'Lead, ' + ('Website' if sis.get('source') == 'own_site' else sis.get('evidence') or 'Abgleich')
+            points.append((0.6, _p('broker_sister', name=sis['name'], src=src)))
+        elif rel == 'broker_pm_arm':
+            points.append((0.6, _p('broker_arm', src=(link.get('pm_arm') or {}).get('kind') == 'segment'
+                                   and 'Website' or 'Ansprechpartner')))
+        else:
+            points.append((0.6, _p('broker_only')))
+    elif link.get('broker_of'):
+        b = link['broker_of']
+        points.append((4.6, _p('sister_of_broker', name=b['name'],
+                               src='Website' if b.get('url') else b.get('evidence') or 'Abgleich')))
+    for f in (cx.get('events') or [])[:1]:
+        when = fmt_month(f['v'].get('date'))
+        points.append((4.6, _p('event', event=EVENT_DE.get(f['v'].get('event'), 'Rechtliche Änderung'),
+                               when=f' {when}' if when else '', src=context_source(f))))
+    if len(cx.get('cities') or []) >= 2:
+        points.append((4.7, _p('cities', n=len(cx['cities']), cities=', '.join(cx['cities']))))
+    f = cx.get('digital')
+    if f:
+        kind = 'digital_tool' if f['v'].get('kind') in ('tool', 'process') else 'digital_wording'
+        points.append((4.8, _p(kind, term=f['v'].get('term') or '', src=context_source(f))))
 
     room = MAX_POINTS - (1 if an['gaps'] else 0)
     points.sort(key=lambda p: p[0])                      # stable: keeps the order built above
