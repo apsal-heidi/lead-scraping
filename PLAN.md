@@ -254,6 +254,9 @@ not depend on company size.**
 
 So a lead with no named person but an office line gets Access 10, and one with nothing gets 0.
 
+**Access uses evidence only.** A guessed e-mail (5.1 step 8b) never counts as a channel and never
+changes Access (7 Dec 2026).
+
 Notes on Access:
 
 - **Same person:** the Impressum names the owner, and the team page or contact block lists the
@@ -347,7 +350,7 @@ Not carried over, because they are not in the sheet or were assumptions:
 | LinkedIn contact search | Moved (8.6), partly back as step 7c | Most expensive step in Berlin ($0.05/lead, 60% of model spend) when used to find contacts. Now only profile links for senior contacts already found on the website, for up to 3 senior people per lead in the deep pass (5.1 step 7c). Phones never come from LinkedIn. |
 | Dedicated tender search | Moved (8.9) | Low priority. Tenders found by chance still score 2 (2.4). |
 | Berlin office, service area and property facts; districts | Dropped | Berlin-specific. Location becomes plain base data (city, state). |
-| Personal e-mail, e-mail pattern guessing | Dropped | Not in the sheet. Guessed addresses also carry legal risk. |
+| Personal e-mail, e-mail pattern guessing | Back as a **guessed e-mail** field (7 Dec 2026, 5.1 step 8b) | Only for the second round of contact, never for cold outreach, never counted as a real address, never scored. |
 | Rental listings enrichment, ALKIS/GIS joins, OpenRegister documents | Dropped | Low yield in case-study trials. |
 | Dashboard, Excel workbook | Dropped | Replaced by the Google Sheet. |
 
@@ -598,6 +601,23 @@ scores, and sales decides whom to filter.
      never scored.
    - Store the review excerpt, date and rating; **no reviewer names**.
 
+8b. **Guessed e-mail** (added 7 Dec 2026; code only, no model or search calls): for the best
+   Access contact of each management type that has **no published e-mail**.
+   - **Purpose:** the second round of contact, after the first call, so sales can show they already
+     have the address. **Never used for cold outreach.**
+   - **Pattern** from the published personal addresses of other contacts on the **same domain**:
+     `high` when at least 2 agree and none contradicts, `low` when only 1 shows it, no guess when
+     the firm's addresses use mixed patterns. Hamburg (7 Dec 2026): 210 leads have a named contact
+     without an e-mail; for 51 the pattern is known. Patterns seen: f.last 161, last 157,
+     first.last 132, flast 9.
+   - **Names:** titles (Dr., Prof., Dipl.-Ing.) dropped; umlauts, double and middle names written the
+     way the firm's own addresses write them.
+   - **Check:** the domain must have an MX record. Mail servers are never probed and no test mail is
+     sent.
+   - **Stored apart:** field `email_guess` with confidence, pattern and the example addresses it came
+     from. Never written to `email`, never treated as evidence, **never part of Access (2.4)**,
+     no call-note point.
+
 **After each pass**
 
 9. **Score:** Fit, Access, tier and research gaps (2.4); call notes (2.5).
@@ -623,8 +643,8 @@ scores, and sales decides whom to filter.
 
 | Tab | Content |
 |---|---|
-| **Leads** | **All non-excluded leads**, with filters, so sales selects by Tier, Fit, Access and flags. One row per lead, sorted Tier → Fit → Access → Portfolio size. Columns: Tier, Fit, Fit breakdown ("meters read in person +35; VDIV +5"), Access (highest across types), best contact + Access label per type (WEG, rental, own stock), Building manager found, Call notes, Research gaps, Research status, Checked, `caretaker_check` flag, Broker relation (flag + sister firm or broker: name, website, city, link), Digital flag, Cities active (count + list), Owner (independent / group / VC-PE owner, with source), Legal history (latest events, with source), base fields, then for each KPI: value, status (2.2), evidence link. KPI 3 and 4 cells show the overall best contact. |
-| **Contacts** | One row per named contact: lead ID, management type (or "all"), role, role text, responsibility (buildings, addresses, districts), personal number, Access, LinkedIn (senior contacts, step 7c), evidence link |
+| **Leads** | **All non-excluded leads**, with filters, so sales selects by Tier, Fit, Access and flags. One row per lead, sorted Tier → Fit → Access → Portfolio size. Columns: Tier, Fit, Fit breakdown ("meters read in person +35; VDIV +5"), Access (highest across types), best contact + Access label per type (WEG, rental, own stock), Building manager found, Call notes, Research gaps, Research status, Checked, `caretaker_check` flag, Broker relation (flag + sister firm or broker: name, website, city, link), Digital flag, Cities active (count + list), Owner (independent / group / VC-PE owner, with source), Legal history (latest events, with source), E-Mail (geraten) of the best contact (step 8b, always labelled as a guess), base fields, then for each KPI: value, status (2.2), evidence link. KPI 3 and 4 cells show the overall best contact. |
+| **Contacts** | One row per named contact: lead ID, management type (or "all"), role, role text, responsibility (buildings, addresses, districts), personal number, e-mail (published), **E-Mail (geraten)** (step 8b: address, confidence, pattern source; labelled as a guess), Access, LinkedIn (senior contacts, step 7c), evidence link |
 | **Evidence** | One row per fact: lead ID, KPI, value, status, quote, URL, source type, publisher, publication date, date read, historical flag |
 | **Excluded** | Non-targets (the 4.3 list) with the reason and, when found by the website check, the quote |
 | **Sources & runs** | Per wave and batch: candidates, excluded, leads per tier, Deep passes run, precision of checked facts, demos booked per tier, cost per lead and per booked demo |
@@ -764,3 +784,4 @@ uses, a check for the call-notes point types (2.5).
 | 8 | Overture places licence and attribution terms (CDLA-Permissive-2.0 or ODbL?) | Check before M2; record the answer in 4.2 |
 | 9 | Handelsregister usage rules: the portal's rules page could not be reached (7 Dec 2026); limits known only from secondary sources | Use the stricter reading (≤ 50 lookups per hour, A/B leads and ownership hints only, no extracts stored). Build the step last; confirm the rules with the portal support first. |
 | 10 | VC/PE acquirer list: who keeps it current? | apsal-heidi plus sales add names; each entry needs a source URL. Reviewed per wave. |
+| 11 | Guessed e-mails (step 8b) are personal data generated by us: is the legitimate-interest note for GDPR in place? | Field kept internal (private sheet); used only in the second round of contact, never for cold e-mail. Check with whoever handles legal at Heidi before the first use. |
