@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import re
+from pathlib import Path
 
 from .core import ident, jdump, norm, now, rows
 
@@ -224,3 +225,61 @@ def run(db, lead_ids) -> dict:
             'multi_city': sum(1 for r in res if r['offices']),
             'group': sum(1 for r in res if r['ownership'] == 'group'),
             'vc_pe_owned': sum(1 for r in res if r['ownership'] == 'vc_pe_owned')}
+
+
+# ---------------------------------------------------------------- Germany-wide Overture offices (KPI 13)
+OVERTURE_PASS = 'office_overture'
+MAX_OVERTURE_CITIES = 10
+
+
+def overture_offices(db, lead_ids, index: dict | None = None, path=None) -> dict:
+    """KPI 13 facts for other cities where Overture lists a place on the lead's website domain.
+
+    `index` is discovery.germany_domain_index(); a missing extract file skips quietly. Platform and
+    freemail hosts never match (domain_keys). The lead's own city and cities that already carry a
+    KPI 13 fact from another pass are skipped; at most MAX_OVERTURE_CITIES cities per lead. Own facts
+    (pass office_overture) are replaced on every run.
+    """
+    from . import discovery as d
+    if index is None:
+        p = path or d.GERMANY_PARQUET
+        try:
+            if not Path(p).exists():
+                return {'leads': 0, 'offices': 0, 'skipped': 'no Germany extract'}
+            index = d.germany_domain_index(p)
+        except Exception as e:                           # unreadable extract: skip quietly, report
+            return {'leads': 0, 'offices': 0, 'skipped': f'extract unreadable: {e}'}
+    t, n_leads, n_off = now(), 0, 0
+    for lid in lead_ids:
+        lead = next(iter(rows(db, 'SELECT * FROM leads WHERE id=?', (lid,))), None)
+        db.execute('DELETE FROM facts WHERE lead_id=? AND pass=?', (lid, OVERTURE_PASS))
+        if not lead:
+            continue
+        have = {_city_key(lead.get('city'))} | {
+            _city_key(json.loads(r['value_json']).get('city'))
+            for r in rows(db, 'SELECT value_json FROM facts WHERE lead_id=? AND kpi=13 '
+                              "AND status IN ('found','found_indirect')", (lid,))}
+        found = 0
+        for dom in sorted(d.domain_keys(lead.get('website'), None)):
+            for e in sorted(index.get(dom, ()), key=lambda e: (str(e.get('city')), str(e.get('id')))):
+                c = _city_key(e.get('city'))
+                if not c or c in have or any(c.startswith(h + '-') or c.startswith(h + ' ') for h in have if h):
+                    continue
+                if found >= MAX_OVERTURE_CITIES:
+                    break
+                have.add(c)
+                found += 1
+                where = ' '.join(x for x in (e.get('postcode'), e.get('city')) if x)
+                quote = ', '.join(x for x in (e.get('name'), e.get('street'), where) if x)
+                value = {'city': norm(e['city']), 'postcode': e.get('postcode'), 'source_type': 'registry',
+                         'publisher': 'Overture Maps Foundation', 'overture_id': e.get('id'), 'domain': dom,
+                         'release': d.RELEASE}
+                db.execute('INSERT OR REPLACE INTO facts(id,lead_id,kpi,value_json,status,page_id,url,block_id,quote,'
+                           'evidence_date,historical,reason,pass,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                           (ident(lid, OVERTURE_PASS, 13, e.get('id')), lid, 13, jdump(value), 'found', None,
+                            lead.get('website') or f"overture:{e.get('id')}", None, quote, d.RELEASE, 0,
+                            f'Overture place {e.get("id")} on domain {dom} (release {d.RELEASE})', OVERTURE_PASS, t))
+        n_leads += bool(found)
+        n_off += found
+    db.commit()
+    return {'leads': n_leads, 'offices': n_off}

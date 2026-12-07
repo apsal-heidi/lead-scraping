@@ -289,3 +289,98 @@ def test_fetch_overture_germany_cached(tmp_path):
     out = tmp_path / 'germany-re.parquet'
     out.write_bytes(b'')
     assert d.fetch_overture_germany(out=out) == out      # cached: no network
+
+
+# ------------------------------------------------------------ cross-city rule (M4b)
+def _lead(db, i, name, city, batch, website=None, phone=None, source='overture', **kw):
+    db.execute('INSERT INTO leads(id,name,street,postcode,city,website,main_phone,source,batch,research_status,excluded) '
+               'VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+               (i, name, 'Teststr. 1', kw.get('plz', '50667'), city, website, phone, source, batch,
+                kw.get('rs', 'not_started'), kw.get('excluded')))
+    db.commit()
+
+
+def _offices(db, lead):
+    return [(r['pass'], json.loads(r['value_json'])['city'], r['url'], r['quote'], r['status'])
+            for r in core.rows(db, 'SELECT * FROM facts WHERE lead_id=? AND kpi=13', (lead,))]
+
+
+def test_cross_batch_domain_match_makes_office(tmp_path):
+    db = core.connect(tmp_path / 't.sqlite')
+    _lead(db, 'old', 'Muster Hausverwaltung', 'Köln', 'koeln', 'https://www.muster-hv.de')
+    _lead(db, 'new', 'Muster Hausverwaltung Düsseldorf', 'Düsseldorf', 'dus', 'https://muster-hv.de/dus')
+    _lead(db, 'ph', 'Anders GmbH', 'Düsseldorf', 'dus', None, '+49 221 123456')
+    _lead(db, 'ph0', 'Anders Köln', 'Köln', 'koeln', None, '0221/123456')
+    d.apply_cleanup(db, 'koeln')
+    res = d.apply_cleanup(db, 'dus')
+    ex = {r['id']: r['excluded'] for r in core.rows(db, 'SELECT id, excluded FROM leads')}
+    assert ex == {'old': None, 'ph0': None, 'new': 'office of old', 'ph': 'office of ph0'}
+    assert {(o['main'], o['match']) for o in res['offices']} == {('old', 'Domain'), ('ph0', 'Telefon')}
+    (p, city, url, quote, st), = _offices(db, 'old')
+    assert (p, city, st) == ('office_match', 'Düsseldorf', 'found') and 'Düsseldorf' in quote
+    assert url == 'https://muster-hv.de/dus'
+    assert core.rows(db, "SELECT cluster_id FROM leads WHERE id='new'")[0]['cluster_id'] == 'old'
+    d.apply_cleanup(db, 'dus')                                   # idempotent
+    assert len(_offices(db, 'old')) == 1
+    d.apply_cleanup(db, 'koeln')                                 # earlier batch never becomes the office
+    assert core.rows(db, "SELECT excluded FROM leads WHERE id='old'")[0]['excluded'] is None
+
+
+def test_cross_batch_ignores_generic_hosts_same_batch_and_same_city(tmp_path):
+    db = core.connect(tmp_path / 't.sqlite')
+    _lead(db, 'a', 'A Hausverwaltung', 'Köln', 'koeln', 'https://a.jimdofree.com')
+    _lead(db, 'b', 'B Hausverwaltung', 'Düsseldorf', 'dus', 'https://b.jimdofree.com')
+    _lead(db, 'c', 'C Hausverwaltung', 'Köln', 'koeln', 'https://c-hv.de')
+    _lead(db, 'e', 'E Hausverwaltung', 'Köln', 'dus', 'https://c-hv.de')     # same city: no office
+    _lead(db, 'f', 'F Hausverwaltung', 'Düsseldorf', 'dus', 'https://f-hv.de')
+    _lead(db, 'g', 'F Hausverwaltung 2', 'Düsseldorf', 'dus', 'https://f-hv.de')   # same batch: plain dedup
+    d.apply_cleanup(db, 'koeln')
+    d.apply_cleanup(db, 'dus')
+    ex = {r['id']: r['excluded'] for r in core.rows(db, 'SELECT id, excluded FROM leads')}
+    assert ex['b'] is None and ex['e'] is None and ex['f'] is None and ex['g'] == 'duplicate of f'
+    assert not core.rows(db, 'SELECT * FROM facts')
+
+
+def test_cross_batch_skips_researched_candidates(tmp_path):
+    db = core.connect(tmp_path / 't.sqlite')
+    _lead(db, 'old', 'Muster HV', 'Köln', 'koeln', 'https://muster-hv.de')
+    _lead(db, 'new', 'Muster HV D', 'Düsseldorf', 'dus', 'https://muster-hv.de', rs='deep_done')
+    d.apply_cleanup(db, 'koeln')
+    d.apply_cleanup(db, 'dus')
+    assert core.rows(db, "SELECT excluded FROM leads WHERE id='new'")[0]['excluded'] is None
+
+
+def test_overture_offices(tmp_path, monkeypatch):
+    from lead_scraper import context
+    db = core.connect(tmp_path / 't.sqlite')
+    _lead(db, 'L', 'Muster HV', 'Köln', 'koeln', 'https://www.muster-hv.de')
+    _lead(db, 'G', 'Gen HV', 'Köln', 'koeln', 'https://x.jimdofree.com')
+    cities = [f'Stadt{i:02d}' for i in range(14)]
+    idx = {'muster-hv.de': [{'name': 'Muster HV', 'city': 'Köln', 'postcode': '50667', 'street': 'A 1', 'id': 'o0'}] +
+          [{'name': 'Muster HV', 'city': c, 'postcode': '10000', 'street': 'B 2', 'id': f'o{i + 1}'}
+           for i, c in enumerate(cities)],
+           'x.jimdofree.com': [{'name': 'X', 'city': 'Bonn', 'postcode': '53111', 'street': None, 'id': 'ox'}]}
+    r = context.overture_offices(db, ['L', 'G'], index=idx)
+    f = core.rows(db, "SELECT * FROM facts WHERE lead_id='L' AND kpi=13")
+    assert r['offices'] == 10 and len(f) == 10
+    v = json.loads(f[0]['value_json'])
+    assert v['publisher'] == 'Overture Maps Foundation' and v['city'] != 'Köln' and v['release'] == d.RELEASE
+    assert f[0]['url'] == 'https://www.muster-hv.de' and v['city'] in f[0]['quote'] and f[0]['pass'] == 'office_overture'
+    assert not core.rows(db, "SELECT * FROM facts WHERE lead_id='G'")             # generic host
+    context.overture_offices(db, ['L'], index=idx)                                # idempotent
+    assert len(core.rows(db, "SELECT * FROM facts WHERE lead_id='L' AND kpi=13")) == 10
+    # a city already known from another pass is not added twice
+    idx2 = {'muster-hv.de': idx['muster-hv.de'][:3]}
+    db.execute("INSERT INTO facts(id,lead_id,kpi,value_json,status,pass) VALUES('z','L',13,?, 'found','context')",
+               (core.jdump({'city': 'Stadt00'}),))
+    context.overture_offices(db, ['L'], index=idx2)
+    assert sorted(json.loads(x['value_json'])['city'] for x in
+                  core.rows(db, "SELECT * FROM facts WHERE lead_id='L' AND pass='office_overture'")) == ['Stadt01']
+
+
+def test_overture_offices_missing_file(tmp_path):
+    from lead_scraper import context
+    db = core.connect(tmp_path / 't.sqlite')
+    _lead(db, 'L', 'Muster HV', 'Köln', 'koeln', 'https://muster-hv.de')
+    r = context.overture_offices(db, ['L'], path=tmp_path / 'nope.parquet')
+    assert r['offices'] == 0 and 'skipped' in r

@@ -382,7 +382,7 @@ def fetch_overture_germany(refresh: bool = False, out: Path | None = None) -> Pa
 
 
 def germany_domain_index(path: Path | None = None) -> dict[str, list[dict]]:
-    """{registrable domain: [{name, city, postcode, id}, ...]} from the Germany extract.
+    """{registrable domain: [{name, city, postcode, street, id}, ...]} from the Germany extract.
 
     Domains from websites and emails (platform hosts and freemail never count, see domain_keys);
     the first address gives city and postcode. Rows without a usable domain are skipped.
@@ -391,7 +391,7 @@ def germany_domain_index(path: Path | None = None) -> dict[str, list[dict]]:
     for rec in load_records(Path(path or GERMANY_PARQUET)):
         a = first_address(rec)
         entry = {'name': (rec.get('names') or {}).get('primary'), 'city': a.get('locality'),
-                 'postcode': a.get('postcode'), 'id': rec.get('id')}
+                 'postcode': a.get('postcode'), 'street': a.get('freeform'), 'id': rec.get('id')}
         keys = set()
         for site in rec.get('websites') or ():
             keys |= domain_keys(site, None)
@@ -616,6 +616,85 @@ def dedup(rows: list[dict], own_reason: dict[str, str | None] | None = None) -> 
     return res
 
 
+OFFICE_PREFIX = 'office of '          # excluded = 'office of <main lead id>' (cf. 'duplicate of <id>')
+OFFICE_PASS = 'office_match'
+
+
+def _batch_rank(db) -> dict[str, int]:
+    """Batch order = order of first insertion (rowid); the earliest batch owns the main lead."""
+    return {r['batch']: n for n, r in enumerate(core.rows(
+        db, 'SELECT batch, MIN(rowid) AS m FROM leads WHERE batch IS NOT NULL GROUP BY batch ORDER BY m'))}
+
+
+def _match_keys(r: dict) -> list[str]:
+    """Cross-batch match keys: registrable domain of the website (not e-mail), main phone."""
+    keys = [f'd:{d}' for d in domain_keys(r.get('website'), None)]
+    p = core.phone_key(r.get('main_phone'))
+    return keys + ([f'p:{p}'] if p else [])
+
+
+def apply_cross_city(db, batch: str) -> list[dict]:
+    """Same firm in an earlier batch (domain or main phone) = office, not a new lead (M4b cross-city rule).
+
+    The candidate gets excluded = 'office of <main lead id>' and cluster_id = main lead id; the main
+    lead (earliest batch, not excluded) gets a KPI 13 fact for the candidate's city (pass office_match,
+    0 Fit points, cited with the source record). Researched candidates are left alone. Re-runnable:
+    the batch's earlier office decisions are recomputed from scratch.
+    """
+    rank = _batch_rank(db)
+    if batch not in rank:
+        return []
+    # undo this batch's previous office decisions (its leads are recomputed below)
+    db.execute(f"DELETE FROM facts WHERE pass=? AND json_extract(value_json, '$.office_lead_id') IN "
+               f"(SELECT id FROM leads WHERE batch=?)", (OFFICE_PASS, batch))
+    mine = core.rows(db, 'SELECT * FROM leads WHERE batch = ?', (batch,))
+    for r in mine:
+        if (r.get('excluded') or '').startswith(OFFICE_PREFIX) and not r.get('exclusion_evidence'):
+            db.execute('UPDATE leads SET excluded=NULL, cluster_id=id WHERE id=?', (r['id'],))
+            r['excluded'] = None
+    earlier = [r for r in core.rows(db, 'SELECT * FROM leads WHERE batch != ? AND excluded IS NULL ORDER BY rowid',
+                                    (batch,)) if rank.get(r['batch'], 1e9) < rank[batch]]
+    index: dict[str, dict] = {}
+    for r in earlier:                                  # rowid order: first (earliest batch) wins
+        if r['cluster_id'] not in (None, r['id']):
+            continue
+        for k in _match_keys(r):
+            index.setdefault(k, r)
+    out, ts = [], core.now()
+    for r in mine:
+        if r['excluded'] is not None or (r.get('research_status') or 'not_started') != 'not_started':
+            continue
+        if r.get('cluster_id') not in (None, r['id']):
+            continue                                   # same-batch duplicate: its representative decides
+        main, via = None, None
+        for k in _match_keys(r):
+            if k in index:
+                main, via = index[k], k
+                break
+        if not main or not r.get('city') or core.norm(r['city']).casefold() == core.norm(main.get('city')).casefold():
+            continue
+        kind = 'Domain' if via.startswith('d:') else 'Telefon'
+        src = r.get('source') or 'Overture'
+        publisher = {'overture': 'Overture Maps Foundation', 'osm': 'OpenStreetMap',
+                     'google_places': 'Google Places'}.get(src, src)
+        site = r.get('website')
+        listing = ', '.join(x for x in (r['name'], r.get('street'), ' '.join(
+            x for x in (r.get('postcode'), r.get('city')) if x)) if x)
+        value = {'city': r['city'], 'postcode': r.get('postcode'), 'source_type': 'registry', 'publisher': publisher,
+                 'office_lead_id': r['id'], 'match': kind, 'match_key': via[2:]}
+        quote = f'{listing} ({r["name"]} listed in {r["city"]}, same {kind} {via[2:]})'
+        db.execute("INSERT OR REPLACE INTO facts(id,lead_id,kpi,value_json,status,page_id,url,block_id,quote,"
+                   "evidence_date,historical,reason,pass,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                   (core.ident(main['id'], OFFICE_PASS, 13, r['id']), main['id'], 13, core.jdump(value), 'found',
+                    None, site or f'{src}:{r["id"]}', None, quote, RELEASE if src == 'overture' else None, 0,
+                    f'office found by {kind} match with a lead of batch {r["batch"]} ({r["id"]})', OFFICE_PASS, ts))
+        db.execute('UPDATE leads SET excluded=?, cluster_id=?, updated_at=? WHERE id=?',
+                   (OFFICE_PREFIX + main['id'], main['id'], ts, r['id']))
+        out.append({'office': r['id'], 'main': main['id'], 'city': r['city'], 'match': kind})
+    db.commit()
+    return out
+
+
 def apply_cleanup(db, batch: str) -> dict:
     """Run exclusion + dedup over every lead in the batch and write cluster_id / excluded / caretaker_check.
 
@@ -633,7 +712,7 @@ def apply_cleanup(db, batch: str) -> dict:
         rep = res.cluster[i]
         new_excl = own[i] if rep == i else f'duplicate of {rep}'
         cur = r.get('excluded')
-        owned = cur is None or cur in OWNED_REASONS or cur.startswith('duplicate of ')
+        owned = cur is None or cur in OWNED_REASONS or cur.startswith(('duplicate of ', OFFICE_PREFIX))
         excl = new_excl if owned and not r.get('exclusion_evidence') else cur
         cc = r.get('caretaker_check')
         if care[i] and cc is None:
@@ -649,7 +728,8 @@ def apply_cleanup(db, batch: str) -> dict:
     db.executemany('UPDATE leads SET cluster_id=?, excluded=?, caretaker_check=?, broker=?, updated_at=? WHERE id=?',
                    updates)
     db.commit()
-    return {'blocked': res.blocked, 'group_review': res.group_review,
+    offices = apply_cross_city(db, batch)
+    return {'offices': offices, 'blocked': res.blocked, 'group_review': res.group_review,
             'clusters': len(set(res.cluster.values())),
             'multi_clusters': sum(1 for c in set(res.cluster.values())
                                   if sum(1 for v in res.cluster.values() if v == c) > 1)}
@@ -663,8 +743,8 @@ def sample_for_review(db, n: int = 50, seed: int = 1, batch: str | None = None) 
                          f'general_email, street, postcode, cluster_id FROM leads {where} ORDER BY id', args)
     rnd = random.Random(seed)
     kept = [r for r in rows if r['excluded'] is None]
-    rule = [r for r in rows if r['excluded'] and not r['excluded'].startswith('duplicate of ')]
-    dups = [r for r in rows if r['excluded'] and r['excluded'].startswith('duplicate of ')]
+    rule = [r for r in rows if r['excluded'] and not r['excluded'].startswith(('duplicate of ', OFFICE_PREFIX))]
+    dups = [r for r in rows if r['excluded'] and r['excluded'].startswith(('duplicate of ', OFFICE_PREFIX))]
     pick = lambda pool, k: rnd.sample(pool, min(k, len(pool)))
     exc = pick(rule, n)
     exc += pick(dups, n - len(exc))

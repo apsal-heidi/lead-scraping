@@ -26,7 +26,8 @@ PAGE_KIND_LABEL = {'impressum': 'Impressum', 'ansprechpartner': 'Ansprechpartner
                    'kontakt': 'Kontakt', 'about': 'Über uns', 'services': 'Leistungen',
                    'tenant': 'Mieterinfo', 'pdf': 'PDF', 'home': 'Startseite', 'other': 'Website',
                    'search': 'Web', 'job': 'Stellenanzeige', 'news': 'News'}
-PASS_LABEL = {'directory': 'Verbandsverzeichnis', 'review': 'Google', 'manual': 'manuell'}
+PASS_LABEL = {'directory': 'Verbandsverzeichnis', 'review': 'Google', 'manual': 'manuell',
+              'office_match': 'Firmenverzeichnis', 'office_overture': 'Overture Maps'}
 GAP_LABEL = {5: 'Ablesung', 7: 'Vertragsende', 8: 'Abrechnung'}
 GAP_CONTRACT_RENEWED = 'Vertrag verlängert?'
 GAP_BUILDING_MANAGER = 'Objektbetreuer'
