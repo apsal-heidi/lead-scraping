@@ -218,8 +218,8 @@ def run_search(db, step: str, lead_id: str | None, prompt: str, fmt: dict, *, ci
         rec['cached'] = True
         return rec
     client = client or core.openai_client()
-    resp = client.responses.create(
-        model=model, instructions=INSTRUCTIONS, input=prompt, tools=[tool],
+    resp = core.create_response(
+        client, model=model, instructions=INSTRUCTIONS, input=prompt, tools=[tool],
         include=['web_search_call.action.sources'], text={'format': fmt},
         reasoning={'effort': REASONING_EFFORT}, max_output_tokens=MAX_OUTPUT_TOKENS,
         max_tool_calls=STEP_CAPS.get(step, MAX_TOOL_CALLS), store=False)

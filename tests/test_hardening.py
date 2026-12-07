@@ -1,0 +1,292 @@
+"""Offline tests for the M4b hardening: retries, failed leads, budget / failure guard, write safety,
+cache report, export at full size (7 Dec 2026)."""
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from lead_scraper import core, export, extract, pipeline, score
+from test_score import TODAY, Fx
+
+
+class HttpError(Exception):
+    def __init__(self, status, headers=None):
+        super().__init__(f'http {status}')
+        self.status_code = status
+        self.response = type('R', (), {'headers': headers or {}})()
+
+
+def flaky(errors, result='ok'):
+    calls = []
+
+    def fn(**kw):
+        calls.append(kw)
+        if len(calls) <= len(errors):
+            raise errors[len(calls) - 1]
+        return result
+    fn.calls = calls
+    return fn
+
+
+# ------------------------------------------------------------------ 1. retries
+def test_retry_transient_then_success_with_backoff():
+    sleeps = []
+    fn = flaky([HttpError(429), HttpError(503), TimeoutError()])
+    assert core.with_retry(fn, sleep=sleeps.append) == 'ok'
+    assert len(fn.calls) == 4 and len(sleeps) == 3
+    assert sleeps[0] < sleeps[1] < sleeps[2]                 # exponential
+
+
+def test_retry_after_header_respected():
+    sleeps = []
+    core.with_retry(flaky([HttpError(429, {'retry-after': '7'})]), sleep=sleeps.append)
+    assert sleeps == [7.0]
+
+
+def test_no_retry_for_other_4xx():
+    fn = flaky([HttpError(400)])
+    with pytest.raises(HttpError):
+        core.with_retry(fn, sleep=lambda s: None)
+    assert len(fn.calls) == 1
+
+
+def test_gives_up_after_max_attempts():
+    fn = flaky([HttpError(500)] * 10)
+    with pytest.raises(HttpError):
+        core.with_retry(fn, sleep=lambda s: None)
+    assert len(fn.calls) == core.RETRY_ATTEMPTS
+
+
+def test_create_response_retries_client_call(monkeypatch):
+    monkeypatch.setattr(core.time, 'sleep', lambda s: None)
+    create = flaky([ConnectionError('reset')], result='resp')
+    client = type('C', (), {'responses': type('R', (), {'create': staticmethod(create)})()})()
+    assert core.create_response(client, model='m') == 'resp'
+    assert len(create.calls) == 2
+
+
+def test_extract_call_model_keeps_max_output_tokens_error_unretried(monkeypatch):
+    monkeypatch.setattr(core.time, 'sleep', lambda s: None)
+    resp = type('Resp', (), {'output_text': '', 'status': 'incomplete',
+                             'incomplete_details': 'max_output_tokens', 'usage': None})()
+    create = flaky([], result=resp)
+    client = type('C', (), {'responses': type('R', (), {'create': staticmethod(create)})()})()
+    with pytest.raises(extract.ExtractError, match='max_output_tokens'):
+        extract.call_model(client, {})
+    assert len(create.calls) == 1
+
+
+# ------------------------------------------------------------------ cost, guard
+def test_cost_and_guard_budget():
+    assert core.cost_usd('gpt-5.4-mini', 1_000_000, 0) == pytest.approx(0.75)
+    assert core.cost_usd('gpt-6-luna', 0, 1_000_000, tool_calls=2) == pytest.approx(0.52)
+    g = core.Guard(budget_usd=0.05)
+    assert g.can_start()
+    core.SPEND[0] += 0.06
+    assert not g.can_start() and 'budget' in g.reason
+    assert g.report()['not_started'] == 1
+
+
+def test_log_usage_stores_cost(tmp_path):
+    db = core.connect(tmp_path / 'u.sqlite')
+    u = type('U', (), {'input_tokens': 10_000, 'output_tokens': 1_000})()
+    before = core.spent()
+    core.log_usage(db, 'x', 'L1', 'gpt-5.4-mini', u)
+    row = core.rows(db, 'SELECT cost_usd FROM usage')[0]
+    assert row['cost_usd'] == pytest.approx(0.0075 + 0.0045) and core.spent() - before == pytest.approx(0.012)
+
+
+def test_guard_failure_rate_after_min_leads():
+    g = core.Guard(max_fail_pct=5, min_leads=10)
+    for _ in range(9):
+        g.record(False)
+    assert g.can_start()                                     # fewer than 10 leads finished
+    g.record(False)
+    assert not g.can_start() and 'failure rate' in g.reason
+
+
+# ------------------------------------------------------------------ 2. failed leads
+def test_failure_recorded_attempts_and_cleared(tmp_path):
+    db = core.connect(tmp_path / 'f.sqlite')
+    core.record_failure(db, 'L1', 'deep', 'boom ' * 200)
+    core.record_failure(db, 'L1', 'deep', 'boom again')
+    r = core.rows(db, 'SELECT * FROM lead_failures')
+    assert len(r) == 1 and r[0]['attempts'] == 2 and r[0]['error'] == 'boom again'
+    assert core.failed_ids(db, 'deep') == {'L1'} and core.failed_ids(db, 'qualify') == set()
+    core.clear_failures(db, ['L1'], 'deep')
+    assert core.failed_ids(db, 'deep') == set()
+
+
+def test_migration_adds_table_to_old_db(tmp_path):
+    import sqlite3
+    p = tmp_path / 'old.sqlite'
+    c = sqlite3.connect(p)
+    c.execute('CREATE TABLE leads(id TEXT PRIMARY KEY, name TEXT)')
+    c.commit()
+    c.close()
+    db = core.connect(p)
+    assert core.rows(db, "SELECT name FROM sqlite_master WHERE name='lead_failures'")
+
+
+@pytest.fixture
+def deep_db(tmp_path, monkeypatch):
+    p = tmp_path / 'd.sqlite'
+    f = Fx(p)
+    for i in range(6):
+        f.lead(f'L{i}', name=f'Firma {i}')
+    f.db.commit()
+    monkeypatch.setattr(core, 'connect', lambda path=p: _conn(path))
+    return f.db
+
+
+def _conn(path):
+    import sqlite3
+    db = sqlite3.connect(path, timeout=30)
+    db.row_factory = sqlite3.Row
+    return db
+
+
+def test_deep_failure_does_not_kill_batch_and_retry_failed(deep_db, monkeypatch):
+    bad = {'L1', 'L4'}
+    def fake(lead):
+        if lead['id'] in bad:
+            return {'id': lead['id'], 'error': 'RuntimeError: boom'}
+        return {'id': lead['id'], 'topic_pages': 0, 'new_pages': 0}
+    monkeypatch.setattr(pipeline, 'deep_lead', fake)
+    r = pipeline.step_deep(deep_db, 'b1', workers=4)
+    assert r['deep_done'] == 4 and r['failed'] == 2
+    assert core.failed_ids(deep_db, 'deep') == bad
+    bad.clear()                                              # fixed: only failed leads are retried
+    seen = []
+    monkeypatch.setattr(pipeline, 'deep_lead', lambda l: seen.append(l['id']) or {'id': l['id']})
+    r = pipeline.step_deep(deep_db, 'b1', workers=2, retry_failed=True)
+    assert sorted(seen) == ['L1', 'L4'] and r['failed'] == 0
+    assert core.failed_ids(deep_db, 'deep') == set()
+
+
+def test_deep_budget_stops_new_leads_only(deep_db, monkeypatch):
+    done = []
+    def fake(lead):
+        done.append(lead['id'])
+        core.SPEND[0] += 0.10
+        return {'id': lead['id']}
+    monkeypatch.setattr(pipeline, 'deep_lead', fake)
+    r = pipeline.step_deep(deep_db, 'b1', workers=2, guard=core.Guard(budget_usd=0.25))   # 1 worker
+    assert 3 <= len(done) < 6
+    assert r['guard']['stopped'] and r['guard']['not_started'] == 6 - len(done)
+    assert r['deep_done'] == len(done)
+
+
+def test_deep_failure_pct_stops_step(deep_db, monkeypatch):
+    monkeypatch.setattr(pipeline, 'deep_lead', lambda l: {'id': l['id'], 'error': 'x'})
+    r = pipeline.step_deep(deep_db, 'b1', workers=2, guard=core.Guard(max_fail_pct=5, min_leads=2))
+    assert r['failed'] == 2 and r['guard']['not_started'] == 4 and 'failure rate' in r['guard']['stopped']
+    assert core.failed_ids(deep_db, 'deep') == {'L0', 'L1'}
+
+
+def test_extract_many_guard_skips_and_qualify_records_failure(tmp_path):
+    from test_extract import FakeClient, seed, model_output, TODAY as T
+    db = core.connect(tmp_path / 'e.sqlite')
+    seed(db, 'L1')
+    seed(db, 'L2')
+    g = core.Guard(budget_usd=0.01)
+    core.SPEND[0] += 1.0
+    res = extract.extract_many(db, ['L1', 'L2'], workers=1, client=FakeClient({}), today=T, guard=g)
+    assert [r.get('skipped') for r in res] == [g.reason] * 2
+
+
+def test_estimate_cost(deep_db):
+    deep_db.execute("UPDATE leads SET research_status='not_started', website=NULL WHERE id IN ('L0','L1')")
+    deep_db.execute("UPDATE leads SET research_status='not_started' WHERE id IN ('L2')")
+    q = pipeline.estimate_cost(deep_db, 'b1', 'qualify')
+    assert q['leads'] == 3 and q['without_website'] == 2
+    assert q['estimate_usd'] == round(3 * core.QUALIFY_EXTRACT_USD + 2 * core.FIND_WEBSITE_USD, 2)
+    d = pipeline.estimate_cost(deep_db, 'b1', 'deep')
+    assert d['leads'] == 3 and d['estimate_usd'] == round(3 * core.DEEP_USD, 2)
+
+
+# ------------------------------------------------------------------ 4. one writer
+def test_threads_with_own_connections_write_without_lock_errors(tmp_path):
+    p = tmp_path / 'w.sqlite'
+    core.connect(p).close()
+    errors = []
+
+    def work(n):
+        db = core.connect(p)
+        try:
+            u = type('U', (), {'input_tokens': 1, 'output_tokens': 1})()
+            for i in range(40):
+                core.log_usage(db, 'x', f'L{n}', 'gpt-5.4-mini', u)
+                core.record_failure(db, f'L{n}-{i % 5}', 'deep', 'e')
+        except Exception as e:  # noqa: BLE001
+            errors.append(e)
+        finally:
+            db.close()
+    ts = [threading.Thread(target=work, args=(n,)) for n in range(8)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert errors == []
+    db = core.connect(p)
+    assert core.rows(db, 'SELECT count(*) n FROM usage')[0]['n'] == 320
+
+
+# ------------------------------------------------------------------ 5. cache
+def test_cache_report_and_prune(tmp_path):
+    import os
+    (tmp_path / 'cache' / 'http').mkdir(parents=True)
+    old, new = tmp_path / 'cache' / 'http' / 'a.json', tmp_path / 'cache' / 'http' / 'b.json'
+    old.write_text('x' * 1000)
+    new.write_text('y' * 1000)
+    os.utime(old, (1, 1))
+    rep = core.cache_report(tmp_path)
+    assert rep['cache_mb'] == {'http': 0.0} and 'cache' in rep['data_mb']
+    dry = core.prune_cache('http', 30, root=tmp_path / 'cache')
+    assert dry['files'] == 1 and not dry['deleted'] and old.exists()
+    core.prune_cache('http', 30, apply=True, root=tmp_path / 'cache')
+    assert not old.exists() and new.exists()
+
+
+# ------------------------------------------------------------------ 6. export at full size
+def test_export_2000_leads_fast(tmp_path):
+    f = Fx(tmp_path / 'big.sqlite')
+    for i in range(2000):
+        lid = f.lead(f'L{i:04d}', name=f'Verwaltung {i}')
+        f.seg('WEG' if i % 2 else 'rental', lead=lid)
+        f.fact(8, {'billing': 'external_provider', 'provider': None}, lead=lid)
+        f.fact(1, {'number': 100 + i, 'qualifier': 'approx', 'unit_type': 'residential', 'scope': 'company',
+                   'geography': None}, lead=lid)
+        f.contact('Max Muster', 'CEO_owner', lead=lid, phone='040 123', phone_type='other')
+    f.db.commit()
+    t = time.time()
+    score.score_all(f.db, TODAY)
+    sales = export.export_batch(f.db, 'b1', out_dir=tmp_path / 'out', today=TODAY,
+                                sales_lead_ids=export.select_test_leads(f.db, 'b1', n=40, today=TODAY))
+    took = time.time() - t
+    assert len(sales) - 1 == 40
+    full = (tmp_path / 'out' / 'full-b1.csv').read_text().splitlines()
+    assert len(full) > 2000                                  # header + 2000 leads (multi-line cells aside)
+    assert took < 60, took
+
+
+def test_qualify_failure_recorded_lead_stays_not_started_and_retried(deep_db, monkeypatch):
+    from lead_scraper import broker, context, crawl
+    deep_db.execute("UPDATE leads SET research_status='not_started'")
+    for i in range(3):
+        deep_db.execute("INSERT INTO pages(id, lead_id, url) VALUES(?,?,?)", (f'P{i}', f'L{i}', f'https://x.de/{i}'))
+    deep_db.commit()
+    monkeypatch.setattr(crawl, 'crawl_many', lambda db, leads, workers=1: [])
+    monkeypatch.setattr(context, 'run', lambda db, ids: {})
+    monkeypatch.setattr(broker, 'run', lambda db, ids: {})
+    calls = []
+
+    def fake_extract(db, ids, workers=1, guard=None, **kw):
+        calls.append(sorted(ids))
+        return [{'lead_id': i, 'error': 'ExtractError: bad'} if i == 'L1' and len(calls) == 1 else {'lead_id': i}
+                for i in ids]
+    monkeypatch.setattr(extract, 'extract_many', fake_extract)
+    r = pipeline.step_qualify(deep_db, 'b1', workers=2)
+    assert r['failed'] == 1 and core.failed_ids(deep_db, 'qualify') == {'L1'}
+    assert core.rows(deep_db, "SELECT research_status FROM leads WHERE id='L1'")[0]['research_status'] == 'not_started'
+    pipeline.step_qualify(deep_db, 'b1', workers=2, retry_failed=True)
+    assert calls[1] == ['L1'] and core.failed_ids(deep_db, 'qualify') == set()

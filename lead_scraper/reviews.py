@@ -159,7 +159,7 @@ def label_themes(db, lead_id: str, texts: list[str], client=None) -> list[dict]:
         return json.loads(path.read_text())
     client = client or core.openai_client()
     body = '\n\n'.join(f'[{i}] {t[:1500]}' for i, t in enumerate(texts))
-    resp = client.responses.create(model=CLASSIFY_MODEL, instructions=THEME_PROMPT, input=body,
+    resp = core.create_response(client, model=CLASSIFY_MODEL, instructions=THEME_PROMPT, input=body,
                                    text={'format': THEME_FMT}, reasoning={'effort': 'low'},
                                    max_output_tokens=2000, store=False)
     core.log_usage(db, 'reviews.themes', lead_id, CLASSIFY_MODEL, getattr(resp, 'usage', None))

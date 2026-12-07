@@ -6,6 +6,9 @@
     python -m lead_scraper.pipeline sample --batch hamburg --sample pilot1 --size 150
     python -m lead_scraper.pipeline qualify --batch hamburg [--limit N] [--workers 8]
     python -m lead_scraper.pipeline deep --batch hamburg [--limit N]
+        qualify/deep options: --dry-run (cost estimate) --budget-usd 50 --max-fail-pct 5 [--min-leads 10]
+        --retry-failed (only leads recorded in lead_failures)
+    python -m lead_scraper.pipeline cache [--prune http --days 90 [--apply]]   # size report, dry-run prune
     python -m lead_scraper.pipeline score --batch hamburg
     python -m lead_scraper.pipeline reviews --batch hamburg --test-leads 40 --max-requests 60 [--dry-run]
     python -m lead_scraper.pipeline export --batch hamburg
@@ -164,12 +167,36 @@ def step_sample(db, batch, tag, size, seed=1):
             'likely_managers': k1, 'other': len(pick) - k1}
 
 
-def step_qualify(db, batch, limit=None, workers=8, only=None):
-    """Qualify pass (PLAN 5.1 steps 1-6c) for leads not yet qualified."""
+def _attempt(db, lead, step, fn, guard, held):
+    """Run fn for one lead; a raise is recorded as a failure (lead_failures) and the lead is held back
+    from the rest of the step. Returns fn's result or None. Stops when the guard says so."""
+    if guard is not None and not guard.can_start():
+        held.add(lead['id'])
+        return None
+    try:
+        out = fn()
+    except Exception as e:  # noqa: BLE001 - one lead must not stop the batch
+        core.record_failure(db, lead['id'], step, f'{type(e).__name__}: {e}')
+        held.add(lead['id'])
+        if guard is not None:
+            guard.record(False)
+        return None
+    if guard is not None:
+        guard.record(True)
+    return out
+
+
+def step_qualify(db, batch, limit=None, workers=8, only=None, guard=None, retry_failed=False):
+    """Qualify pass (PLAN 5.1 steps 1-6c) for leads not yet qualified. A lead that raises is recorded in
+    lead_failures and stays not_started, so the next run picks it up; retry_failed runs only those.
+    guard (core.Guard): budget / failure-rate stop for new leads (7 Dec 2026)."""
     from lead_scraper import crawl, extract, search
+    if retry_failed:
+        only = core.failed_ids(db, 'qualify') if only is None else only & core.failed_ids(db, 'qualify')
+    held: set[str] = set()      # failed or not started because of the guard: nothing more happens to them
     todo = [l for l in _leads(db, batch, status='not_started', limit=limit) if only is None or l['id'] in only]
-    # step 1: find a website for leads without one
-    for lead in [l for l in todo if not l['website']]:
+
+    def find_site(lead):
         results = search.find_website(db, lead)
         site = search.best_website(results)
         if site:
@@ -177,13 +204,24 @@ def step_qualify(db, batch, limit=None, workers=8, only=None):
             db.commit()
         elif results:
             crawl.fetch_urls(db, lead, [r['url'] for r in results[:4]], kind='search')
-    todo = [l for l in _leads(db, batch, status='not_started', limit=limit) if only is None or l['id'] in only]
+    # step 1: find a website for leads without one
+    for lead in [l for l in todo if not l['website']]:
+        _attempt(db, lead, 'qualify', lambda lead=lead: find_site(lead), guard, held)
+    todo = [l for l in _leads(db, batch, status='not_started', limit=limit)
+            if (only is None or l['id'] in only) and l['id'] not in held]
     # step 2: crawl own sites
     reports = crawl.crawl_many(db, [l for l in todo if l['website']], workers=workers)
+    for r in reports or []:
+        if r.get('error'):                  # crawler crashed on this lead (not a dead site)
+            core.record_failure(db, r['lead_id'], 'qualify', r['error'])
+            held.add(r['lead_id'])
     # dead own site (DNS error, nothing reachable): Overture's URL is stale -> search for the current one
-    dead = {r['lead_id'] for r in reports or [] if r.get('dead_site') or not r.get('pages_total')}
+    dead = {r['lead_id'] for r in reports or [] if (r.get('dead_site') or not r.get('pages_total'))
+            and not r.get('error')}
     replaced = 0
-    for lead in [l for l in todo if l['id'] in dead]:
+
+    def replace_site(lead):
+        nonlocal replaced
         results = search.find_website(db, lead)
         site = search.best_website(results)
         if site and core.domain(site) != core.domain(lead['website']):
@@ -193,26 +231,42 @@ def step_qualify(db, batch, limit=None, workers=8, only=None):
             replaced += 1
         elif results:
             crawl.fetch_urls(db, lead, [r['url'] for r in results[:4]], kind='search')
+    for lead in [l for l in todo if l['id'] in dead]:
+        _attempt(db, lead, 'qualify', lambda lead=lead: replace_site(lead), guard, held)
+    todo = [l for l in todo if l['id'] not in held]
     # steps 3-6: extract + checks + non-target check + associations
     ids = [l['id'] for l in todo if core.rows(db, 'SELECT 1 FROM pages WHERE lead_id=? LIMIT 1', (l['id'],))]
-    extract.extract_many(db, ids, workers=max(1, workers // 2))
+    ext = extract.extract_many(db, ids, workers=max(1, workers // 2), guard=guard)
+    bad = {r['lead_id']: r['error'] for r in ext if r.get('error')}
+    for lid, err in bad.items():
+        core.record_failure(db, lid, 'qualify', err)
+    stopped = {r['lead_id'] for r in ext if r.get('skipped')}
+    held |= set(bad) | stopped
+    ids = [i for i in ids if i not in held]
+    core.clear_failures(db, ids, 'qualify')
     # step 6c: code-only context signals (digital, offices, ownership; no API cost)
     from lead_scraper import broker, context
     ctx = context.run(db, ids)
     # step 6b: broker relation; a sister management firm named on the page becomes a new lead
-    brokers = [l['id'] for l in todo if core.rows(db, 'SELECT broker FROM leads WHERE id=?', (l['id'],))[0]['broker']]
+    brokers = [l['id'] for l in todo if l['id'] not in held
+               and core.rows(db, 'SELECT broker FROM leads WHERE id=?', (l['id'],))[0]['broker']]
     brk = broker.run(db, brokers)
     # no page at all: nothing to read on the web yet; the Deep pass still searches for these
-    none = [l['id'] for l in todo if l['id'] not in set(ids)]
+    have_ids = set(ids)
+    none = [l['id'] for l in todo if l['id'] not in have_ids and l['id'] not in held]
     db.executemany("UPDATE leads SET research_status='qualify_done' WHERE id=? AND research_status='not_started'",
                    [(i,) for i in none])
+    core.clear_failures(db, none, 'qualify')
     db.commit()
     out = {'qualify_candidates': len(todo), 'extracted': len(ids), 'dead_sites': len(dead),
-           'dead_site_replaced': replaced, 'no_pages': len(none), 'context': ctx, 'brokers': brk}
+           'dead_site_replaced': replaced, 'no_pages': len(none), 'context': ctx, 'brokers': brk,
+           'failed': len(core.failed_ids(db, 'qualify') & {l['id'] for l in todo})}
+    if guard is not None:
+        out['guard'] = guard.report()
     sisters = core.rows(db, "SELECT id FROM leads WHERE batch=? AND source='broker_sister' "
                             "AND research_status='not_started'", (batch,))
-    if only is None and sisters:               # sister firms found just now: qualified in the same step
-        out['broker_sisters'] = step_qualify(db, batch, None, workers, only={r['id'] for r in sisters})
+    if only is None and sisters and not (guard and guard.reason):   # sister firms found just now: same step
+        out['broker_sisters'] = step_qualify(db, batch, None, workers, only={r['id'] for r in sisters}, guard=guard)
     return out
 
 
@@ -327,16 +381,60 @@ def deep_lead(lead):
         db.close()
 
 
-def step_deep(db, batch, limit=None, workers=8):
-    """Deep pass (PLAN 5.1 step 7) for qualified, non-excluded leads, in batch order."""
+def _deep_guarded(lead, guard):
+    """deep_lead behind the guard: a lead not yet started when it trips is skipped, not failed."""
+    if guard is not None and not guard.can_start():
+        return {'id': lead['id'], 'skipped': guard.reason}
+    r = deep_lead(lead)
+    if guard is not None:
+        guard.record('error' not in r)
+    return r
+
+
+def step_deep(db, batch, limit=None, workers=8, guard=None, retry_failed=False):
+    """Deep pass (PLAN 5.1 step 7) for qualified, non-excluded leads, in batch order. Errors are recorded
+    in lead_failures (lead stays qualify_done, retried next run; retry_failed = only those)."""
     from concurrent.futures import ThreadPoolExecutor
-    todo = _leads(db, batch, status='qualify_done', limit=limit)
+    todo = _leads(db, batch, status='qualify_done', limit=None if retry_failed else limit)
+    if retry_failed:
+        failed = core.failed_ids(db, 'deep')
+        todo = [l for l in todo if l['id'] in failed][:limit or None]
     with ThreadPoolExecutor(max(1, workers // 2)) as ex:
-        res = list(ex.map(deep_lead, todo))
+        res = list(ex.map(lambda l: _deep_guarded(l, guard), todo))
     errors = [r for r in res if 'error' in r]
-    return {'deep_done': len(res) - len(errors), 'errors': errors[:10],
-            'with_topic_pages': sum(1 for r in res if r.get('topic_pages')),
-            'with_new_pages': sum(1 for r in res if r.get('new_pages'))}
+    for r in errors:
+        core.record_failure(db, r['id'], 'deep', r['error'])
+    core.clear_failures(db, [r['id'] for r in res if 'error' not in r and 'skipped' not in r], 'deep')
+    done = [r for r in res if 'error' not in r and 'skipped' not in r]
+    out = {'deep_done': len(done), 'failed': len(errors), 'errors': errors[:10],
+           'with_topic_pages': sum(1 for r in res if r.get('topic_pages')),
+           'with_new_pages': sum(1 for r in res if r.get('new_pages'))}
+    if guard is not None:
+        out['guard'] = guard.report()
+    return out
+
+
+def estimate_cost(db, batch, step, limit=None, retry_failed=False):
+    """Dry run for qualify / deep: leads x measured average cost per lead (constants in core)."""
+    if step == 'deep':
+        n = len(_leads(db, batch, status='qualify_done', limit=limit))
+        return {'step': step, 'leads': n, 'usd_per_lead': core.DEEP_USD, 'estimate_usd': round(n * core.DEEP_USD, 2)}
+    todo = _leads(db, batch, status='not_started', limit=limit)
+    if retry_failed:
+        todo = [l for l in todo if l['id'] in core.failed_ids(db, 'qualify')]
+    no_site = sum(1 for l in todo if not l['website'])
+    usd = len(todo) * core.QUALIFY_EXTRACT_USD + no_site * core.FIND_WEBSITE_USD   # dead sites not counted
+    return {'step': step, 'leads': len(todo), 'without_website': no_site,
+            'usd_per_lead': core.QUALIFY_EXTRACT_USD, 'usd_per_website_search': core.FIND_WEBSITE_USD,
+            'estimate_usd': round(usd, 2)}
+
+
+def step_cache(db, prune_kind=None, days=None, apply=False):
+    """Size report of data/ and data/cache; optional prune of one cache kind (dry run unless --apply)."""
+    out = core.cache_report()
+    if prune_kind:
+        out['prune'] = core.prune_cache(prune_kind, days or 90, apply)
+    return out
 
 
 def step_linkedin(db, batch, tiers=None, n=40):
@@ -457,10 +555,16 @@ def step_report(db, batch):
     return rep
 
 
+def _guard(a):
+    if a.budget_usd is None and a.max_fail_pct is None:
+        return None
+    return core.Guard(a.budget_usd, a.max_fail_pct, a.min_leads)
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog='lead_scraper.pipeline')
     p.add_argument('step', choices=['discover', 'osm', 'directories', 'fill', 'classify', 'sample', 'qualify', 'deep', 'context', 'score',
-                                    'reviews', 'linkedin', 'export', 'report'])
+                                    'reviews', 'linkedin', 'export', 'report', 'cache'])
     p.add_argument('city', nargs='?')
     p.add_argument('--batch', default='hamburg')
     p.add_argument('--sample', help='research sample tag (leads.sample)')
@@ -472,6 +576,13 @@ def main(argv=None):
     p.add_argument('--test-leads', type=int, default=40)
     p.add_argument('--max-requests', type=int, default=60)
     p.add_argument('--dry-run', action='store_true')
+    p.add_argument('--retry-failed', action='store_true', help='qualify/deep: only leads recorded in lead_failures')
+    p.add_argument('--budget-usd', type=float, help='qualify/deep: stop starting new leads at this spend (USD)')
+    p.add_argument('--max-fail-pct', type=float, help='qualify/deep: stop starting new leads above this failure rate (%%)')
+    p.add_argument('--min-leads', type=int, default=10, help='leads finished before --max-fail-pct applies')
+    p.add_argument('--prune', help='cache: delete files of this cache kind (e.g. http) older than --days')
+    p.add_argument('--days', type=int, default=90)
+    p.add_argument('--apply', action='store_true', help='cache --prune: really delete (default dry run)')
     p.add_argument('--toy', action='store_true', help='discover: small bbox to validate the code')
     p.add_argument('--full', action='store_true', help='directories: complete member lists')
     a = p.parse_args(argv)
@@ -490,10 +601,14 @@ def main(argv=None):
         r = step_classify(db, a.batch, a.limit, a.dry_run)
     elif a.step == 'sample':
         r = (step_sample_priority if a.priority else step_sample)(db, a.batch, a.sample or 'pilot1', a.size)
+    elif a.step in ('qualify', 'deep') and a.dry_run:
+        r = estimate_cost(db, a.batch, a.step, a.limit, a.retry_failed)
     elif a.step == 'qualify':
-        r = step_qualify(db, a.batch, a.limit, a.workers)
+        r = step_qualify(db, a.batch, a.limit, a.workers, guard=_guard(a), retry_failed=a.retry_failed)
     elif a.step == 'deep':
-        r = step_deep(db, a.batch, a.limit, a.workers)
+        r = step_deep(db, a.batch, a.limit, a.workers, guard=_guard(a), retry_failed=a.retry_failed)
+    elif a.step == 'cache':
+        r = step_cache(db, a.prune, a.days, a.apply)
     elif a.step == 'context':
         r = step_context(db, a.batch)
     elif a.step == 'score':

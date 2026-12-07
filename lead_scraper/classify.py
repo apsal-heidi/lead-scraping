@@ -77,8 +77,8 @@ def _alternates(raw: str | None) -> list[str]:
 def label_chunk(client, db, chunk: list[dict]) -> dict[str, str]:
     lines = [f"{i}\t{r['name']}\t{r['category'] or ''}{(' / ' + ', '.join(_alternates(r['raw_json']))) if _alternates(r['raw_json']) else ''}"
              f"\t{core.domain(r['website'])}" for i, r in enumerate(chunk)]
-    resp = client.responses.create(
-        model=MODEL, instructions=INSTRUCTIONS,
+    resp = core.create_response(
+        client, model=MODEL, instructions=INSTRUCTIONS,
         input='i\tname\tcategory\twebsite domain\n' + '\n'.join(lines),
         text={'format': {'type': 'json_schema', 'name': 'name_labels', 'strict': True, 'schema': SCHEMA}},
         store=False)

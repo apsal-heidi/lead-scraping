@@ -283,7 +283,7 @@ def _parse_output(text: str, status: str | None, detail=None) -> dict:
 
 
 def call_model(client, body: dict) -> tuple[dict, object]:
-    resp = client.responses.create(**body)
+    resp = core.create_response(client, **body)
     detail = getattr(resp, 'incomplete_details', None) or getattr(resp, 'error', None)
     return _parse_output(resp.output_text, getattr(resp, 'status', None), detail), resp.usage
 
@@ -478,9 +478,28 @@ def extract_lead_deep(db, lead_id: str, page_ids, client=None, today: date | Non
     return [extract_lead(db, lead_id, page_ids=g, pass_='deep', client=client, today=today) for g in groups if g]
 
 
+class Skipped(Exception):
+    """A guard (budget, failure rate) stopped the step before this lead's call started."""
+
+
+def _guarded_call(client, body, guard):
+    if guard is not None and not guard.can_start():
+        raise Skipped(guard.reason)
+    try:
+        out = call_model(client, body)
+    except Exception:
+        if guard is not None:
+            guard.record(False)
+        raise
+    if guard is not None:
+        guard.record(True)
+    return out
+
+
 def extract_many(db, lead_ids, workers: int = 4, pass_: str = 'qualify', client=None,
-                 today: date | None = None) -> list[dict]:
-    """Synchronous path (pilot default): calls run in threads, DB work on this thread."""
+                 today: date | None = None, guard=None) -> list[dict]:
+    """Synchronous path (pilot default): calls run in threads, DB work on this thread.
+    guard (core.Guard): leads whose call has not started when it trips come back as {'skipped': reason}."""
     preps, results = [], []
     for lid in lead_ids:
         try:
@@ -496,16 +515,22 @@ def extract_many(db, lead_ids, workers: int = 4, pass_: str = 'qualify', client=
         return results
     client = client or core.openai_client()
     with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
-        futs = {pool.submit(call_model, client, request_body(p)): p for p in preps}
+        futs = {pool.submit(_guarded_call, client, request_body(p), guard): p for p in preps}
         for fut in as_completed(futs):
             p = futs[fut]
             try:
                 output, usage = fut.result()
+            except Skipped as e:
+                results.append({'lead_id': p.lead_id, 'skipped': str(e)})
+                continue
             except Exception as e:                      # one lead's failure never stops the batch
                 results.append({'lead_id': p.lead_id, 'error': f'{type(e).__name__}: {e}'[:300]})
                 continue
             log_usage(db, f'extract_{pass_}', p.lead_id, EXTRACT_MODEL, usage)
-            results.append(apply(db, p, output))
+            try:
+                results.append(apply(db, p, output))
+            except Exception as e:                      # a bad answer for one lead never stops the batch
+                results.append({'lead_id': p.lead_id, 'error': f'{type(e).__name__}: {e}'[:300]})
     return results
 
 

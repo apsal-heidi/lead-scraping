@@ -9,7 +9,10 @@ import hashlib
 import json
 import os
 import re
+import random
 import sqlite3
+import threading
+import time
 import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
@@ -125,6 +128,10 @@ CREATE TABLE IF NOT EXISTS usage (
   input_tokens INTEGER, output_tokens INTEGER, cost_usd REAL,
   tool_calls INTEGER DEFAULT 0     -- web searches inside the call (billed per search)
 );
+CREATE TABLE IF NOT EXISTS lead_failures (   -- a lead whose step raised; cleared when it succeeds (7 Dec 2026)
+  lead_id TEXT NOT NULL, step TEXT NOT NULL, error TEXT, attempts INTEGER DEFAULT 1, at TEXT,
+  PRIMARY KEY (lead_id, step)
+);
 CREATE TABLE IF NOT EXISTS feedback (
   lead_id TEXT, called_on TEXT, right_person TEXT, fit_as_described TEXT,
   demo_booked TEXT, opening_point TEXT, wrong_facts TEXT, notes TEXT
@@ -223,19 +230,171 @@ def read_key(path: Path) -> str:
 
 def openai_client():
     from openai import OpenAI
-    return OpenAI(api_key=read_key(OPENAI_KEY_FILE))
+    # max_retries=0: with_retry below is the only retry layer (the SDK default would multiply attempts)
+    return OpenAI(api_key=read_key(OPENAI_KEY_FILE), max_retries=0)
+
+
+# ---------------------------------------------------------------- retries (7 Dec 2026)
+RETRY_ATTEMPTS = 5
+RETRY_BASE = 1.0           # seconds; delay doubles per attempt, plus jitter
+RETRY_MAX_DELAY = 60.0
+_TRANSIENT_NAMES = {'APITimeoutError', 'APIConnectionError', 'Timeout', 'ReadTimeout', 'ConnectTimeout',
+                    'ConnectionError', 'RemoteProtocolError', 'ReadError', 'ConnectError'}
+
+
+def is_transient(e: Exception) -> bool:
+    """429, 5xx, timeouts and connection errors; every other 4xx (bad request, auth) is final."""
+    status = getattr(e, 'status_code', None)
+    if isinstance(status, int):
+        return status == 429 or status >= 500
+    return isinstance(e, (TimeoutError, ConnectionError)) or type(e).__name__ in _TRANSIENT_NAMES
+
+
+def retry_after(e: Exception) -> float | None:
+    h = getattr(getattr(e, 'response', None), 'headers', None) or {}
+    try:
+        if h.get('retry-after-ms'):
+            return float(h['retry-after-ms']) / 1000
+        if h.get('retry-after'):
+            return float(h['retry-after'])
+    except (TypeError, ValueError):
+        pass
+    return None
+
+
+def with_retry(fn, *args, attempts: int = RETRY_ATTEMPTS, sleep=None, **kw):
+    """Call fn; retry transient errors with exponential backoff and jitter, honouring Retry-After."""
+    for n in range(attempts):
+        try:
+            return fn(*args, **kw)
+        except Exception as e:  # noqa: BLE001
+            if n == attempts - 1 or not is_transient(e):
+                raise
+            delay = retry_after(e)
+            if delay is None:
+                delay = RETRY_BASE * 2 ** n * (1 + random.random() / 2)
+            (sleep or time.sleep)(min(delay, RETRY_MAX_DELAY))
+
+
+def create_response(client, **body):
+    """client.responses.create with retries; the one way to call OpenAI."""
+    return with_retry(client.responses.create, **body)
+
+
+# ---------------------------------------------------------------- cost (7 Dec 2026)
+# USD per 1M tokens (input, output): docs/development-log.md "Cheaper-model test"; nano is an estimate.
+PRICES = {'gpt-5.4-mini': (0.75, 4.50), 'gpt-5.4-nano': (0.20, 1.25), 'gpt-6-luna': (0.10, 0.50)}
+SEARCH_CALL_USD = 0.01     # one web_search tool call (OpenAI list price, $10 per 1k)
+QUALIFY_EXTRACT_USD = 0.0098   # measured: usage log extract_qualify, 400 leads (3.07M in, 0.36M out) at mini prices
+FIND_WEBSITE_USD = 0.054       # measured: usage log search.find_website, 183 calls (~4 searches each)
+DEEP_USD = 0.103               # measured: test F2 per deep lead
+
+
+def cost_usd(model: str, inp: int, out: int, tool_calls: int = 0) -> float:
+    pin, pout = PRICES.get(model, PRICES['gpt-5.4-mini'])      # unknown model: priced as mini (safe side)
+    return (inp * pin + out * pout) / 1e6 + tool_calls * SEARCH_CALL_USD
+
+
+_spend_lock = threading.Lock()
+SPEND = [0.0]               # USD logged by this process; Guard budgets are relative to it
+
+
+def spent() -> float:
+    return SPEND[0]
+
+
+class Guard:
+    """Stops a step from starting new leads: budget cap (USD, relative to now) or failure rate above
+    max_fail_pct once min_leads finished. In-flight leads finish. Thread-safe."""
+
+    def __init__(self, budget_usd: float | None = None, max_fail_pct: float | None = None, min_leads: int = 10):
+        self.budget, self.pct, self.min_leads = budget_usd, max_fail_pct, min_leads
+        self.base, self.done, self.failed, self.skipped, self.reason = spent(), 0, 0, 0, None
+        self.lock = threading.Lock()
+
+    def can_start(self) -> bool:
+        with self.lock:
+            if self.reason is None and self.budget is not None and spent() - self.base >= self.budget:
+                self.reason = f'budget ${self.budget:.2f} reached'
+            if self.reason is None and self.pct is not None and self.done >= self.min_leads \
+                    and 100 * self.failed / self.done > self.pct:
+                self.reason = f'failure rate {100 * self.failed / self.done:.1f}% above {self.pct}%'
+            if self.reason:
+                self.skipped += 1
+            return self.reason is None
+
+    def record(self, ok: bool) -> None:
+        with self.lock:
+            self.done += 1
+            self.failed += not ok
+
+    def report(self) -> dict:
+        return {'stopped': self.reason, 'not_started': self.skipped, 'failed': self.failed,
+                'spent_usd': round(spent() - self.base, 4)}
+
+
+# ---------------------------------------------------------------- failed leads
+def record_failure(db, lead_id: str, step: str, error: str) -> None:
+    with write_lock:
+        db.execute('INSERT INTO lead_failures(lead_id,step,error,attempts,at) VALUES(?,?,?,1,?) '
+                   'ON CONFLICT(lead_id,step) DO UPDATE SET error=excluded.error, attempts=attempts+1, at=excluded.at',
+                   (lead_id, step, (error or '')[:300], now()))
+        db.commit()
+
+
+def clear_failures(db, lead_ids, step: str) -> None:
+    ids = [(i, step) for i in lead_ids]
+    if ids:
+        with write_lock:
+            db.executemany('DELETE FROM lead_failures WHERE lead_id=? AND step=?', ids)
+            db.commit()
+
+
+def failed_ids(db, step: str) -> set[str]:
+    return {r['lead_id'] for r in rows(db, 'SELECT lead_id FROM lead_failures WHERE step=?', (step,))}
+
+
+# ---------------------------------------------------------------- one writer at a time
+# WAL allows one writer; busy_timeout covers waiting, but a read-then-write upgrade can fail at once
+# with "database is locked". Short writes from worker threads take this lock (same process).
+write_lock = threading.RLock()
 
 
 def log_usage(db, step: str, lead_id: str | None, model: str, usage, tool_calls: int = 0) -> None:
-    """Record token usage from an OpenAI response.usage object (cost filled later from a price table).
+    """Record token usage from an OpenAI response.usage object and its cost (PRICES).
     tool_calls: number of web searches inside the call (billed per search)."""
     if usage is None:
         return
     inp = getattr(usage, 'input_tokens', None) or getattr(usage, 'prompt_tokens', 0) or 0
     out = getattr(usage, 'output_tokens', None) or getattr(usage, 'completion_tokens', 0) or 0
-    db.execute('INSERT INTO usage(at,step,lead_id,model,input_tokens,output_tokens,cost_usd,tool_calls) VALUES(?,?,?,?,?,?,NULL,?)',
-               (now(), step, lead_id, model, inp, out, tool_calls))
-    db.commit()
+    cost = cost_usd(model, inp, out, tool_calls)
+    with _spend_lock:
+        SPEND[0] += cost
+    with write_lock:
+        db.execute('INSERT INTO usage(at,step,lead_id,model,input_tokens,output_tokens,cost_usd,tool_calls) VALUES(?,?,?,?,?,?,?,?)',
+                   (now(), step, lead_id, model, inp, out, cost, tool_calls))
+        db.commit()
+
+
+def cache_report(root: Path | None = None) -> dict:
+    """Size in MB per data/ subdirectory and per cache kind (page cache = cache/http)."""
+    def size(p: Path) -> int:
+        return sum(f.stat().st_size for f in p.rglob('*') if f.is_file()) if p.exists() else 0
+    root = Path(root or DATA)
+    return {'data_mb': {d.name: round(size(d) / 1e6, 1) for d in sorted(root.iterdir()) if d.is_dir()},
+            'cache_mb': {d.name: round(size(d) / 1e6, 1) for d in sorted((root / 'cache').glob('*')) if d.is_dir()}}
+
+
+def prune_cache(kind: str, older_than_days: int, apply: bool = False, root: Path | None = None) -> dict:
+    """Delete cache files of one kind (e.g. 'http') not modified for N days. Dry run unless apply."""
+    cutoff = time.time() - older_than_days * 86400
+    base = Path(root or CACHE) / kind
+    old = [f for f in base.rglob('*') if f.is_file() and f.stat().st_mtime < cutoff] if base.exists() else []
+    mb = round(sum(f.stat().st_size for f in old) / 1e6, 1)
+    if apply:
+        for f in old:
+            f.unlink()
+    return {'kind': kind, 'files': len(old), 'mb': mb, 'deleted': apply}
 
 
 def jdump(o) -> str:
