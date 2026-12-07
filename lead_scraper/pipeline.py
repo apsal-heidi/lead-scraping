@@ -226,19 +226,41 @@ def deep_lead(lead):
         topic = crawl.topic_crawl(db, lead)
         if topic['page_ids']:
             extract.extract_lead_deep(db, lead['id'], topic['page_ids'])
-        # 7b. web search for what is still missing
-        miss = missing_kpis(db, lead['id'])
-        new = []
-        if miss:
-            urls = search.gap_urls(db, lead, miss)
+        # 7b. web search in rounds: broad first, then only what is still missing (PLAN 5.1 step 7b)
+        miss, new, rounds = missing_kpis(db, lead['id']), [], 0
+        deep_read, last_got = set(topic['page_ids']), []
+        for rd in search.GAP_ROUNDS:
+            todo = missing_kpis(db, lead['id'])
+            if not todo:
+                break
+            if rd['round'] == 3 and not last_got:   # round 3 only when round 2 brought new pages
+                break
+            urls = search.gap_urls(db, lead, todo, max_urls=rd['max_urls'], round_=rd['round'],
+                                   model=rd['model'], step=rd['step'])
             urls = [u['url'] if isinstance(u, dict) else u for u in urls]
-            before = {r['id'] for r in core.rows(db, 'SELECT id FROM pages WHERE lead_id=?', (lead['id'],))}
-            if urls:
-                crawl.fetch_urls(db, lead, urls, kind='search')
-            new = [r['id'] for r in core.rows(db, 'SELECT id FROM pages WHERE lead_id=?', (lead['id'],))
-                   if r['id'] not in before]
-            if new:
-                extract.extract_lead_deep(db, lead['id'], new)
+            rounds += 1
+            # A page the lead already has (any spelling: trailing slash, www., index page) is not fetched
+            # again. Read in this deep pass already -> skipped; read only in qualify (shared budget, maybe
+            # cut) -> re-read here on its own budget. 7 Dec 2026: a team page came back with a slash.
+            have = {crawl._url_key(crawl.normalize_url(r['url'])): r['id']
+                    for r in core.rows(db, 'SELECT id, url FROM pages WHERE lead_id=?', (lead['id'],))}
+            fresh, reuse = [], []
+            for u in filter(None, urls):
+                pid = have.get(crawl._url_key(crawl.normalize_url(crawl._with_scheme(u))))
+                if pid is None:
+                    fresh.append(u)
+                elif pid not in deep_read and pid not in reuse:
+                    reuse.append(pid)
+            got = last_got = list(reuse)
+            if fresh:
+                before = set(have.values())
+                crawl.fetch_urls(db, lead, fresh, kind='search')
+                got += [r['id'] for r in core.rows(db, 'SELECT id FROM pages WHERE lead_id=?', (lead['id'],))
+                        if r['id'] not in before]
+            if got:
+                extract.extract_lead_deep(db, lead['id'], got)     # every KPI read from every new page
+                new += got
+                deep_read.update(got)
         # 7c. LinkedIn: public links (own pages, search traces) for every contact, then explicit search
         # for senior people (CEO/owner/Vorstand/head of department) still without one
         pub = linkedin.match_public(db, lead)
@@ -246,6 +268,7 @@ def deep_lead(lead):
         db.execute("UPDATE leads SET research_status='deep_done' WHERE id=?", (lead['id'],))
         db.commit()
         return {'id': lead['id'], 'missing': miss, 'topic_pages': len(topic['page_ids']), 'new_pages': len(new),
+                'search_rounds': rounds,
                 'linkedin_found': li['found'], 'linkedin_public': pub}
     except Exception as e:  # noqa: BLE001 - one lead must not stop the batch; it stays qualify_done
         return {'id': lead['id'], 'error': f'{type(e).__name__}: {e}'}

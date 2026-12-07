@@ -202,6 +202,39 @@ def build_input(lead: dict, pages: list[dict], refs: list[str] | None = None,
     return '\n'.join(out), ctx_pages
 
 
+KNOWN_CONTACTS_MAX = 150
+# Deep pass: only contacts relevant for the call (7 Dec 2026). Other staff (HR, cleaning, reception,
+# trainees) are worth 15 Access points at most and are already recorded by the qualify pass.
+DEEP_ROLES = ('building_manager', 'billing_staff', 'head_of_department', 'CEO_owner')
+DEEP_CONTACT_RULE = ('\n\n=== Kontakte in diesem Durchgang ===\n'
+                     'Gib in "contacts" nur building_manager, billing_staff, head_of_department und CEO_owner aus. '
+                     'Keine Personen mit role staff (Personal/HR, Reinigung, Empfang, Azubis, Hausmeister usw.).')
+
+
+def known_contacts_text(db, lead_id: str, pass_: str, page_ids) -> str:
+    """Contacts already stored for the lead, so a deep call returns only new people or new details.
+    Team pages with 80+ people otherwise fill the output budget (7 Dec 2026). Contacts this same
+    call would replace (same pass, same pages) are left out, so a re-run still returns them."""
+    ph = ','.join('?' * len(page_ids)) or "''"
+    known = rows(db, f"SELECT person, role, phone, email FROM contacts WHERE lead_id=? AND person IS NOT NULL "
+                     f"AND role IN ({','.join('?' * len(DEEP_ROLES))}) "
+                     f"AND NOT (id LIKE ? AND page_id IN ({ph})) ORDER BY person",
+                 (lead_id, *DEEP_ROLES, f'{pass_}:%', *page_ids))
+    best: dict[str, dict] = {}
+    for c in known:
+        k = norm(c['person']).casefold()
+        b = best.setdefault(k, {'person': c['person'], 'role': c['role'], 'phone': None, 'email': None})
+        b['phone'] = b['phone'] or c['phone']
+        b['email'] = b['email'] or c['email']
+    if not best:
+        return ''
+    lines = [f"- {b['person']} | {b['role'] or '-'} | Tel {'ja' if b['phone'] else 'nein'} | "
+             f"E-Mail {'ja' if b['email'] else 'nein'}" for b in list(best.values())[:KNOWN_CONTACTS_MAX]]
+    return ('\n\n=== Bereits erfasste Kontakte (nicht erneut ausgeben) ===\n'
+            'Gib in "contacts" nur Personen aus, die hier fehlen, oder eine hier gelistete Person, wenn die '
+            'Seiten eine fehlende Durchwahl/E-Mail oder eine andere Rolle zeigen.\n' + '\n'.join(lines))
+
+
 def prepare(db, lead_id: str, page_ids=None, pass_: str = 'qualify', today: date | None = None,
             refs_map: dict[str, str] | None = None) -> Prepared:
     lead = rows(db, 'SELECT * FROM leads WHERE id=?', (lead_id,))
@@ -215,6 +248,10 @@ def prepare(db, lead_id: str, page_ids=None, pass_: str = 'qualify', today: date
     else:
         pages = load_pages(db, lead_id, page_ids)
         text, ctx_pages = build_input(lead[0], pages)
+    if pass_ == 'deep':
+        text += DEEP_CONTACT_RULE
+        if page_ids is not None:
+            text += known_contacts_text(db, lead_id, pass_, [p['id'] for p in pages])
     ctx = Ctx(lead=lead[0], pages=ctx_pages, today=today or date.today())
     return Prepared(lead[0], pass_, ctx, text, [p['id'] for p in pages], page_ids is None)
 
@@ -267,6 +304,8 @@ def _status_rank(s: str | None) -> int:
 def apply(db, prep: Prepared, output: dict) -> dict:
     """Run checks and write facts, contacts and lead updates. Idempotent per (lead, pass)."""
     accepted, rejected = check_output(output, prep.ctx)
+    if prep.pass_ == 'deep':
+        accepted = [a for a in accepted if a['type'] != 'contact' or a['role'] in DEEP_ROLES]
     lead_id, pass_, t = prep.lead_id, prep.pass_, now()
     facts = [a for a in accepted if a['type'] == 'fact']
     contacts = [a for a in accepted if a['type'] == 'contact']
@@ -372,9 +411,36 @@ def extract_lead(db, lead_id: str, page_ids=None, pass_: str = 'qualify', client
     if not prep.page_ids:
         return _no_pages(db, prep)
     client = client or core.openai_client()
-    output, usage = call_model(client, request_body(prep))
+    body = request_body(prep)
+    try:
+        output, usage = call_model(client, body)
+    except ExtractError as e:
+        if 'max_output_tokens' not in str(e):
+            raise
+        # Too many facts for one answer (seen 7 Dec 2026 with the 3-round search): a deep call over
+        # several pages is split in half; otherwise one retry with twice the output budget.
+        if pass_ == 'deep' and len(prep.page_ids) > 1:
+            half = len(prep.page_ids) // 2
+            parts = [extract_lead(db, lead_id, page_ids=g, pass_=pass_, client=client, today=today)
+                     for g in (prep.page_ids[:half], prep.page_ids[half:])]
+            return merge_summaries(parts)
+        output, usage = call_model(client, {**body, 'max_output_tokens': 2 * body['max_output_tokens']})
     log_usage(db, f'extract_{pass_}', lead_id, EXTRACT_MODEL, usage)
     return apply(db, prep, output)
+
+
+def merge_summaries(parts: list[dict]) -> dict:
+    """One summary for a call that was split: counts added, lists joined, the rest from the last part."""
+    out = dict(parts[-1])
+    for k, v in parts[0].items():
+        if isinstance(v, bool) or v is None:
+            continue
+        if isinstance(v, int):
+            out[k] = sum(x.get(k) or 0 for x in parts)
+        elif isinstance(v, list):
+            out[k] = [i for x in parts for i in x.get(k) or []]
+    out['contact_notes'] = sorted({n for x in parts for n in x.get('contact_notes') or []})
+    return out
 
 
 def page_groups(db, lead_id: str, page_ids) -> list[list[str]]:

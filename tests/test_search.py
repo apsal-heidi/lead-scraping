@@ -186,3 +186,13 @@ def test_gap_urls_keeps_association_directories(db):
     res = search.gap_urls(db, LEAD, [10, 1], client=client)
     urls = [r['url'] for r in res]
     assert any('vdiv.de' in u for u in urls) and not any('gelbeseiten' in u for u in urls)
+
+
+def test_gap_rounds_broad_first_then_missing_only():
+    lead = {**LEAD, 'website': 'https://muster-hv.de'}
+    p1 = search.gap_prompt(lead, [5, 8, 1], 10, 1)
+    assert 'as many public pages' in p1 and 'site:muster-hv.de' in p1 and 'KPI 1:' in p1
+    p2 = search.gap_prompt(lead, [5], 6, 2, ['https://muster-hv.de/mieter', 'https://jobs.example/x'])
+    assert 'Search round 2' in p2 and 'https://muster-hv.de/mieter' in p2 and 'do not return' in p2
+    assert 'KPI 5:' in p2 and 'KPI 8:' not in p2
+    assert [r['model'] for r in search.GAP_ROUNDS] == ['gpt-6-luna', 'gpt-5.4-mini', 'gpt-5.4-mini']

@@ -310,3 +310,75 @@ def test_kpi_regex_catches_remote_reading_wording():
         assert extract.KPI_STRONG_RE.search(t), t
     assert not extract.KPI_STRONG_RE.search('Die Funktion des Portals')
     assert extract.kpi_score('Be\u00adtriebs\u00adkosten') >= 3          # soft hyphens ignored
+
+
+def test_deep_input_lists_known_contacts_except_own_pages(db):
+    """Deep calls get the stored contacts so a big team page is not written out again (7 Dec 2026:
+    85 contacts filled the output budget). Contacts this call would replace stay off the list."""
+    seed(db)
+    pid = {r['kind']: r['id'] for r in core.rows(db, 'SELECT id, kind FROM pages')}
+    extract.extract_lead(db, 'L1', None, 'qualify', client=FakeClient(model_output(extract.prepare(db, 'L1', None, 'qualify', TODAY))), today=TODAY)
+    db.execute("INSERT INTO contacts(id,lead_id,person,role,email,page_id) VALUES('deep:x','L1','Erika Beispiel',"
+               "'building_manager','e@muster.de',?)", (pid['tenant'],))
+    db.commit()
+    text = extract.prepare(db, 'L1', [pid['services']], 'deep', TODAY).input_text
+    assert 'Bereits erfasste Kontakte' in text
+    assert 'Max Muster | CEO_owner | Tel nein | E-Mail nein' in text
+    assert 'Erika Beispiel' in text
+    own = extract.prepare(db, 'L1', [pid['tenant']], 'deep', TODAY).input_text
+    assert 'Erika Beispiel' not in own and 'Max Muster' in own
+    assert 'Bereits erfasste' not in extract.prepare(db, 'L1', None, 'qualify', TODAY).input_text
+
+
+class OverflowClient(FakeClient):
+    """Answers 'incomplete' while a call has more than one page."""
+    def create(self, **body):
+        self.calls.append(body)
+        many = body['input'].count('\n=== p') > 1
+        out = {'facts': [], 'contacts': [], 'website_check': NO_WEBSITE}
+        return SimpleNamespace(output_text='' if many else json.dumps(out),
+                               status='incomplete' if many else 'completed',
+                               incomplete_details=SimpleNamespace(reason='max_output_tokens') if many else None,
+                               usage=SimpleNamespace(input_tokens=1000, output_tokens=200))
+
+
+def test_output_limit_splits_deep_call(db):
+    seed(db)
+    pids = [r['id'] for r in core.rows(db, "SELECT id FROM pages WHERE kind != 'home'")]
+    c = OverflowClient([])
+    s = extract.extract_lead(db, 'L1', pids, 'deep', client=c, today=TODAY)
+    assert s['pages'] == len(pids)
+    assert sum(b['input'].count('\n=== p') == 1 for b in c.calls) == len(pids)
+
+
+def test_output_limit_single_page_retries_with_more_budget(db):
+    seed(db)
+    pid = core.rows(db, "SELECT id FROM pages WHERE kind='services'")[0]['id']
+    calls = []
+
+    class Once(FakeClient):
+        def create(self, **body):
+            calls.append(body['max_output_tokens'])
+            if len(calls) == 1:
+                return SimpleNamespace(output_text='', status='incomplete',
+                                       incomplete_details=SimpleNamespace(reason='max_output_tokens'),
+                                       usage=SimpleNamespace(input_tokens=1, output_tokens=1))
+            return super().create(**body)
+    extract.extract_lead(db, 'L1', [pid], 'deep', client=Once({'facts': [], 'contacts': [],
+                                                              'website_check': NO_WEBSITE}), today=TODAY)
+    assert calls == [extract.MAX_OUTPUT_TOKENS, 2 * extract.MAX_OUTPUT_TOKENS]
+
+
+def test_deep_pass_keeps_only_relevant_contacts(db):
+    seed(db)
+    pid = core.rows(db, "SELECT id FROM pages WHERE kind='impressum'")[0]['id']
+    prep = extract.prepare(db, 'L1', [pid], 'deep', TODAY)
+    assert 'Keine Personen mit role staff' in prep.input_text
+    i = ref_of(prep, 'impressum')
+    c = dict(person='Max Muster', role='CEO_owner', role_text='Geschäftsführer', mgmt_type=None,
+             responsibility=None, phone=None, phone_type=None, email=None, owner_is_manager=False,
+             ref=f'{i}:b2', quote='Geschäftsführer: Max Muster')
+    out = {'facts': [], 'contacts': [c, {**c, 'role': 'staff', 'role_text': None}], 'website_check': NO_WEBSITE}
+    s = extract.extract_lead(db, 'L1', [pid], 'deep', client=FakeClient(out), today=TODAY)
+    assert s['contacts'] == 1
+    assert [r['role'] for r in core.rows(db, "SELECT role FROM contacts WHERE id LIKE 'deep:%'")] == ['CEO_owner']

@@ -35,7 +35,8 @@ CONTEXT_SIZE = 'low'
 # gpt-6-luna keeps to it. Per-step caps override the default (LS_CAP_<STEP>, e.g. LS_CAP_GAP=2).
 MAX_TOOL_CALLS = 3
 STEP_CAPS = {step: int(os.environ.get(f'LS_CAP_{step.split(".")[-1].upper()}', cap))
-             for step, cap in {'search.gap': 3, 'search.find_website': 3, 'search.linkedin': 2}.items()}
+             for step, cap in {'search.gap': 1, 'search.gap2': 1, 'search.gap3': 1,
+                                'search.find_website': 3, 'search.linkedin': 2}.items()}
 
 # Directory hosts that list a company but are not its own site (single-company lookups only, 4.2).
 DIRECTORY_HOSTS = ('gelbeseiten.de', '11880.com', 'dasoertliche.de', 'dastelefonbuch.de',
@@ -347,24 +348,50 @@ GAP_FMT = _schema('gap_search', {
     'why': {'type': 'string'}})
 
 
-def gap_prompt(lead: dict, missing: list[int], max_urls: int) -> str:
+# Gap search in rounds (PLAN 5.1 step 7b, decided 7 Dec 2026): round 1 is broad (every missing KPI,
+# every keyword, as many pages about the company as possible, a cheap model); rounds 2 and 3 ask only
+# for what is still missing, told which pages were already read (a stronger model).
+GAP_ROUNDS = (
+    {'round': 1, 'step': 'search.gap', 'model': os.environ.get('LS_GAP1_MODEL', 'gpt-6-luna'), 'max_urls': 10},
+    {'round': 2, 'step': 'search.gap2', 'model': os.environ.get('LS_GAP2_MODEL', 'gpt-5.4-mini'), 'max_urls': 6},
+    {'round': 3, 'step': 'search.gap3', 'model': os.environ.get('LS_GAP3_MODEL', 'gpt-5.4-mini'), 'max_urls': 6},
+)
+TRIED_IN_PROMPT = 25        # already-read URLs listed in rounds 2 and 3
+# One web search per round (decided 7 Dec 2026). Cap 1 alone still gave 2 searches (mini and luna);
+# with this sentence mini ran exactly 1 search with several queries.
+ONE_SEARCH = ' Use the web search tool exactly once, with several queries in that one search.'
+
+
+def gap_prompt(lead: dict, missing: list[int], max_urls: int, round_: int = 1,
+               tried: list[str] | None = None) -> str:
     site = core.domain(lead.get('website'))
     wanted = '\n'.join(f'- KPI {k}: {KPI_HINTS[k]}' for k in missing)
-    return (
-        f'Company: "{lead["name"]}", {lead.get("street") or ""} {lead.get("postcode") or ""} '
-        f'{lead.get("city") or ""}'.strip() + (f'. Website: {site}' if site else '') + '.\n'
-        'Find public pages ABOUT THIS COMPANY that may state (most important first):\n' + wanted + '\n'
-        'Good sources: tenant notices and Mieterinfo PDFs (Ablesetermin, Heizkostenabrechnung), '
-        'tenant FAQ/Mieterservice pages, job ads of this company mentioning Heizkostenabrechnung, '
-        'Objektbetreuer or their Verwaltungssoftware, cooperative neighbourhood/Quartier contact pages, news about this '
-        'company switching its Messdienst, association member directories, team/contact pages. '
-        + (f'Try site:{site} searches first. ' if site else '')
-        + 'Skip pages about other companies, general advice articles, directory listings and '
-        f'the plain home page. At most {max_urls} URLs, most promising first; "kpis" = which KPI '
-        'numbers the page may answer.')
+    head = (f'Company: "{lead["name"]}", {lead.get("street") or ""} {lead.get("postcode") or ""} '
+            f'{lead.get("city") or ""}'.strip() + (f'. Website: {site}' if site else '') + '.\n')
+    sources = ('Good sources: tenant notices and Mieterinfo PDFs (Ablesetermin, Heizkostenabrechnung), '
+               'tenant FAQ/Mieterservice pages, tenant and member magazines, annual reports, job ads of this '
+               'company (Heizkostenabrechnung, Objektbetreuer, Verwaltungssoftware), cooperative neighbourhood/'
+               'Quartier contact pages, team/contact pages, news about this company (also on other sites), '
+               'association member directories. ')
+    skip = ('Skip pages about other companies, general advice articles, directory listings and the plain '
+            'home page. "kpis" = which KPI numbers the page may answer.')
+    if round_ == 1:
+        return (head + 'Find as many public pages ABOUT THIS COMPANY as you can that may state any of the '
+                'following (most important first):\n' + wanted + '\n' + sources
+                + (f'Cover its own site with several site:{site} queries (different keywords, PDFs) and the '
+                   'wider web. ' if site else 'Use several different keywords. ')
+                + 'One page often answers several points: list every useful page, not one per point. '
+                f'At most {max_urls} URLs, most promising first. ' + skip + ONE_SEARCH)
+    seen = '\n'.join(f'- {u}' for u in (tried or [])[:TRIED_IN_PROMPT])
+    return (head + f'Search round {round_}. These pages were already read and did NOT answer the points '
+            'below; do not return them:\n' + (seen or '- (none)') + '\n'
+            'Find OTHER public pages about this company that state:\n' + wanted + '\n' + sources
+            + (f'Try site:{site} searches with other keywords, PDFs and sub-pages, then other sites. ' if site else '')
+            + f'At most {max_urls} URLs, most promising first. ' + skip + ONE_SEARCH)
 
 
-def gap_urls(db, lead, missing_kpis, *, max_urls: int = 6, client=None, refresh: bool = False) -> list[dict]:
+def gap_urls(db, lead, missing_kpis, *, max_urls: int = 6, client=None, refresh: bool = False,
+             round_: int = 1, model: str | None = None, step: str = 'search.gap') -> list[dict]:
     """One web-search call for a lead's missing priority KPIs and building-manager contacts.
 
     missing_kpis: KPI numbers (1, 2, 3, 5, 6, 7, 8, 10, 11 = ERP, and 4 for building-manager contacts).
@@ -376,12 +403,13 @@ def gap_urls(db, lead, missing_kpis, *, max_urls: int = 6, client=None, refresh:
     missing = [k for k in dict.fromkeys(int(k) for k in missing_kpis) if k in KPI_HINTS]
     if not missing:
         return []
-    rec = run_search(db, 'search.gap', lead.get('id'), gap_prompt(lead, missing, max_urls), GAP_FMT,
-                     city=lead.get('city'), client=client, refresh=refresh)
-    seen = _seen(rec)
     have = set()
     if lead.get('id'):
         have = {clean_url(r['url']) for r in core.rows(db, 'SELECT url FROM pages WHERE lead_id=?', (lead['id'],))}
+    tried = sorted(u for u in have if u) if round_ > 1 else None
+    rec = run_search(db, step, lead.get('id'), gap_prompt(lead, missing, max_urls, round_, tried), GAP_FMT,
+                     city=lead.get('city'), client=client, refresh=refresh, model=model)
+    seen = _seen(rec)
     out, done = [], set()
     for it in rec['items']:
         url = clean_url(it.get('url'))

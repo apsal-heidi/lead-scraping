@@ -109,6 +109,8 @@ All dates from git (author dates) unless marked **(session)**.
 - Luna metering read removed (it added 3–4 pairs, no KPI 5 lead, and a third model call); the wider KPI keyword regex and the soft-hyphen fix stay.
 - M4b final test run decided: Köln, Düsseldorf, Hilden, Langenfeld, large cities first; deep research on a sample of 250 leads.
 - Overture places licence checked: CDLA-Permissive-2.0, and Apache 2.0 for Foursquare-sourced places since the September 2025 release; no ODbL.
+- Gap search in rounds, one search each: round 1 broad with gpt-6-luna (every keyword, every page), rounds 2 and 3 with gpt-5.4-mini for what is still missing; round 3 only if round 2 brought new pages. Test on the 33 pilot leads, two runs (F1, F2): KPI 5 on 6 and 8 leads, billing 15 and 19, lead-KPI pairs 93 and 104 (A: 7 / 12 / 80); $0.10 per lead with extraction (A: $0.15). Of F2's pairs, 53 came from own-site topic pages, 16 from round 1, 11 from round 2 (2 of them KPI 5) and 2 from round 3.
+- Deep-pass contacts limited to building manager, billing staff, head of department and CEO/owner; known contacts are passed to the deep call. Search rounds no longer fetch pages the lead already has under another URL spelling.
 
 ## 3) Design decisions
 
@@ -181,6 +183,7 @@ Each entry: symptom, cause, fix, lesson.
 20. **Cheaper model lost on search and extraction** (session, decision taken). Symptom: gpt-6-luna cut cost per lead by about half but lost 15–20% of lead-KPI pairs and about half the billing facts. Cause: the model is weaker at both roles; tested per role (search with mini and extraction with luna, and the reverse). Decision: stay with gpt-5.4-mini. Lesson: test a cheaper model one role at a time, then crossed; a saving in one role can hide a loss in the other.
 24. **Serper query count underestimated** (session). Symptom: cost estimates from older runs assumed 11 Serper queries per lead. Cause: Serper v3 uses about 22 per lead (12 templates, writer, refine). Fix: none in code; plan with 22. The 2,500 free credits cover about 110 leads (379 left). Lesson: re-count queries after each change to the query plan.
 25. **Deep pass never searches for a missing website** (session, open). Symptom: 0 of 30 website-less leads got a website in any arm. Lesson: a lead without a website stays without one under the current deep pass; a website search step would need to be added.
+26. **Deep extraction hit the output limit** (session, fixed). Symptom: "ExtractError: response incomplete: IncompleteDetails(reason='max_output_tokens')" on one lead in F1, which stopped the test script before F2. Cause: the search round returned the team page again with a trailing slash; the deep call wrote out all 85 contacts (33.7k characters, 11.4k output tokens), 79 of them already stored by qualify. Not a format problem: the output was already strict JSON schema. Fix: known contacts passed to the deep call (output fell to 1,334 tokens on the same pages), deep pass keeps only relevant roles, pages already held are not fetched again, and a split/retry guard for the limit. Lesson: compare URLs by their duplicate key everywhere a page can enter, not only inside the crawler.
 
 ## 5) Open questions
 

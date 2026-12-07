@@ -563,21 +563,46 @@ scores, and sales decides whom to filter.
      run on them.
    - **7b. Web search for every KPI still missing** after 7a, in Fit priority order: 5, 7, 8,
      8b ERP, 4 (building manager), 6, 1, 2, 10, 3 (personal number). KPI 9 has its own step (8).
-     One call with the OpenAI `web_search` tool, which returns URLs only (job boards, news, PDFs on
-     other hosts, association directories, own-site pages 7a missed). The crawler fetches those
-     pages, and steps 3–4 run on them. Snippets are never accepted.
+     The OpenAI `web_search` tool returns URLs only (job boards, news, PDFs on other hosts,
+     association directories, own-site pages 7a missed). The crawler fetches those pages, and steps
+     3–4 run on them, reading **every KPI from every new page**. Snippets are never accepted.
+     **Search in rounds** (decided 7 Dec 2026), not one targeted search per KPI:
+     1. **Round 1, broad (gpt-6-luna):** every missing KPI and every keyword in one call, as many
+        pages about the company as possible (own-site `site:` searches with different keywords and
+        PDFs, then the wider web), up to 10 URLs.
+     2. **Round 2 (gpt-5.4-mini):** only the KPIs still missing after round 1's pages are read. The
+        prompt lists the pages already read, so the search looks elsewhere. Up to 6 URLs.
+     3. **Round 3 (gpt-5.4-mini):** the same, if anything is still missing **and round 2 brought
+        new pages** (7 Dec 2026: round 3 added 2 of 104 lead-KPI pairs, none for KPI 5 or billing).
+     A round runs only if something is missing. Why rounds: the same single search found KPI 5 for
+     7 leads in one run and 4 in the next (8 leads across 4 runs), so one search finds about half of
+     what is findable.
+     - **One search per round** (7 Dec 2026): `max_tool_calls` 1 plus a prompt line ("use the web
+       search tool exactly once, with several queries in that one search"); without the line
+       gpt-5.4-mini runs 2. Test on 33 pilot leads, 3 rounds against the earlier single mini search
+       (cap 3): KPI 5 on 6 and 8 leads (two runs) against 7 and 4, billing on 15 and 19 against 12,
+       lead-KPI pairs 93 and 104 against 80, at $0.10 per lead (search $0.067, extraction $0.036)
+       against $0.15.
+     - **Pages already held are not fetched again** (any spelling: trailing slash, `www.`, index
+       page). A page already read in the deep pass (7a or an earlier round) is skipped; a page read
+       only in qualify (shared input budget, long pages cut) is read again from the stored copy on its
+       own budget. Found 7 Dec 2026: a team page came back with a trailing slash and was read again.
+     - **Deep-pass contacts: relevant roles only** (7 Dec 2026): building manager, billing staff,
+       head of department, CEO/owner. Other staff (HR, cleaning, reception, trainees, caretakers) are
+       not extracted again; qualify keeps them once as the 15-point Access fallback. The deep call is
+       given the contacts already stored (name, role, phone and e-mail yes/no) and returns only new
+       people or new details for known ones. In the pilot, staff were 48% of contact rows, and one
+       team page of 85 people filled the 12,000-token output limit.
+     - **Output limit guard:** if a deep call still hits the output limit, its pages are split in
+       half and read again; a single page is retried once with twice the output budget.
    - **Search backend: OpenAI `web_search`** (decided 7 Dec 2026, after the Serper comparison: on par
      in quality, cheaper, but Serper credits are bought separately while OpenAI credits are already
      available). The Serper code is removed.
-     - **Same call, more KPIs:** the context KPIs 12–15 and the broker relation are asked in this same
-       gap call, after the metering KPIs, not in a separate search step. Metering (5) stays first in
-       the prompt.
+     - **Same rounds, more KPIs:** the context KPIs 12–15 and the broker relation are asked in the
+       same rounds, after the metering KPIs, not in a separate search step. Metering (5) stays first.
      - **Caps per step** (`search.STEP_CAPS`, `LS_CAP_<STEP>`): gpt-5.4-mini runs one search more than
        the cap (measured 7 Dec 2026: cap 1 → 2 searches, 2 → 3, 3 → 4); gpt-6-luna keeps to it. Each
        search costs $0.01 plus its content tokens, so the caps are set from the 33-lead test.
-     - **Search model under test:** gpt-6-luna instead of gpt-5.4-mini for the search calls (search
-       content tokens about 7× cheaper; the $0.01 per search stays). Decided from the 33-lead test,
-       KPI 5 first, then billing.
      - **Forced tier C leads** (brokers, VC/PE-owned, 2.4) get a lighter gap call: only the broker
        relation, ownership and the metering KPIs, with a lower cap. No lead is skipped.
    - **7c. LinkedIn profiles** (moved into the deep pass 3 Dec 2026; changed 7 Dec 2026):
@@ -588,8 +613,8 @@ scores, and sales decides whom to filter.
      - **Explicit search only for senior people:** up to 3 CEO / owner / Vorstand /
        head-of-department people per lead, CEO first, still without a link. Never for other staff
        (caretakers, cleaners, technicians, assistants).
-     - One web-search call per person today; **one call per lead for all its senior people** is under
-       test (`LS_LINKEDIN_MODE=lead`).
+     - **One gpt-6-luna web-search call per lead** for all its senior people (default since 7 Dec
+       2026, `LS_LINKEDIN_MODE=lead`; cap 2).
      - LinkedIn itself is never fetched (its terms forbid automated access); only profile URLs that
        appear in the search results are used.
      - Code accepts a URL only if it is a personal profile (`linkedin.com/in/...`), it appears in the
