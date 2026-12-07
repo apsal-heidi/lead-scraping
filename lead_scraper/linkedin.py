@@ -4,8 +4,8 @@
    own crawled pages (raw HTML in the fetch cache) and in the search traces we already paid for
    (gap search sources). Accepted when first and last name are in the URL slug.
 2. Explicit search only for senior people (CEO / owner / Vorstand / head of department) still
-   without a link. Never for other staff. MODE 'person' = one call per person; 'lead' = one call
-   for all of a lead's senior people (LS_LINKEDIN_MODE, under test).
+   without a link. Never for other staff. MODE 'lead' (default) = one call for all of a lead's senior
+   people; 'person' = one call per person (LS_LINKEDIN_MODE). Model: LS_LINKEDIN_MODEL (gpt-6-luna).
  LinkedIn itself is never fetched (its terms forbid automated
 access); only profile URLs that appear in the search results are used. Code accepts a URL only if:
 - it is a personal profile URL (linkedin.com/in/<slug>),
@@ -31,7 +31,10 @@ from lead_scraper.discovery import fold, name_stem
 
 SENIOR_ROLES = ('CEO_owner', 'head_of_department')
 MAX_PER_LEAD = 3
-MODE = os.environ.get('LS_LINKEDIN_MODE', 'person')      # 'person' | 'lead'
+# Decided 7 Dec 2026 (33-lead test): one call per lead with gpt-6-luna found 30 profiles vs 26 for one
+# mini call per person, at $0.013 vs $0.072 per lead.
+MODE = os.environ.get('LS_LINKEDIN_MODE', 'lead')        # 'lead' | 'person'
+MODEL = os.environ.get('LS_LINKEDIN_MODEL', 'gpt-6-luna')
 LINK_RX = re.compile(r'https?://(?:[a-z]{2,3}\.)?(?:www\.)?linkedin\.com/in/[A-Za-z0-9\-_%]+', re.I)
 LINK_RX_B = re.compile(LINK_RX.pattern.encode(), re.I)       # raw HTML bodies are bytes
 PROFILE_RX = re.compile(r'^https?://([a-z]{2,3}\.)?(www\.)?linkedin\.com/in/[^/?#]+/?$', re.I)
@@ -84,7 +87,7 @@ def company_ok(company: str, profile_company: str) -> bool:
 def find_profile(db, lead: dict, contact: dict, *, client=None) -> str | None:
     rec = search.run_search(db, 'search.linkedin', lead['id'],
                             prompt(contact['person'], contact.get('role_text'), lead['name'], lead.get('city')),
-                            LINKEDIN_FMT, city=lead.get('city'), client=client)
+                            LINKEDIN_FMT, city=lead.get('city'), client=client, model=MODEL)
     seen = search._seen(rec)
     for it in rec.get('items') or []:
         url = search.clean_url(it.get('url') or '').rstrip('/')
@@ -112,7 +115,7 @@ def find_profiles_lead(db, lead: dict, contacts: list[dict], *, client=None) -> 
     """One search call for all given (senior) contacts of a lead. Returns {person: url or None}."""
     people = [(c['person'], c.get('role_text')) for c in contacts]
     rec = search.run_search(db, 'search.linkedin', lead['id'], lead_prompt(people, lead['name'], lead.get('city')),
-                            LINKEDIN_LEAD_FMT, city=lead.get('city'), client=client)
+                            LINKEDIN_LEAD_FMT, city=lead.get('city'), client=client, model=MODEL)
     seen = search._seen(rec)
     out = {}
     for c in contacts:

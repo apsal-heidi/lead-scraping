@@ -35,7 +35,7 @@ CONTEXT_SIZE = 'low'
 # gpt-6-luna keeps to it. Per-step caps override the default (LS_CAP_<STEP>, e.g. LS_CAP_GAP=2).
 MAX_TOOL_CALLS = 3
 STEP_CAPS = {step: int(os.environ.get(f'LS_CAP_{step.split(".")[-1].upper()}', cap))
-             for step, cap in {'search.gap': 3, 'search.find_website': 3, 'search.linkedin': 3}.items()}
+             for step, cap in {'search.gap': 3, 'search.find_website': 3, 'search.linkedin': 2}.items()}
 
 # Directory hosts that list a company but are not its own site (single-company lookups only, 4.2).
 DIRECTORY_HOSTS = ('gelbeseiten.de', '11880.com', 'dasoertliche.de', 'dastelefonbuch.de',
