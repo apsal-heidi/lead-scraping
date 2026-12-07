@@ -11,7 +11,10 @@ from .core import BILLING, CONTRACT_SIGNAL, METER_SETUP, PHONE_TYPE, QUALIFIER, 
 SERVICES = ('residential_management', 'broker_only', 'commercial_only', 'cleaning_only',
             'metering_service', 'not_property_manager', 'unclear')
 CARETAKER_ROLES = ('manages', 'meter_access', 'neither')
-FACT_KPIS = (1, 2, 5, 6, 7, 8, 10, 11)
+FACT_KPIS = (1, 2, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15)
+DIGITAL_KINDS = ('tool', 'process', 'wording')
+OWNERSHIP = ('group', 'vc_pe_owned')
+EVENTS = ('takeover', 'merger', 'shareholder_change', 'new_managing_director', 'renaming', 'seat_change', 'other')
 
 FIELD_GUIDE = """You read the German web pages of ONE property-management company (Hausverwaltung,
 Wohnungsunternehmen, Genossenschaft) and return facts as JSON. Each line of input is
@@ -42,6 +45,18 @@ FACTS (kpi):
   as written. Often in job ads ("Kenntnisse in Domus"). Not tenant portals/apps, not DATEV/Office.
 10 Association membership: VDIV (+ Landesverband), BVI, BBU, VNW, VdW Bayern, vbw, GdW,
   Haus & Grund, IVD, other name as written. From "Mitglied im ..." text or logo alt text.
+Context (also from news, trade media, register notices, acquirer or software-vendor pages, when
+they clearly name THIS company):
+12 Digitalisation: kind tool (named portal/app: casavi, facilioo, Kundenportal, Mieter-App),
+  process (online/hybrid owners' meeting, digital invoices, paperless office), wording
+  ("Digitalisierung", "innovativ", "digitale Verwaltung").
+13 Office in another city: city of a branch/office of this company (not managed buildings).
+14 Ownership: owner = parent company or buyer as written ("Ein Unternehmen der X", "übernommen
+  von X", Gesellschafter X GmbH); ownership group, or vc_pe_owned if the buyer is a VC- or
+  private-equity-funded firm (Buena, hallo theo, Odevo/Erste Hausverwaltung, COTINGA); date.
+15 Legal event in the last 5 years: event takeover, merger, shareholder_change,
+  new_managing_director, renaming, seat_change, other; date (YYYY-MM or YYYY); owner = buyer or new
+  name if any. publisher = the news site/publisher for 12-15 from other sites.
 "Unsere Kunden"/references are never facts about this company's customers or providers.
 
 CONTACTS: every named person working for the company. person = name as printed (must be in
@@ -96,6 +111,12 @@ FACT_SCHEMA = _obj({
     'billing': _nullable_enum(BILLING),
     'association': NSTR,
     'erp': NSTR,
+    'kind': _nullable_enum(DIGITAL_KINDS),
+    'city': NSTR,
+    'ownership': _nullable_enum(OWNERSHIP),
+    'owner': NSTR,
+    'event': _nullable_enum(EVENTS),
+    'publisher': NSTR,
 })
 
 CONTACT_SCHEMA = _obj({

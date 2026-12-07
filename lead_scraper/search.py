@@ -341,6 +341,15 @@ KPI_HINTS = {   # every researched KPI (9 = Google reviews has its own step); PL
     10: 'membership in an association (VDIV, BVI, VNW, GdW regional association, Haus & Grund, IVD)',
     4: 'named building managers (Objektbetreuer, Verwalter, Bestandsbetreuer, Hauswart contacts '
        'per building or neighbourhood) with their buildings/districts',
+    # context KPIs (7 Dec 2026): asked in round 1 after the metering points; never a reason to search
+    14: 'owner or parent company; above all a takeover by Buena, hallo theo, Odevo/Erste Hausverwaltung, '
+        'COTINGA or another investor-backed buyer (news, press releases, the buyer\'s own site)',
+    15: 'legal events of the last 5 years: takeover, merger, new shareholders or managing director, '
+        'renaming, move of seat (news, press, register notices)',
+    13: 'offices or branches of this company in other cities (Standorte, Niederlassungen)',
+    12: 'digital tools and processes it uses (owner/tenant portal or app such as casavi or facilioo, '
+        'online owners\' meetings, digital invoices), e.g. a software vendor\'s customer story',
+    16: 'a sister or partner company that does the property management (Hausverwaltung) for this broker',
 }
 GAP_FMT = _schema('gap_search', {
     'url': {'type': 'string'},

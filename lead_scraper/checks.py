@@ -575,7 +575,7 @@ def check_fact(item: dict, ctx: Ctx) -> dict:
         out['reason'] = reason
         return out
 
-    if kpi not in (1, 2, 5, 6, 7, 8, 10, 11):
+    if kpi not in (1, 2, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15):
         return reject(f'kpi {kpi} not extracted by model')
     a, err = anchor(ctx, item.get('ref'), item.get('quote'))
     if a:
@@ -592,6 +592,9 @@ def check_fact(item: dict, ctx: Ctx) -> dict:
     if kpi in (5, 6, 7, 8) and re.search(SMOKE, nz(q)):
         if not has(METER_TERMS, re.sub(SMOKE, ' ', nz(q))):
             return reject('smoke detectors (Rauchwarnmelder) are not meters')     # never widened
+
+    if kpi in CONTEXT_KPIS:
+        return check_context_fact(item, ctx, a, out)
 
     def rules(q: str) -> tuple[dict | None, str | None]:
         if kpi == 1:
@@ -736,6 +739,113 @@ def check_fact(item: dict, ctx: Ctx) -> dict:
     out.update(status=status, reason=note)
     if a.method == 'fuzzy':
         out['reason'] = ((note + '; ') if note else '') + 'quote matched fuzzily'
+    return out
+
+
+# ------------------------------------------------------------------ context KPIs 12-15 (7 Dec 2026)
+CONTEXT_KPIS = (12, 13, 14, 15)
+EVENT_WORDS = (r'übernahm|übernommen|übernahme|übernimmt|fusion|fusioniert|verschm|zusammenschluss|zusammengeschlossen|'
+               r'gesellschafter|geschäftsführ|vorstand|umbenenn|umbenannt|umfirmier|firmiert|neuer name|sitz|verlegt|'
+               r'kauft|erwirbt|erworben|verkauft|veräußert|acquir|merger|joins|beteiligung|eingestiegen|nachfolge')
+SOURCE_HOSTS = (                     # host pattern -> source type (PLAN 2.2 third-party sources)
+    (r'handelsregister|unternehmensregister|northdata|bundesanzeiger', 'register'),
+    (r'casavi|facilioo|allthings|aareon|haufe|domus|immoware|wodis|ix-haus|karthago', 'vendor_site'),
+    (r'buena\.com|hallotheo|odevo|erste-hausverwaltung|cotinga', 'acquirer_site'),
+    (r'gelbeseiten|dasoertliche|11880|yelp|cylex|wlw|firmenwissen|kununu|vdiv|bvi-verband', 'directory'),
+)
+
+
+def _host(url: str | None) -> str:
+    m = re.match(r'^[a-z]+://([^/:]+)', url or '', re.I)
+    return (m.group(1).lower().removeprefix('www.')) if m else ''
+
+
+def source_type(url: str | None, lead: dict) -> str:
+    h, own = _host(url), _host(lead.get('website') or '') or _host('https://' + (lead.get('website') or ''))
+    if own and (h == own or h.endswith('.' + own)):
+        return 'own_site'
+    for rx, kind in SOURCE_HOSTS:
+        if re.search(rx, h):
+            return kind
+    return 'news'
+
+
+def _name_tokens(name: str | None) -> list[str]:
+    from .discovery import GENERIC_TOKENS, fold
+    toks = re.sub(r'[^a-z0-9]+', ' ', fold(name)).split()
+    return [t for t in toks if t not in GENERIC_TOKENS and len(t) >= 3 and not t.isdigit()]
+
+
+def names_company(page: Page, lead: dict) -> bool:
+    """Wrong-company guard for third-party pages: the company's distinctive name and its city,
+    street or postcode on the same page (PLAN 2.2). Exact tokens: "Theo Urbach" is not "Theo"."""
+    from .discovery import fold
+    text = ' ' + re.sub(r'[^a-z0-9]+', ' ', fold(' '.join(page.blocks.values()))) + ' '
+    toks = _name_tokens(lead.get('name'))
+    if toks:
+        if not all(f' {t} ' in text for t in toks[:2]):
+            return False
+    elif f" {' '.join(re.sub(r'[^a-z0-9]+', ' ', fold(lead.get('name'))).split())} " not in text:
+        return False
+    place = [lead.get('city'), lead.get('postcode'), (lead.get('street') or '').split(' ')[0]]
+    return any(p and f" {' '.join(re.sub(r'[^a-z0-9]+', ' ', fold(p)).split())} " in text for p in place)
+
+
+def check_context_fact(item: dict, ctx: Ctx, a, out: dict) -> dict:
+    """KPIs 12-15: flags, fields and call notes only, 0 Fit points. Third-party evidence is cited
+    with source type and publisher; the page must name this company (wrong-company guard)."""
+    from .context import ACQUIRERS, DIGITAL
+    kpi, q, lead = item['kpi'], a.quote, ctx.lead
+    st = source_type(a.page.url, lead)
+    if st != 'own_site' and not names_company(a.page, lead):
+        out['reason'] = 'third-party page does not name this company with its city/address (wrong-company guard)'
+        return out
+    value = {'source_type': st, 'publisher': (item.get('publisher') or _host(a.page.url)) if st != 'own_site' else None}
+    if kpi == 12:
+        kind = next((k for k in ('tool', 'process', 'wording') if DIGITAL[k].search(q)), None)
+        if not kind:
+            out['reason'] = 'no digital tool, process or wording in quote'
+            return out
+        value.update(digital=True, kind=kind, term=norm(DIGITAL[kind].search(q).group(0)))
+    elif kpi == 13:
+        city = norm(item.get('city'))
+        if not city or not contains(q, city):
+            out['reason'] = 'office city missing or not in quote'
+            return out
+        if nz(city) == nz(lead.get('city')):
+            out['reason'] = "office in the lead's own city"
+            return out
+        value['city'] = city
+    elif kpi == 14:
+        owner = norm(item.get('owner'))
+        acq = next((x for x in ACQUIRERS if re.search(x['alias'], owner + ' ' + q, re.I)), None)
+        if acq:
+            value.update(ownership='vc_pe_owned', owner=acq['name'], funding=acq['funding'],
+                         acquirer_source=acq['source'])
+        elif owner and contains(q, owner) and nz(owner) != nz(lead.get('name')):
+            value.update(ownership='group', owner=owner)
+        else:
+            out['reason'] = 'owner missing or not in quote'
+            return out
+        value['date'] = item.get('date') if item.get('date') and item['date'][:4] in q else None
+    else:  # 15
+        ev = item.get('event')
+        if ev not in ('takeover', 'merger', 'shareholder_change', 'new_managing_director', 'renaming',
+                      'seat_change', 'other') or not has(EVENT_WORDS, q):
+            out['reason'] = 'no legal event wording in quote'
+            return out
+        d = item.get('date') if item.get('date') and item['date'][:4] in q + ' ' + (a.page.page_date or '') else None
+        value.update(event=ev, date=d, owner=norm(item.get('owner')) or None)
+        if d and int(d[:4]) < ctx.today.year - 5:
+            out.update(value=value, status='not_published', historical=1,
+                       reason=f'event older than 5 years ({d}); status before: found')
+            return out
+    out['value'] = value
+    if is_historical(ctx, a.page) and kpi != 14:          # ownership stays current until replaced (PLAN 2.2)
+        out.update(status='not_published', historical=1,
+                   reason=f'page older than 5 years ({a.page.page_date}); status before: found')
+        return out
+    out.update(status='found', reason='quote matched fuzzily' if a.method == 'fuzzy' else None)
     return out
 
 

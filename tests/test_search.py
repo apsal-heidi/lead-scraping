@@ -173,7 +173,7 @@ def test_every_researched_kpi_is_searched():
     """All KPIs except 9 (Google reviews, own step) are in the gap search, ERP (11 = 8b) included."""
     from lead_scraper import pipeline
     want = {1, 2, 3, 4, 5, 6, 7, 8, 10, 11}
-    assert set(search.KPI_HINTS) == want
+    assert set(search.KPI_HINTS) == want | {12, 13, 14, 15, 16}     # context KPIs: asked, never a trigger
     assert set(pipeline.SEARCH_KPIS) == want and len(pipeline.SEARCH_KPIS) == len(want)
     assert pipeline.SEARCH_KPIS[:4] == (5, 7, 8, 11)
     assert 'ERP' in search.KPI_HINTS[11]

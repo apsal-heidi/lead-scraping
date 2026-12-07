@@ -228,6 +228,33 @@ def missing_kpis(db, lead_id):
     return [k for k in SEARCH_KPIS if k not in found]
 
 
+FORCED_C_KPIS = (5, 7, 8)          # lighter search for forced tier C leads (PLAN 5.1 step 7b)
+
+
+def context_missing(db, lead) -> list[int]:
+    """Context KPIs asked in search round 1 (after the metering points, never a reason to search):
+    ownership until found, legal events and offices always, digital until found, sister firm for
+    brokers without one."""
+    found = {r['kpi'] for r in core.rows(db, "SELECT DISTINCT kpi FROM facts WHERE lead_id=? AND status='found' "
+                                             "AND kpi IN (12, 14)", (lead['id'],))}
+    row = core.rows(db, 'SELECT broker, broker_relation FROM leads WHERE id=?', (lead['id'],))[0]
+    out = [k for k in (14, 15, 13, 12) if k not in found]
+    if row['broker'] and row['broker_relation'] in (None, 'broker_only'):
+        out.append(16)
+    return out
+
+
+def forced_c(db, lead) -> str | None:
+    row = core.rows(db, 'SELECT broker FROM leads WHERE id=?', (lead['id'],))[0]
+    if row['broker']:
+        return 'broker'
+    for r in core.rows(db, "SELECT value_json FROM facts WHERE lead_id=? AND kpi=14 AND status='found' "
+                           "AND COALESCE(historical, 0)=0", (lead['id'],)):
+        if json.loads(r['value_json']).get('ownership') == 'vc_pe_owned':
+            return 'vc_pe_owned'
+    return None
+
+
 def deep_lead(lead):
     """Deep pass for one lead, on its own connection (safe in a worker thread)."""
     from lead_scraper import crawl, extract, linkedin, search
@@ -240,12 +267,20 @@ def deep_lead(lead):
         # 7b. web search in rounds: broad first, then only what is still missing (PLAN 5.1 step 7b)
         miss, new, rounds = missing_kpis(db, lead['id']), [], 0
         deep_read, last_got = set(topic['page_ids']), []
+        forced = forced_c(db, lead)           # brokers, VC/PE-owned: tier C anyway, so one light round
         for rd in search.GAP_ROUNDS:
             todo = missing_kpis(db, lead['id'])
+            if forced:
+                todo = [k for k in todo if k in FORCED_C_KPIS]
             if not todo:
                 break
             if rd['round'] == 3 and not last_got:   # round 3 only when round 2 brought new pages
                 break
+            if forced and rd['round'] > 1:
+                break
+            if rd['round'] == 1:
+                ctx_k = context_missing(db, lead)
+                todo = todo + ([k for k in ctx_k if k in (14, 16)] if forced else ctx_k)
             urls = search.gap_urls(db, lead, todo, max_urls=rd['max_urls'], round_=rd['round'],
                                    model=rd['model'], step=rd['step'])
             urls = [u['url'] if isinstance(u, dict) else u for u in urls]
@@ -276,11 +311,12 @@ def deep_lead(lead):
         # for senior people (CEO/owner/Vorstand/head of department) still without one
         pub = linkedin.match_public(db, lead)
         li = linkedin.run(db, [(lead, c) for c in linkedin.senior_contacts(db, lead['id'])])
-        from lead_scraper import context
+        from lead_scraper import broker, context
         context.run_lead(db, lead['id'], commit=False)    # 6c again: topic and search pages are new
+        broker.run_lead(db, lead['id'], commit=False)     # 6b again: a sister firm may come from search
         db.execute("UPDATE leads SET research_status='deep_done' WHERE id=?", (lead['id'],))
         db.commit()
-        return {'id': lead['id'], 'missing': miss, 'topic_pages': len(topic['page_ids']), 'new_pages': len(new),
+        return {'id': lead['id'], 'missing': miss, 'forced_c': forced, 'topic_pages': len(topic['page_ids']), 'new_pages': len(new),
                 'search_rounds': rounds,
                 'linkedin_found': li['found'], 'linkedin_public': pub}
     except Exception as e:  # noqa: BLE001 - one lead must not stop the batch; it stays qualify_done

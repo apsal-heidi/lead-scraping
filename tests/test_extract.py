@@ -399,3 +399,55 @@ def test_broker_website_flags_not_excludes(db):
     assert lead['excluded'] is None and lead['broker'] == 'website'
     ev = json.loads(lead['broker_link'])['flag_evidence']
     assert 'Makler für Verkauf' in ev['quote'] and ev['url'] == 'https://muster.de/ueber'
+
+
+def _ctx_run(db, kind, url, blocks, facts_for):
+    seed(db)
+    pid = add_page(db, 'L1', kind, url, blocks)
+    db.commit()
+    prep = extract.prepare(db, 'L1', [pid], 'deep', TODAY)
+    r = next(iter(prep.ctx.pages))
+    out = {'facts': facts_for(r), 'contacts': [], 'website_check': NO_WEBSITE}
+    s = extract.extract_lead(db, 'L1', [pid], 'deep', client=FakeClient(out), today=TODAY)
+    return s['accepted'], s['rejected_items']
+
+
+def test_context_kpis_own_site(db):
+    acc, rej = _ctx_run(db, 'about', 'https://muster.de/ueber', [
+        'Ein Unternehmen der Buena Gruppe.', 'Unser Kundenportal für Eigentümer ist rund um die Uhr erreichbar.',
+        'Büro Lübeck, Markt 1, 23552 Lübeck'],
+        lambda r: [fact(14, f'{r}:b0', 'Ein Unternehmen der Buena Gruppe', owner='Buena Gruppe', ownership='group'),
+                   fact(12, f'{r}:b1', 'Unser Kundenportal für Eigentümer', kind='tool'),
+                   fact(13, f'{r}:b2', 'Büro Lübeck, Markt 1, 23552 Lübeck', city='Lübeck'),
+                   fact(13, f'{r}:b2', 'Büro Lübeck, Markt 1', city='Hamburg')])
+    by = {(a['kpi'], a['value'].get('city')): a for a in acc}
+    assert by[(14, None)]['value']['ownership'] == 'vc_pe_owned' and by[(14, None)]['value']['owner'] == 'Buena'
+    assert by[(12, None)]['value']['kind'] == 'tool' and by[(12, None)]['value']['source_type'] == 'own_site'
+    assert (13, 'Lübeck') in by
+    assert any(r['kpi'] == 13 for r in rej)                                   # Hamburg not in quote / own city
+
+
+def test_context_third_party_needs_company_and_place(db):
+    acc, rej = _ctx_run(db, 'search', 'https://news.example/artikel', [
+        'Die Muster Hausverwaltung GmbH aus Hamburg wurde im März 2025 von der Odevo-Tochter übernommen.'],
+        lambda r: [fact(15, f'{r}:b0', 'wurde im März 2025 von der Odevo-Tochter übernommen', event='takeover',
+                        date='2025-03', owner='Odevo', publisher='Example News'),
+                   fact(14, f'{r}:b0', 'von der Odevo-Tochter übernommen', owner='Odevo')])
+    ev = next(a for a in acc if a['kpi'] == 15)
+    assert ev['value']['event'] == 'takeover' and ev['value']['date'] == '2025-03'
+    assert ev['value']['source_type'] == 'news' and ev['value']['publisher'] == 'Example News'
+    assert next(a for a in acc if a['kpi'] == 14)['value']['ownership'] == 'vc_pe_owned'
+
+
+def test_context_third_party_namesake_rejected(db):
+    acc, rej = _ctx_run(db, 'search', 'https://news.example/b', [
+        'Die Muster Hausverwaltung aus München wurde 2025 von Buena übernommen.'],
+        lambda r: [fact(14, f'{r}:b0', 'wurde 2025 von Buena übernommen', owner='Buena')])
+    assert not acc and 'wrong-company' in rej[0]['reason']
+
+
+def test_legal_event_older_than_5_years_is_historical(db):
+    acc, rej = _ctx_run(db, 'about', 'https://muster.de/chronik', ['2015 Umfirmierung zur Muster Hausverwaltung GmbH.'],
+                        lambda r: [fact(15, f'{r}:b0', '2015 Umfirmierung zur Muster Hausverwaltung GmbH',
+                                        event='renaming', date='2015')])
+    assert acc[0]['status'] == 'not_published' and acc[0]['historical'] == 1

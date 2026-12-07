@@ -77,3 +77,16 @@ def test_non_broker_untouched(tmp_path):
     db = db_with(tmp_path)
     lead(db, 'H', 'Muster Hausverwaltung')
     assert broker.run_lead(db, 'H')['relation'] is None
+
+
+def test_sister_from_search_page_only_if_it_names_the_broker(tmp_path):
+    db = db_with(tmp_path)
+    lead(db, 'B', 'Krause Immobilienmakler', 'name')
+    page(db, 'B', 'search', 'https://news.example/a',
+         'Die Hausverwaltung übernimmt das Schwesterunternehmen Rhein Hausverwaltung GmbH.')
+    db.commit()
+    assert broker.run_lead(db, 'B')['relation'] == 'broker_only'
+    page(db, 'B', 'search', 'https://news.example/b',
+         'Krause Immobilien und ihr Schwesterunternehmen Krause Hausverwaltung GmbH ziehen um.')
+    db.commit()
+    assert broker.run_lead(db, 'B')['sister'] == 'Krause Hausverwaltung GmbH'

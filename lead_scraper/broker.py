@@ -54,12 +54,18 @@ def _has_pm_arm(db, lead_id: str):
 
 def named_sisters(lead: dict, pages: list[dict]) -> list[dict]:
     """Management firms named next to relation wording on the broker's own pages."""
+    from .checks import _name_tokens
+    from .discovery import fold
     own = norm(lead.get('name')).casefold()
+    toks = _name_tokens(lead.get('name'))
     out, seen = [], set()
     for p in pages:
-        if p.get('kind') == 'search':
-            continue
-        for b in json.loads(p.get('blocks_json') or '[]'):
+        blocks = json.loads(p.get('blocks_json') or '[]')
+        if p.get('kind') == 'search':          # another site: only if it names this broker
+            text = ' ' + re.sub(r'[^a-z0-9]+', ' ', fold(' '.join(b['text'] for b in blocks))) + ' '
+            if not toks or not all(f' {t} ' in text for t in toks[:2]):
+                continue
+        for b in blocks:
             t = b['text']
             rels = [m.start() for m in RELATION.finditer(t)]
             if not rels:

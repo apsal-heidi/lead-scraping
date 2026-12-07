@@ -62,3 +62,40 @@ def test_deep_rounds_skip_or_reuse_pages_already_held(tmp_path, monkeypatch):
     assert read[0] == [pid['news']]                                   # 7a topic pages
     assert read[1] == [pid['team'], core.ident('L1', 'https://other.de/a')]   # news skipped, team re-read
 
+
+
+def _deep_setup(tmp_path, monkeypatch, broker=None, missing=(5, 1)):
+    from lead_scraper import core, crawl, extract, linkedin, pipeline, search
+    dbp = tmp_path / 'd.sqlite'
+    db = core.connect(dbp)
+    db.execute("INSERT INTO leads(id,name,website,broker) VALUES('L1','Muster','https://muster.de',?)", (broker,))
+    db.commit()
+    connect = core.connect
+    monkeypatch.setattr(core, 'connect', lambda *a, **k: connect(dbp))
+    monkeypatch.setattr(crawl, 'topic_crawl', lambda db, lead: {'page_ids': []})
+    monkeypatch.setattr(pipeline, 'missing_kpis', lambda db, lid: list(missing))
+    asked = []
+    monkeypatch.setattr(search, 'gap_urls', lambda db, lead, todo, **k: asked.append((k['round_'], list(todo))) or [])
+    monkeypatch.setattr(linkedin, 'match_public', lambda db, lead: 0)
+    monkeypatch.setattr(linkedin, 'run', lambda db, pairs: {'found': 0})
+    return pipeline, dict(core.rows(db, "SELECT * FROM leads WHERE id='L1'")[0]), asked
+
+
+def test_context_kpis_ride_along_in_round_1_only(tmp_path, monkeypatch):
+    pipeline, lead, asked = _deep_setup(tmp_path, monkeypatch)
+    pipeline.deep_lead(lead)
+    assert asked[0] == (1, [5, 1, 14, 15, 13, 12])
+    assert asked[1] == (2, [5, 1])                      # no round 3: round 2 brought no pages
+
+
+def test_context_alone_never_triggers_a_search(tmp_path, monkeypatch):
+    pipeline, lead, asked = _deep_setup(tmp_path, monkeypatch, missing=())
+    pipeline.deep_lead(lead)
+    assert asked == []
+
+
+def test_forced_c_broker_gets_one_light_round(tmp_path, monkeypatch):
+    pipeline, lead, asked = _deep_setup(tmp_path, monkeypatch, broker='name', missing=(5, 1, 2, 8))
+    r = pipeline.deep_lead(lead)
+    assert r['forced_c'] == 'broker'
+    assert asked == [(1, [5, 8, 14, 16])]
