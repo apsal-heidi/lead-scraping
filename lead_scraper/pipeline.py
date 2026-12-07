@@ -361,8 +361,16 @@ def step_context(db, batch):
 
 
 def step_score(db, batch):
-    from lead_scraper import score
-    return score.score_all(db, batch=batch, sample=SAMPLE)  # writes Fit, Access, tier, gaps and call notes
+    from lead_scraper import emailguess, score
+    r = score.score_all(db, batch=batch, sample=SAMPLE)  # writes Fit, Access, tier, gaps and call notes
+    # step 8b: guessed e-mail for the best contact per type, after Access is known (never part of it)
+    guesses = 0
+    for row in core.rows(db, 'SELECT s.lead_id, s.access_by_type FROM scores s JOIN leads l ON l.id=s.lead_id '
+                             'WHERE l.batch=? AND l.excluded IS NULL' + (' AND l.sample=?' if SAMPLE else ''),
+                         (batch, SAMPLE) if SAMPLE else (batch,)):
+        guesses += len(emailguess.run_lead(db, row['lead_id'], json.loads(row['access_by_type'] or '{}'), commit=False))
+    db.commit()
+    return {**r, 'email_guesses': guesses}
 
 
 def step_reviews(db, batch, max_requests, dry_run=False):

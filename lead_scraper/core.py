@@ -196,6 +196,8 @@ def connect(path: Path | str = DB_PATH) -> sqlite3.Connection:
     ccols = {r[1] for r in db.execute('PRAGMA table_info(contacts)')}
     if 'linkedin' not in ccols:                    # profile URL, '' = searched, not found (PLAN 5.1 step 8b)
         db.execute('ALTER TABLE contacts ADD COLUMN linkedin TEXT')
+    if 'email_guess' not in ccols:                 # guessed e-mail JSON, never evidence (PLAN 5.1 step 8b)
+        db.execute('ALTER TABLE contacts ADD COLUMN email_guess TEXT')
     lcols = {r[1] for r in db.execute('PRAGMA table_info(leads)')}
     # name classifier label (4.4); research sample tag; broker flag source and relation (5.1 step 6b)
     for col in ('name_label', 'sample', 'crm_match', 'broker', 'broker_relation', 'broker_link'):
