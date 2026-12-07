@@ -1,0 +1,226 @@
+"""Context KPIs from the crawled pages, code only, no model call (PLAN 5.1 step 6c; added 7 Dec 2026).
+
+- KPI 12 Digitalisation affinity: tools (portal, app, casavi ...), processes (online owners' meeting,
+  e-invoice ...), marketing wording (Digitalisierung, Innovation). Flag and call note, 0 Fit points.
+- KPI 13 Cities active: office addresses outside the lead's own city on Impressum, contact,
+  home and Standorte pages. Field and call note, 0 points, not a size proxy.
+- KPI 14 Ownership: parent wording ("Ein Unternehmen der ...", "Teil der ... Gruppe") and the
+  VC/PE acquirer list (PLAN 4.2). `vc_pe_owned` forces tier C (score.forced_c).
+
+Facts are written with pass='context' and replaced on every run. Web search adds third-party
+evidence for the same KPIs in the deep pass (7b/7d).
+"""
+from __future__ import annotations
+
+import json
+import re
+
+from .core import ident, jdump, norm, now, rows
+
+PASS = 'context'
+
+# ---------------------------------------------------------------- acquirer list (PLAN 4.2)
+# VC- or PE-funded acquirers of Hausverwaltungen. They usually buy metering by tender (7 Dec 2026).
+# Every entry carries its source (mistake 17). Aliases are exact: "Theo" alone is a first name
+# ("Wohnungsunternehmen Theo Urbach", a receptionist called Theo), so only "hallo theo" counts.
+ACQUIRERS = [
+    {'name': 'Buena', 'funding': 'vc', 'alias': r'\bbuena\b(?!\s*vista)',
+     'source': 'https://www.buena.com/en/succession',
+     'firms': [
+         {'name': 'Krasemann Hausverwaltung', 'match': r'\bkrasemann\b',
+          'source': 'https://kpmg-law.de/en/kpmg-law-advises-on-the-sale-of-krasemann-hausverwaltung-to-buena/'},
+         {'name': 'Verwaltung Runkel', 'match': r'\brunkel\b',
+          'source': 'https://buena.com/en/nachfolge/verwaltung-runkel'},
+     ]},
+    {'name': 'hallo theo', 'funding': 'vc', 'alias': r'\bhallo\s*theo\b',
+     'source': 'https://proptechconnect.com/german-proptech-hallo-theo-raises-e10m-for-its-property-management-solution/',
+     'firms': []},
+    {'name': 'Erste Hausverwaltung (Odevo)', 'funding': 'pe', 'alias': r'\berste\s+hausverwaltung\b|\bodevo\b',
+     'source': 'https://freshfields.com/en/our-thinking/news/news-search/2024/12/market-entry-in-germany-freshfields-advises-odevo-on-its-acquisition-of-erste-hausverwaltung',
+     'since': '2024-12', 'firms': []},
+    {'name': 'COTINGA Group', 'funding': 'pe', 'alias': r'\bcotinga\b',
+     'source': 'https://cotinga.com/',
+     'firms': [{'name': n, 'match': rx, 'source': 'https://cotinga.com/'} for n, rx in [
+         ('Friesecke', r'\bfriesecke\b'), ('Heye', r'\bheye\b'), ('Janus REO', r'\bjanus\s+reo\b'),
+         ('Renkes', r'\brenkes\b'), ('Stennmanns', r'\bstennmanns\b'), ('PASS', r'\bpass\s+(?:immobilien|hausverwaltung|gmbh)'),
+         ('Frohling', r'\bfrohling\b')]]},
+]
+
+# Parent wording: "Ein Unternehmen der X", "Teil der X Gruppe", "Tochter(gesellschaft) der X",
+# "gehört zur X". Not "persönlich haftende Gesellschafterin" (the GmbH of a GmbH & Co. KG).
+PARENT_RX = re.compile(
+    r'(?:ein unternehmen der|ein unternehmen von|(?:ist|als) (?:ein )?teil der|teil von|'
+    r'tochter(?:gesellschaft|unternehmen)? (?:der|des|von)|mitglied der|gehört zur|gehört zu)\s+'
+    r'(?P<owner>[A-ZÄÖÜ0-9][\w&.\-–]*(?:\s+[A-ZÄÖÜ0-9&][\w&.\-–]*){0,5})', re.I)
+GROUP_WORD = re.compile(r'gruppe|group|holding|unternehmensgruppe|firmengruppe|\bgmbh\b|\bag\b|finanzholding|konzern', re.I)
+PARENT_PAGES = ('impressum', 'about', 'home', 'kontakt')
+
+# ---------------------------------------------------------------- digitalisation (KPI 12)
+DIGITAL = {
+    'tool': re.compile(
+        r'casavi|facilioo|allthings|(?:eigentümer|mieter|kunden|online|service)-?portal\w*|'
+        r'(?:mieter|eigentümer|kunden)-?app\b|\bapp\b.{0,30}(?:mieter|eigentümer|vermieter)', re.I),
+    'process': re.compile(
+        r'(?:online|digitale|virtuelle|hybride)[\s-]*(?:eigentümer)?versammlung\w*|'
+        r'digitale (?:rechnungs|beleg)\w*|papierlos\w*|\be-rechnung\w*|digitale (?:akte|verwaltung|kommunikation)\w*|'
+        r'elektronische (?:akte|belegprüfung)|online-?abstimmung\w*|digitale[nr]? (?:schaden|mängel)\w*meldung', re.I),
+    'wording': re.compile(r'digitalisier\w*|innovati\w*|\bdigital(?:e[nrs]?)?\b|proptech|zukunftsorientiert\w*', re.I),
+}
+SKIP_PAGE = re.compile(r'datenschutz|privacy|cookie|agb|nutzungsbedingungen', re.I)
+SKIP_BLOCK = re.compile(r'cookie|datenschutz|google analytics|einwilligung', re.I)
+MAX_DIGITAL = 6                       # evidence kept per lead (tools and processes first)
+
+# ---------------------------------------------------------------- offices (KPI 13)
+CITY_RX = re.compile(r'\b(?P<plz>\d{5})\s+(?P<city>(?:Bad |Sankt |St\. )?[A-ZÄÖÜ][a-zäöüß]+'
+                     r'(?:-[A-ZÄÖÜ][a-zäöüß]+|\s(?:an der|am|im|in der|bei|ob der|a\.\s?d\.)\s[A-ZÄÖÜ][a-zäöüß]+)?)')
+OFFICE_WORD = re.compile(r'büro|niederlassung|standort|geschäftsstelle|filiale|zweigstelle|kundencenter|'
+                         r'servicebüro|vertretung|office|tel\.?|telefon', re.I)
+OFFICE_URL = re.compile(r'standort|niederlassung|filiale|buero|büro|kontakt|impressum|offices|locations', re.I)
+OFFICE_PAGES = ('impressum', 'kontakt', 'home', 'about', 'ansprechpartner')
+NOT_OFFICE = re.compile(r'amtsgericht|registergericht|aufsichtsbehörde|kammer|verbraucherschlichtung|'
+                        r'schlichtungsstelle|finanzamt|datenschutz|einwillig|investors|bank|iban|bafin|versicher|haftpflicht|'
+                        r'webdesign|umsetzung|realisation|konzeption|gestaltung|hosting|programmierung|'
+                        r'baujahr|wohnfläche|bürofläche|gewerbeimmobilie|kaltmiete|zimmer|m²|exposé|zu verkaufen', re.I)
+
+
+def _blocks(page):
+    return json.loads(page.get('blocks_json') or '[]')
+
+
+def _city_key(city: str | None) -> str:
+    return norm(city or '').casefold().replace('ß', 'ss')
+
+
+def _fact(lead_id, kpi, value, page, block, quote, status='found', reason=None):
+    return {'id': ident(lead_id, PASS, kpi, page['id'], block['id'], jdump(value)), 'lead_id': lead_id, 'kpi': kpi,
+            'value': value, 'status': status, 'page_id': page['id'], 'url': page['url'], 'block_id': block['id'],
+            'quote': quote, 'reason': reason, 'evidence_date': page.get('page_date')}
+
+
+def _snip(text: str, m: re.Match, width: int = 160) -> str:
+    a, b = max(0, m.start() - width // 2), min(len(text), m.end() + width // 2)
+    return norm(text[a:b])
+
+
+# ---------------------------------------------------------------- signals
+def digital_facts(lead: dict, pages: list[dict]) -> list[dict]:
+    found, seen = [], set()
+    for kind in ('tool', 'process', 'wording'):
+        for p in pages:
+            if p.get('kind') == 'search' or SKIP_PAGE.search(p['url']):
+                continue
+            for b in _blocks(p):
+                t = b['text']
+                if SKIP_BLOCK.search(t):
+                    continue
+                for m in DIGITAL[kind].finditer(t):
+                    term = norm(m.group(0)).casefold()
+                    if term in seen:
+                        continue
+                    seen.add(term)
+                    found.append(_fact(lead['id'], 12, {'digital': True, 'kind': kind, 'term': norm(m.group(0)),
+                                                        'source_type': 'own_site'}, p, b, _snip(t, m)))
+    return found[:MAX_DIGITAL]
+
+
+def office_facts(lead: dict, pages: list[dict]) -> list[dict]:
+    home = _city_key(lead.get('city'))
+    out, seen = [], set()
+    for p in pages:
+        if p.get('kind') == 'search' or not (p.get('kind') in OFFICE_PAGES or OFFICE_URL.search(p['url'])):
+            continue
+        standort_page = bool(re.search(r'standort|niederlassung|filiale|offices|locations', p['url'], re.I))
+        for b in _blocks(p):
+            t = b['text']
+            if NOT_OFFICE.search(t) or not (standort_page or OFFICE_WORD.search(t)):
+                continue
+            for m in CITY_RX.finditer(t):
+                c = _city_key(m.group('city'))
+                if not c or c == home or c.startswith((home + ' ', home + '-')) or c in seen:
+                    continue
+                seen.add(c)
+                out.append(_fact(lead['id'], 13, {'city': m.group('city'), 'postcode': m.group('plz'),
+                                                  'source_type': 'own_site'}, p, b, _snip(t, m)))
+    return out
+
+
+def _acquirer_in(text: str):
+    for a in ACQUIRERS:
+        m = re.search(a['alias'], text, re.I)
+        if m:
+            return a, m
+    return None, None
+
+
+def ownership_facts(lead: dict, pages: list[dict]) -> list[dict]:
+    out = []
+    name = lead.get('name') or ''
+    # the lead is an acquirer itself
+    a, _ = _acquirer_in(name)
+    if a:
+        out.append({**_lead_fact(lead, a, a['source'], f'Lead ist {a["name"]}'), 'status': 'found'})
+    # a firm named by an acquirer: exact name; 'found' only when the lead's own pages name the acquirer
+    own_text = ' '.join(b['text'] for p in pages if p.get('kind') != 'search' for b in _blocks(p))
+    for a in ACQUIRERS:
+        for f in a['firms']:
+            if re.search(f['match'], name, re.I):
+                confirmed = bool(re.search(a['alias'], own_text, re.I))
+                out.append({**_lead_fact(lead, a, f['source'], f'{a["name"]} nennt {f["name"]}'),
+                            'status': 'found' if confirmed else 'found_indirect',
+                            'reason': None if confirmed else 'name match with the acquirer list only; city not confirmed'})
+    # parent wording on own pages
+    for p in pages:
+        if p.get('kind') not in PARENT_PAGES:
+            continue
+        for b in _blocks(p):
+            t = b['text']
+            for m in PARENT_RX.finditer(t):
+                owner = re.split(r'\.\s|,|\s(?:und|mit|die|der|das|sowie|in|aus)\s', m.group('owner'))[0].strip(' .,;:–-')
+                cut = re.match(r'(.*?(?:gruppe|group|holding|gmbh|ag|konzern|eg|e\.\s?v)\b\.?)', owner, re.I)
+                owner = cut.group(1) if cut and ' ' in cut.group(1).strip() else owner   # 'Unternehmensgruppe X': keep X
+                acq, _ = _acquirer_in(owner)
+                if acq:
+                    v = {'ownership': 'vc_pe_owned', 'owner': acq['name'], 'funding': acq['funding'],
+                         'source_type': 'own_site', 'acquirer_source': acq['source']}
+                elif GROUP_WORD.search(owner):
+                    v = {'ownership': 'group', 'owner': owner[:80], 'source_type': 'own_site'}
+                else:
+                    continue
+                out.append(_fact(lead['id'], 14, v, p, b, _snip(t, m, 200)))
+    return out
+
+
+def _lead_fact(lead, a, source, quote):
+    v = {'ownership': 'vc_pe_owned', 'owner': a['name'], 'funding': a['funding'], 'since': a.get('since'),
+         'source_type': 'acquirer_site', 'acquirer_source': source}
+    return {'id': ident(lead['id'], PASS, 14, source, quote), 'lead_id': lead['id'], 'kpi': 14, 'value': v,
+            'page_id': None, 'url': source, 'block_id': None, 'quote': quote, 'reason': None, 'evidence_date': None}
+
+
+# ---------------------------------------------------------------- write
+def run_lead(db, lead_id: str, commit: bool = True) -> dict:
+    lead = rows(db, 'SELECT * FROM leads WHERE id=?', (lead_id,))[0]
+    pages = rows(db, 'SELECT id, url, kind, page_date, blocks_json FROM pages WHERE lead_id=?', (lead_id,))
+    facts = digital_facts(lead, pages) + office_facts(lead, pages) + ownership_facts(lead, pages)
+    db.execute('DELETE FROM facts WHERE lead_id=? AND pass=?', (lead_id, PASS))
+    t = now()
+    for f in facts:
+        db.execute('INSERT OR REPLACE INTO facts(id,lead_id,kpi,value_json,status,page_id,url,block_id,quote,'
+                   'evidence_date,historical,reason,pass,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                   (f['id'], lead_id, f['kpi'], jdump(f['value']), f['status'], f['page_id'], f['url'],
+                    f['block_id'], f['quote'], f['evidence_date'], 0, f['reason'], PASS, t))
+    if commit:
+        db.commit()
+    own = [f['value']['ownership'] for f in facts if f['kpi'] == 14 and f['status'] == 'found']
+    return {'lead_id': lead_id, 'digital': sum(f['kpi'] == 12 for f in facts),
+            'offices': sorted({f['value']['city'] for f in facts if f['kpi'] == 13}),
+            'ownership': 'vc_pe_owned' if 'vc_pe_owned' in own else ('group' if own else None)}
+
+
+def run(db, lead_ids) -> dict:
+    res = [run_lead(db, i, commit=False) for i in lead_ids]
+    db.commit()
+    return {'leads': len(res), 'digital': sum(1 for r in res if r['digital']),
+            'multi_city': sum(1 for r in res if r['offices']),
+            'group': sum(1 for r in res if r['ownership'] == 'group'),
+            'vc_pe_owned': sum(1 for r in res if r['ownership'] == 'vc_pe_owned')}

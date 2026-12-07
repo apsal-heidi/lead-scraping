@@ -196,13 +196,16 @@ def step_qualify(db, batch, limit=None, workers=8):
     # steps 3-6: extract + checks + non-target check + associations
     ids = [l['id'] for l in todo if core.rows(db, 'SELECT 1 FROM pages WHERE lead_id=? LIMIT 1', (l['id'],))]
     extract.extract_many(db, ids, workers=max(1, workers // 2))
+    # step 6c: code-only context signals (digital, offices, ownership; no API cost)
+    from lead_scraper import context
+    ctx = context.run(db, ids)
     # no page at all: nothing to read on the web yet; the Deep pass still searches for these
     none = [l['id'] for l in todo if l['id'] not in set(ids)]
     db.executemany("UPDATE leads SET research_status='qualify_done' WHERE id=? AND research_status='not_started'",
                    [(i,) for i in none])
     db.commit()
     return {'qualify_candidates': len(todo), 'extracted': len(ids), 'dead_sites': len(dead),
-            'dead_site_replaced': replaced, 'no_pages': len(none)}
+            'dead_site_replaced': replaced, 'no_pages': len(none), 'context': ctx}
 
 
 def missing_kpis(db, lead_id):
@@ -265,6 +268,8 @@ def deep_lead(lead):
         # for senior people (CEO/owner/Vorstand/head of department) still without one
         pub = linkedin.match_public(db, lead)
         li = linkedin.run(db, [(lead, c) for c in linkedin.senior_contacts(db, lead['id'])])
+        from lead_scraper import context
+        context.run_lead(db, lead['id'], commit=False)    # 6c again: topic and search pages are new
         db.execute("UPDATE leads SET research_status='deep_done' WHERE id=?", (lead['id'],))
         db.commit()
         return {'id': lead['id'], 'missing': miss, 'topic_pages': len(topic['page_ids']), 'new_pages': len(new),
@@ -300,6 +305,15 @@ def step_linkedin(db, batch, tiers=None, n=40):
         public += linkedin.match_public(db, lead)
         pairs += [(lead, c) for c in linkedin.senior_contacts(db, lid)]
     return {'leads': len(lead_ids), 'public_links': public, 'senior_contacts': len(pairs), **linkedin.run(db, pairs)}
+
+
+def step_context(db, batch):
+    """Backfill the code-only context KPIs 12-14 (PLAN 5.1 step 6c) for researched leads."""
+    from lead_scraper import context
+    ids = [r['id'] for r in core.rows(db, "SELECT id FROM leads WHERE batch=? AND research_status != 'not_started' "
+                                          "AND excluded IS NULL" + (' AND sample=?' if SAMPLE else ''),
+                                      (batch, SAMPLE) if SAMPLE else (batch,))]
+    return context.run(db, ids)
 
 
 def step_score(db, batch):
@@ -391,7 +405,7 @@ def step_report(db, batch):
 
 def main(argv=None):
     p = argparse.ArgumentParser(prog='lead_scraper.pipeline')
-    p.add_argument('step', choices=['discover', 'osm', 'directories', 'fill', 'classify', 'sample', 'qualify', 'deep', 'score',
+    p.add_argument('step', choices=['discover', 'osm', 'directories', 'fill', 'classify', 'sample', 'qualify', 'deep', 'context', 'score',
                                     'reviews', 'linkedin', 'export', 'report'])
     p.add_argument('city', nargs='?')
     p.add_argument('--batch', default='hamburg')
@@ -426,6 +440,8 @@ def main(argv=None):
         r = step_qualify(db, a.batch, a.limit, a.workers)
     elif a.step == 'deep':
         r = step_deep(db, a.batch, a.limit, a.workers)
+    elif a.step == 'context':
+        r = step_context(db, a.batch)
     elif a.step == 'score':
         r = step_score(db, a.batch)
     elif a.step == 'reviews':
