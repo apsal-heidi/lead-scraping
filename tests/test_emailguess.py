@@ -25,14 +25,15 @@ def test_domain_pattern_confidence_and_mixed():
          {'person': 'Büro', 'email': 'info@hv.de'}]
     p = eg.domain_pattern(c, 'hv.de')
     assert p['pattern'] == 'first.last' and p['confidence'] == 'high'
-    assert eg.domain_pattern(c[:1], 'hv.de')['confidence'] == 'low'
+    assert eg.domain_pattern(c[:1], 'hv.de') is None          # one example: no guess (7 Dec 2026)
     assert eg.domain_pattern(c + [{'person': 'Jan Ott', 'email': 'ott@hv.de'}], 'hv.de') is None   # mixed
 
 
 def test_umlaut_style_follows_the_firm():
-    p = eg.domain_pattern([{'person': 'Jörg Müller', 'email': 'joerg.mueller@hv.de'}], 'hv.de')
+    ann = {'person': 'Anna Schmidt', 'email': 'anna.schmidt@hv.de'}
+    p = eg.domain_pattern([{'person': 'Jörg Müller', 'email': 'joerg.mueller@hv.de'}, ann], 'hv.de')
     assert eg.guess('Jürgen Größ', 'hv.de', p) == 'juergen.groess@hv.de'
-    p = eg.domain_pattern([{'person': 'Jörg Müller', 'email': 'jorg.muller@hv.de'}], 'hv.de')
+    p = eg.domain_pattern([{'person': 'Jörg Müller', 'email': 'jorg.muller@hv.de'}, ann], 'hv.de')
     assert eg.guess('Jürgen Größ', 'hv.de', p) == 'jurgen.gross@hv.de'
 
 

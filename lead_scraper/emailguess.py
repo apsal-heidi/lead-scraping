@@ -5,8 +5,8 @@ the address. Never used for cold outreach, never written to `email`, never evide
 of Access, no call-note point.
 
 - Pattern from the published personal addresses of other contacts on the same domain:
-  `high` when at least 2 agree and none contradicts, `low` when only 1 shows it, no guess when the
-  firm's addresses use mixed patterns.
+  a guess only when at least 2 other staff addresses agree and none contradicts (user, 7 Dec 2026:
+  one example is as good as nothing); no guess when the firm's addresses use mixed patterns.
 - Names: titles dropped; umlauts written the way the firm's own addresses write them.
 - The domain must have an MX record. Mail servers are never probed; no test mail is sent.
 - Stored in contacts.email_guess (JSON: address, confidence, pattern, examples).
@@ -32,6 +32,7 @@ PATTERNS = {                              # name parts -> local part
 FREEMAIL = re.compile(r'^(?:gmx\.(?:de|net|at)|web\.de|t-online\.de|gmail\.com|googlemail\.com|yahoo\.\w+|'
                       r'outlook\.\w+|hotmail\.\w+|aol\.\w+|icloud\.com|me\.com|freenet\.de|arcor\.de|posteo\.de|'
                       r'mail\.de|online\.de|live\.\w+|email\.de|vodafone\.de|kabelmail\.de)$')
+MIN_EXAMPLES = 2      # personal addresses of other staff that must agree before any guess
 # Shared role addresses: a contact with only one of these still gets a guess (7 Dec 2026, M4b run).
 GENERIC_LOCAL = re.compile(r'^(?:info|kontakt|contact|office|mail|post|service|verwaltung|hausverwaltung|'
                            r'zentrale|empfang|team|hallo|hello|anfrage|immobilien|vermietung|buero|büro)\d*$')
@@ -106,6 +107,8 @@ def domain_pattern(contacts: list[dict], domain: str) -> dict | None:
         # disagreement means mixed patterns: no guess
         return None
     pattern, n = pats.most_common(1)[0]
+    if n < MIN_EXAMPLES:                                   # one address is no pattern (user, 7 Dec 2026)
+        return None
     styles = Counter(s for _, s in seen.values())
     return {'pattern': pattern, 'style': styles.most_common(1)[0][0], 'confidence': 'high' if n >= 2 else 'low',
             'examples': sorted(seen)[:3]}
