@@ -269,3 +269,70 @@ def test_in_batch_city():
     assert d.in_batch_city({'postcode': '22763'}, hh) and not d.in_batch_city({'postcode': '24103'}, hh)
     assert d.in_batch_city({'city': 'Hamburg-Altona'}, hh) and d.in_batch_city({'city': 'Ottensen'}, hh)
     assert not d.in_batch_city({'city': 'Norderstedt'}, hh) and not d.in_batch_city({}, hh)
+
+
+VDW_RW_HTML = '''<main><h2>Mitgliederliste:</h2><table id="tablepress-5" class="tablepress"><thead>
+<tr class="row-1"><th>Firma</th><th>PLZ</th><th>Ort</th><th>Straße</th><th>Internet</th></tr></thead><tbody>
+<tr class="row-2"><td class="column-1">Beispiel Städtische Wohnungs- gesellschaft mbH</td><td>50667</td><td>Köln</td><td>Teststraße 1</td><td>www.beispiel-wg.example</td></tr>
+<tr class="row-3"><td class="column-1">Bau- und Siedlungsverein Muster eG</td><td>40764</td><td>Langenfeld</td><td>Probeweg 2 a</td><td></td></tr>
+<tr class="row-4"><td class="column-1">Bielefelder Beispielverein eG</td><td>33604</td><td>Bielefeld</td><td>Oststraße 43</td><td>https://bbv.example</td></tr>
+</tbody></table></main>'''
+
+
+def test_parse_vdw_rw():
+    out = d.parse_vdw_rw(VDW_RW_HTML, 'https://vdw-rw.de/der-verband/mitgliederliste/')
+    assert [c['name'] for c in out] == ['Beispiel Städtische Wohnungsgesellschaft mbH',
+                                        'Bau- und Siedlungsverein Muster eG', 'Bielefelder Beispielverein eG']
+    a = out[0]
+    assert (a['postcode'], a['city'], a['street'], a['website'], a['association'], a['source']) == \
+        ('50667', 'Köln', 'Teststraße 1', 'https://www.beispiel-wg.example', 'VdW Rheinland Westfalen', 'vdw_rw')
+    assert out[1]['website'] == '' and out[2]['website'] == 'https://bbv.example'
+    assert d.parse_vdw_rw('<html></html>', 'u') == []
+
+
+def test_canon_association_vdw_rw():
+    from lead_scraper.checks import association_in, canon_association
+    for n in ('VdW Rheinland Westfalen', 'VdW RW', 'VdW Rheinland-Westfalen e.V.'):
+        assert canon_association(n) == 'VdW Rheinland Westfalen' == d.VDW_RW
+    assert canon_association('VdW Bayern') == 'VdW Bayern'
+    assert association_in('Mitglied im VdW Rheinland Westfalen', 'VdW Rheinland Westfalen')
+
+
+NRW = ('koeln', 'duesseldorf', 'hilden', 'langenfeld')
+
+
+def test_nrw_sources_and_skipped():
+    for c in NRW:
+        assert set(d.SOURCES[c]) == {'bvi', 'vdw_rw'}
+        assert {s['source'] for s in d.SKIPPED[c]} == {'vdiv_nrw', 'ivd'}
+    assert d.SOURCES['koeln']['vdw_rw'][1] is d.parse_vdw_rw
+
+
+def test_nrw_city_filter():
+    from lead_scraper.discovery import CITIES
+    assert d.is_city({'city': 'Köln', 'postcode': ''}, 'koeln')
+    assert d.is_city({'city': 'Düsseldorf', 'postcode': ''}, 'duesseldorf')
+    assert d.is_city({'city': 'Langenfeld (Rheinland)', 'postcode': ''}, 'langenfeld')
+    assert d.is_city({'city': 'Rodenkirchen', 'postcode': '50996'}, 'koeln')          # district, postcode in range
+    assert not d.is_city({'city': 'Langenfeld', 'postcode': '40764'}, 'hilden')
+    assert not d.is_city({'city': 'Bielefeld', 'postcode': '33604'}, 'koeln')
+    assert d.in_batch_city({'postcode': '40723'}, CITIES['hilden'])
+    assert d.name_key('Gemeinnütziger Bauverein Hilden eG') == 'gemeinnuetziger bauverein hilden'
+    assert d.distinctive('gag koelner wohnen') == frozenset({'gag'})
+
+
+def test_collect_nrw_filters_and_municipal(monkeypatch):
+    class FakeFetcher:
+        def get(self, source, url):
+            return VDW_RW_HTML if source == 'vdw_rw' else BVI_HTML
+
+    cands, stats = d.collect('langenfeld', FakeFetcher(), None, None)
+    assert [c['name'] for c in cands] == ['Bau- und Siedlungsverein Muster eG']
+    assert stats['vdw_rw']['parsed'] == 3 and stats['vdw_rw']['in_city'] == 1 and 'municipal' not in stats
+    monkeypatch.setitem(d.MUNICIPAL, 'langenfeld', [{'name': 'Stadt Beispiel Wohnen GmbH', 'city': 'Langenfeld',
+                                                    'website': 'https://sbw.example', 'postcode': '40764',
+                                                    'verify': 'https://sbw.example/impressum'}])
+    cands, stats = d.collect('langenfeld', FakeFetcher(), None, None)
+    m = [c for c in cands if c['source'] == 'municipal']
+    assert len(m) == 1 and m[0]['association'] == '' and m[0]['url'] == 'https://sbw.example/impressum'
+    assert stats['municipal']['kept'] == 1

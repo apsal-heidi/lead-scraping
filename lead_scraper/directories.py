@@ -17,7 +17,10 @@ Source investigation (Dec 2026), Hamburg:
   wbg_hh     wohnungsbaugenossenschaften-hh.de/genossenschaften/  index + one page per cooperative;
              robots disallows only /wp-admin/. Same members as the "Verbund Hamburg" block on
              wohnungsbaugenossenschaften.de/genossenschaften/alle-genossenschaften (not fetched twice).
-Skipped (see SKIPPED): VDIV national search, SAGA website, IVD.
+  vdw_rw     vdw-rw.de/der-verband/mitgliederliste/  (7 Dec 2026) one static TablePress table with all ~450
+             members in NRW and northern Rhineland-Palatinate (Firma, PLZ, Ort, Strasse, Internet);
+             robots.txt is empty (= allowed). Serves Koeln, Duesseldorf, Hilden, Langenfeld.
+Skipped (see SKIPPED): VDIV national search, SAGA website, IVD, VDIV NRW.
 """
 from __future__ import annotations
 
@@ -46,6 +49,7 @@ RECALL_TARGET = 0.8             # PLAN 4.3 step 3
 
 # Association codes written to facts.value_json (KPI 10).
 VDIV, BVI, VNW, WBG_HH = 'VDIV', 'BVI', 'VNW', 'WBG-HH'   # WBG-HH = Verein Hamburger Wohnungsbaugenossenschaften e.V.
+VDW_RW = 'VdW Rheinland Westfalen'                         # = checks.canon_association('VdW RW')
 
 SKIPPED = {
     'hamburg': [
@@ -59,6 +63,16 @@ SKIPPED = {
          'reason': 'robots.txt disallows automated access (PLAN 4.2).'},
     ],
 }
+
+_NRW_SKIPPED = [
+    {'source': 'vdiv_nrw', 'url': 'https://vdiv-nrw.de/robots.txt',
+     'reason': 'The member list (936 members, vdiv-nrw.de/verwaltersuche) loads from /DesktopModules/MVC/'
+               'NeckHeyn.Verwaltersuche/..., which robots.txt disallows; the page itself shows only 10. '
+               'Not fetched (7 Dec 2026).'},
+    {'source': 'ivd', 'url': 'https://ivd.net/robots.txt',
+     'reason': 'robots.txt disallows automated access (PLAN 4.2).'},
+]
+SKIPPED.update({c: list(_NRW_SKIPPED) for c in ('koeln', 'duesseldorf', 'hilden', 'langenfeld')})
 
 # ---------------------------------------------------------------- fetching
 
@@ -173,7 +187,11 @@ def cand(source, association, url, name, website='', phone='', street='', postco
 
 
 def is_city(c: dict, city: str) -> bool:
-    return norm(c['city']).lower().split('-')[0].split(' ')[0] == city.lower()
+    """City name ('Köln', 'Langenfeld (Rheinland)', 'Hamburg-Altona') or, for batch cities, the postcode."""
+    if name_key(c['city']).split(' ')[0] == city.lower():
+        return True
+    from .discovery import CITIES
+    return city in CITIES and bool(c.get('postcode')) and in_batch_city({'postcode': c['postcode']}, CITIES[city])
 
 
 # ---------------------------------------------------------------- parsers (one per source)
@@ -254,6 +272,20 @@ def parse_wbg_hh_detail(html: str, url: str) -> list[dict]:
     return [cand('wbg_hh', WBG_HH, url, name, first_website(main[0], 'wohnungsbaugenossenschaften-hh.de'))]
 
 
+def parse_vdw_rw(html: str, url: str) -> list[dict]:
+    """TablePress table: Firma | PLZ | Ort | Strasse | Internet (all members of the association, NRW + RLP)."""
+    out = []
+    for tr in Selector(html).css('table.tablepress tbody tr'):
+        t = [norm(' '.join(td.xpath('.//text()').getall())) for td in tr.css('td')]
+        if len(t) < 5 or not t[0]:
+            continue
+        name = re.sub(r'(?<=[a-zäöüß])- (?!(?:und|oder|bzw)\b)(?=\w)', '', t[0])   # 'Wohnungs- gesellschaft'
+        site = t[4] if t[4].lower().startswith('http') else (f'https://{t[4]}' if '.' in t[4] else '')
+        plz = t[1] if re.fullmatch(r'\d{5}', t[1]) else ''
+        out.append(cand('vdw_rw', VDW_RW, url, name, site, street=t[3], postcode=plz, city=t[2]))
+    return out
+
+
 # source -> (list URL, parser, needs_detail_pages)
 SOURCES = {
     'hamburg': {
@@ -263,6 +295,23 @@ SOURCES = {
         'wbg_hh': ('https://wohnungsbaugenossenschaften-hh.de/genossenschaften/', None),   # index -> details
     },
 }
+# NRW batch (7 Dec 2026): the national BVI list and the VdW RW list, filtered per city.
+for _c in ('koeln', 'duesseldorf', 'hilden', 'langenfeld'):
+    SOURCES[_c] = {'bvi': SOURCES['hamburg']['bvi'],
+                   'vdw_rw': ('https://vdw-rw.de/der-verband/mitgliederliste/', parse_vdw_rw)}
+
+
+# Municipal housing companies per city (PLAN 4.2), only entries verified against the company's own website
+# and missing from the association lists. Entry: name, website, verify (Impressum URL), street, postcode, city.
+# 7 Dec 2026: GAG Immobilien AG (Köln), SWD (Düsseldorf) and WGH Wohnungsbaugesellschaft Hilden are all in the
+# VdW RW list already, so nothing is added; Langenfeld has no municipal housing company that could be verified.
+MUNICIPAL: dict[str, list[dict]] = {'koeln': [], 'duesseldorf': [], 'hilden': [], 'langenfeld': []}
+
+
+def municipal_candidates(city: str) -> list[dict]:
+    """Hard-coded municipal housing companies as candidates (no association, so no KPI-10 fact)."""
+    return [cand('municipal', '', m['verify'], m['name'], m.get('website', ''), street=m.get('street', ''),
+                 postcode=m.get('postcode', ''), city=m['city']) for m in MUNICIPAL.get(city, [])]
 
 
 def collect(city: str, fetcher: Fetcher, max_pages: int | None, limit: int | None,
@@ -299,6 +348,10 @@ def collect(city: str, fetcher: Fetcher, max_pages: int | None, limit: int | Non
             local = local[:limit]
         st['kept'] = len(local)
         cands += local
+    if (mc := [c for c in municipal_candidates(city) if not only or 'municipal' in only]):
+        stats['municipal'] = {'url': 'hard-coded', 'pages': 0, 'parsed': len(mc), 'in_city': len(mc),
+                              'kept': len(mc), 'error': None}
+        cands += mc
     return cands, stats
 
 
@@ -331,7 +384,8 @@ GENERIC = {
     'hausverwaltung', 'hausverwaltungen', 'immobilien', 'immobilienverwaltung', 'immobilienverwaltungen',
     'immobilienservice', 'immobilienmanagement', 'verwaltung', 'verwaltungs', 'verwaltungsgesellschaft',
     'grundstuecksverwaltung', 'vermietung', 'vermietungs', 'gesellschaft', 'hamburg', 'hamburger', 'und',
-    'der', 'die', 'das', 'von', 'fuer', 'am', 'an', 'in', 'weg', 'service', 'management', 'haus', 'grundbesitz',
+    'koeln', 'koelner', 'duesseldorf', 'duesseldorfer', 'hilden', 'hildener', 'langenfeld', 'langenfelder',
+    'rheinland', 'westfalen', 'nrw', 'der', 'die', 'das', 'von', 'fuer', 'am', 'an', 'in', 'weg', 'service', 'management', 'haus', 'grundbesitz',
     'wohnungsbau', 'wohnungsbaugenossenschaft', 'baugenossenschaft', 'wohnungsgenossenschaft', 'genossenschaft',
     'genossenschaftliches', 'wohnungsunternehmen', 'wohnen', 'real', 'estate', 'property', 'partner', 'consulting',
     'gruppe', 'unternehmensgruppe', 'holding', 'objektbetreuung', 'mietverwaltung', 'wegverwaltung', 'bau',
@@ -447,7 +501,7 @@ def match_to_leads(db: sqlite3.Connection, candidates: list[dict], city: str = '
             unmatched.append(c)
             continue
         matched.append({**c, 'lead_ids': ids, 'method': how})
-        for lid in ids:
+        for lid in ids if c['association'] else ():       # municipal entries are not association members
             db.execute(
                 'INSERT OR REPLACE INTO facts(id, lead_id, kpi, value_json, status, url, quote, reason, pass, '
                 'created_at) VALUES (?,?,?,?,?,?,?,?,?,?)',
@@ -462,7 +516,8 @@ def match_to_leads(db: sqlite3.Connection, candidates: list[dict], city: str = '
 
 # ---------------------------------------------------------------- members as leads (PLAN 4.2, decided 3 Dec 2026)
 MEMBER_CATEGORY = {'vdiv_nord': 'property_management', 'bvi': 'property_management',
-                   'wbg_hh': 'housing_cooperative', 'vnw': 'property_management'}
+                   'wbg_hh': 'housing_cooperative', 'vnw': 'property_management', 'vdw_rw': 'housing_cooperative',
+                   'municipal': 'housing_cooperative'}
 
 
 def in_batch_city(c: dict, city) -> bool:

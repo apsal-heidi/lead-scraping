@@ -312,7 +312,7 @@ ASSOCIATIONS = {  # alias regex -> canonical name
     r'\bbbu\b|verband berlin-brandenburgischer wohnungsunternehmen': 'BBU',
     r'\bvnw\b|verband norddeutscher wohnungsunternehmen': 'VNW',
     r'vdw bayern|verband bayerischer wohnungsunternehmen': 'VdW Bayern',
-    r'vdw rheinland westfalen|vdw rheinland-westfalen': 'VdW Rheinland Westfalen',
+    r'vdw[\s-]+rheinland[\s-]*westfalen|\bvdw[\s-]+rw\b|verband der wohnungs- und immobilienwirtschaft rheinland westfalen': 'VdW Rheinland Westfalen',
     r'\bvbw\b|verband baden-württembergischer wohnungs': 'vbw',
     r'\bgdw\b|bundesverband deutscher wohnungs- und immobilienunternehmen': 'GdW',
     r'haus\s*(&|und)\s*grund': 'Haus & Grund',
