@@ -164,10 +164,10 @@ def step_sample(db, batch, tag, size, seed=1):
             'likely_managers': k1, 'other': len(pick) - k1}
 
 
-def step_qualify(db, batch, limit=None, workers=8):
-    """Qualify pass (PLAN 5.1 steps 1-6) for leads not yet qualified."""
+def step_qualify(db, batch, limit=None, workers=8, only=None):
+    """Qualify pass (PLAN 5.1 steps 1-6c) for leads not yet qualified."""
     from lead_scraper import crawl, extract, search
-    todo = _leads(db, batch, status='not_started', limit=limit)
+    todo = [l for l in _leads(db, batch, status='not_started', limit=limit) if only is None or l['id'] in only]
     # step 1: find a website for leads without one
     for lead in [l for l in todo if not l['website']]:
         results = search.find_website(db, lead)
@@ -177,7 +177,7 @@ def step_qualify(db, batch, limit=None, workers=8):
             db.commit()
         elif results:
             crawl.fetch_urls(db, lead, [r['url'] for r in results[:4]], kind='search')
-    todo = _leads(db, batch, status='not_started', limit=limit)
+    todo = [l for l in _leads(db, batch, status='not_started', limit=limit) if only is None or l['id'] in only]
     # step 2: crawl own sites
     reports = crawl.crawl_many(db, [l for l in todo if l['website']], workers=workers)
     # dead own site (DNS error, nothing reachable): Overture's URL is stale -> search for the current one
@@ -197,15 +197,23 @@ def step_qualify(db, batch, limit=None, workers=8):
     ids = [l['id'] for l in todo if core.rows(db, 'SELECT 1 FROM pages WHERE lead_id=? LIMIT 1', (l['id'],))]
     extract.extract_many(db, ids, workers=max(1, workers // 2))
     # step 6c: code-only context signals (digital, offices, ownership; no API cost)
-    from lead_scraper import context
+    from lead_scraper import broker, context
     ctx = context.run(db, ids)
+    # step 6b: broker relation; a sister management firm named on the page becomes a new lead
+    brokers = [l['id'] for l in todo if core.rows(db, 'SELECT broker FROM leads WHERE id=?', (l['id'],))[0]['broker']]
+    brk = broker.run(db, brokers)
     # no page at all: nothing to read on the web yet; the Deep pass still searches for these
     none = [l['id'] for l in todo if l['id'] not in set(ids)]
     db.executemany("UPDATE leads SET research_status='qualify_done' WHERE id=? AND research_status='not_started'",
                    [(i,) for i in none])
     db.commit()
-    return {'qualify_candidates': len(todo), 'extracted': len(ids), 'dead_sites': len(dead),
-            'dead_site_replaced': replaced, 'no_pages': len(none), 'context': ctx}
+    out = {'qualify_candidates': len(todo), 'extracted': len(ids), 'dead_sites': len(dead),
+           'dead_site_replaced': replaced, 'no_pages': len(none), 'context': ctx, 'brokers': brk}
+    sisters = core.rows(db, "SELECT id FROM leads WHERE batch=? AND source='broker_sister' "
+                            "AND research_status='not_started'", (batch,))
+    if only is None and sisters:               # sister firms found just now: qualified in the same step
+        out['broker_sisters'] = step_qualify(db, batch, None, workers, only={r['id'] for r in sisters})
+    return out
 
 
 def missing_kpis(db, lead_id):
