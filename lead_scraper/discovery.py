@@ -278,7 +278,19 @@ FREEMAIL = {
     'koeln.de', 'stadt-koeln.de', 'duesseldorf.de', 'hilden.de', 'langenfeld.de', '1und1.de',
     'ewetel.net', 'htp-tel.de', 'wtnet.de', 'mailbox.org', 'protonmail.com', 'proton.me', 'msn.com',
 }
-PLATFORMS = SOCIAL_HOSTS | SHARED_HOSTS
+INSURER_HOSTS = {  # insurer / bank networks: agent and branch sites hang off one shared domain, never one firm
+    'allianz.de', 'ergo.de', 'axa.de', 'generali.de', 'huk.de', 'devk.de', 'provinzial.de', 'r-v.de',
+    'signal-iduna.de', 'lvm.de', 'debeka.de', 'wuerttembergische.de', 'gothaer.de', 'zurich.de',
+    'continentale.de', 'barmenia.de', 'nuernberger.de', 'alte-leipziger.de', 'hdi.de', 'sparkasse.de',
+    'vr.de', 'postbank.de',
+}
+BANK_HOST_RX = re.compile(r'^volksbank')        # volksbank-<ort>.de: local banks of one network
+PLATFORMS = SOCIAL_HOSTS | SHARED_HOSTS | INSURER_HOSTS
+
+
+def is_platform_domain(d: str) -> bool:
+    """Registrable domain that never identifies one firm (subdomains share their registrable domain)."""
+    return d in PLATFORMS or bool(BANK_HOST_RX.match(d))
 
 _tld = None
 
@@ -330,11 +342,11 @@ def domain_keys(website: str | None, email: str | None) -> set[str]:
     keys = set()
     if website:
         d = registrable(website)
-        if d and d not in PLATFORMS:
+        if d and not is_platform_domain(d):
             keys.add(d)
     if email and '@' in email:
         d = registrable(email.rsplit('@', 1)[1].strip().lower())
-        if d and d not in PLATFORMS and d not in FREEMAIL:
+        if d and not is_platform_domain(d) and d not in FREEMAIL:
             keys.add(d)
     return keys
 
@@ -675,6 +687,29 @@ def _match_keys(r: dict) -> list[str]:
     return keys + ([f'p:{p}'] if p else [])
 
 
+def _fetch_main_impressum(db, main: dict, twin: dict, fetcher=None) -> dict:
+    """Code-only: fetch the main lead's Impressum (robots.txt respected, crawler cache) if none is cached.
+
+    Tries the main lead's website, then the twin's when it differs. Network errors only get reported.
+    """
+    rec = {'fetch_impressum': main['id'], 'fetched': False, 'url': None}
+    if core.rows(db, "SELECT 1 FROM pages WHERE lead_id=? AND kind='impressum' LIMIT 1", (main['id'],)):
+        rec['cached'] = True
+        return rec
+    from . import crawl
+    sites = [w for w in dict.fromkeys((main.get('website'), twin.get('website'))) if w]
+    for site in sites:
+        try:
+            got = crawl.fetch_impressum(db, {'id': main['id'], 'website': site}, fetcher=fetcher)
+        except Exception as e:                           # network trouble must not break cleanup
+            rec['error'] = f'{type(e).__name__}: {e}'
+            continue
+        if got:
+            rec.update(fetched=True, url=got)
+            break
+    return rec
+
+
 def _rehome_evidence(db, main: dict, batch: str) -> dict | None:
     key = batch.removesuffix('-toy')
     if key not in CITIES:
@@ -733,7 +768,7 @@ def _reassert_rehomed(db, mine: list[dict]) -> set[str]:
     return kept
 
 
-def apply_cross_city(db, batch: str) -> list[dict]:
+def apply_cross_city(db, batch: str, fetch_impressum: bool = False, fetcher=None) -> list[dict]:
     """Same firm in an earlier batch (domain or main phone) = office, not a new lead (M4b cross-city rule).
 
     The candidate gets excluded = 'office of <main lead id>' and cluster_id = main lead id; the main
@@ -763,7 +798,7 @@ def apply_cross_city(db, batch: str) -> list[dict]:
             continue
         for k in _match_keys(r):
             index.setdefault(k, r)
-    out, ts = [], core.now()
+    out, ts, tried = [], core.now(), set()
     for r in mine:
         if r['id'] in kept or r['excluded'] is not None or (r.get('research_status') or 'not_started') != 'not_started':
             continue
@@ -777,6 +812,9 @@ def apply_cross_city(db, batch: str) -> list[dict]:
         if not main or not r.get('city') or core.norm(r['city']).casefold() == core.norm(main.get('city')).casefold():
             continue
         kind = 'Domain' if via.startswith('d:') else 'Telefon'
+        if fetch_impressum and main['id'] not in tried:
+            tried.add(main['id'])
+            out.append(_fetch_main_impressum(db, main, r, fetcher))
         hq = _rehome_evidence(db, main, batch)
         if hq:
             out.append(_rehome(db, main, r, hq, kind, ts))
@@ -802,7 +840,7 @@ def apply_cross_city(db, batch: str) -> list[dict]:
     return out
 
 
-def apply_cleanup(db, batch: str) -> dict:
+def apply_cleanup(db, batch: str, fetch_impressum: bool = False, fetcher=None) -> dict:
     """Run exclusion + dedup over every lead in the batch and write cluster_id / excluded / caretaker_check.
 
     Only exclusion values this module owns (reason codes above, 'duplicate of ...', NULL) are
@@ -835,10 +873,12 @@ def apply_cleanup(db, batch: str) -> dict:
     db.executemany('UPDATE leads SET cluster_id=?, excluded=?, caretaker_check=?, broker=?, updated_at=? WHERE id=?',
                    updates)
     db.commit()
-    offices = apply_cross_city(db, batch)
+    offices = apply_cross_city(db, batch, fetch_impressum=fetch_impressum, fetcher=fetcher)
+    fetched = [o for o in offices if 'fetch_impressum' in o]
+    offices = [o for o in offices if 'fetch_impressum' not in o]
     rehomed = [{'lead_id': o['rehomed'], 'from_city': o['from_city'], 'to_city': o['to_city'],
                 'evidence': o['evidence']} for o in offices if o.get('rehomed')]
-    return {'offices': [o for o in offices if not o.get('rehomed')], 'rehomed': rehomed, 'blocked': res.blocked, 'group_review': res.group_review,
+    return {'offices': [o for o in offices if not o.get('rehomed')], 'rehomed': rehomed, 'impressum_fetch': fetched, 'blocked': res.blocked, 'group_review': res.group_review,
             'clusters': len(set(res.cluster.values())),
             'multi_clusters': sum(1 for c in set(res.cluster.values())
                                   if sum(1 for v in res.cluster.values() if v == c) > 1)}
@@ -874,7 +914,7 @@ def write_csv(rows: list[dict], path: Path) -> None:
 
 
 # ---------------------------------------------------------------- 6. pipeline + CLI
-def load_source(db, leads: list[dict], batch: str, source: str) -> dict:
+def load_source(db, leads: list[dict], batch: str, source: str, fetch_impressum: bool = False) -> dict:
     """Upsert one source's leads into a batch, drop that source's stale rows, rerun clean-up.
 
     Shared by every Stage 1 source (Overture here, OpenStreetMap in osm.py), so all of them go
@@ -890,11 +930,11 @@ def load_source(db, leads: list[dict], batch: str, source: str) -> dict:
              if r['id'] not in keep_ids]
     db.executemany('DELETE FROM leads WHERE id=?', [(i,) for i in stale])
     db.commit()
-    return {'inserted': inserted, 'updated': updated, 'stale': stale, 'clean': apply_cleanup(db, batch)}
+    return {'inserted': inserted, 'updated': updated, 'stale': stale, 'clean': apply_cleanup(db, batch, fetch_impressum=fetch_impressum)}
 
 
-def process(db, records: list[dict], city: City, batch: str) -> dict:
-    """Filter, upsert, clean up. Pure on the given records (no network); returns report dict."""
+def process(db, records: list[dict], city: City, batch: str, fetch_impressum: bool = False) -> dict:
+    """Filter, upsert, clean up. No network unless fetch_impressum (cross-city main leads only)."""
     rel_counts = {'category': 0, 'name': 0}
     leads, not_city_localities = [], {}
     for rec in records:
@@ -909,7 +949,7 @@ def process(db, records: list[dict], city: City, batch: str) -> dict:
         lead = to_lead(rec, city, batch)
         if lead['name']:
             leads.append(lead)
-    loaded = load_source(db, leads, batch, 'overture')
+    loaded = load_source(db, leads, batch, 'overture', fetch_impressum=fetch_impressum)
     inserted, updated, stale, clean = loaded['inserted'], loaded['updated'], loaded['stale'], loaded['clean']
 
     rows = core.rows(db, 'SELECT * FROM leads WHERE batch=?', (batch,))
@@ -948,7 +988,7 @@ def run(city_key: str, toy: bool = False, refresh: bool = False, db=None) -> dic
     records = load_records(path)
     db = db or core.connect()
     started = core.now()
-    rep = process(db, records, city, batch=tag)
+    rep = process(db, records, city, batch=tag, fetch_impressum=True)
     rep['bbox'] = city.toy_bbox if toy else city.bbox
     rep['parquet'] = str(path)
     rep['seconds'] = round(time.time() - t0, 1)

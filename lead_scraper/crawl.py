@@ -1844,6 +1844,17 @@ def crawl_lead(db: sqlite3.Connection, lead, max_pages: int = 10, refresh: bool 
     return report
 
 
+def fetch_impressum(db: sqlite3.Connection, lead, fetcher: Fetcher | None = None) -> str | None:
+    """Fetch only the Impressum of lead['website'] (home + Impressum link / common paths) and store it.
+
+    Same crawler, robots.txt and cache as a full crawl; no model call. Returns the Impressum URL or None.
+    """
+    pages, report = crawl_lead_pages(lead, max_pages=2, fetcher=fetcher)
+    imp = [p for p in pages if p.kind == 'impressum']
+    store_pages(db, report['lead_id'], imp)
+    return imp[0].url if imp else None
+
+
 def fetch_urls(db: sqlite3.Connection, lead, urls: list[str], kind: str = 'search', refresh: bool = False,
                fetcher: Fetcher | None = None) -> dict:
     """Fetch given URLs (any domain, e.g. from web search) into pages for this lead."""

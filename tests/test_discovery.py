@@ -455,3 +455,62 @@ def test_no_rehome_when_hq_elsewhere_or_no_impressum(tmp_path):
         assert _row(db, 'koe')['excluded'] == 'office of main'
         (p, city, *_), = _offices(db, 'main')
         assert (p, city) == ('office_match', 'Köln')
+
+
+# ------------------------------------------------------------ insurer hosts, Impressum fetch
+def test_insurer_and_bank_hosts_never_match():
+    for w in ('https://vertretung.allianz.de', 'https://www.huk.de/x', 'https://a.signal-iduna.de',
+              'https://volksbank-koeln.de', 'https://www.sparkasse.de', 'https://x.r-v.de',
+              'https://anna.vr.de', 'https://www.postbank.de'):
+        assert d.domain_keys(w, None) == set(), w
+    assert d.domain_keys('https://muster-hv.de', 'info@allianz.de') == {'muster-hv.de'}
+    db = core.connect(':memory:')
+    _lead(db, 'capa', 'CAPA Hausverwaltung', 'Hamburg', 'hamburg', 'https://vertretung.allianz.de')
+    _lead(db, 'az', 'Allianz Agentur', 'Düsseldorf', 'duesseldorf', 'https://agentur.allianz.de')
+    d.apply_cleanup(db, 'hamburg')
+    d.apply_cleanup(db, 'duesseldorf')
+    assert _row(db, 'az')['excluded'] is None and not _offices(db, 'capa')
+
+
+def test_fetch_impressum_before_rehome(tmp_path, monkeypatch):
+    from lead_scraper import crawl
+    db = _hq_db(tmp_path, None)
+    calls = []
+
+    def fake(db_, lead, fetcher=None):
+        calls.append(lead)
+        crawl.store_pages(db_, lead['id'], [crawl.Page(
+            url='https://muster-hv.de/impressum', kind='impressum', status=200, fetched_at='x',
+            blocks=[{'id': 'b0', 'text': 'Muster, Mevissenstraße 14, 50668 Köln'}])])
+        return 'https://muster-hv.de/impressum'
+    monkeypatch.setattr(crawl, 'fetch_impressum', fake)
+    d.apply_cleanup(db, 'koeln')                                  # default: no fetch
+    assert calls == [] and _row(db, 'main')['city'] == 'Hamburg'
+    res = d.apply_cleanup(db, 'koeln', fetch_impressum=True)
+    assert [c['id'] for c in calls] == ['main'] and calls[0]['website'] == 'https://muster-hv.de'
+    assert res['impressum_fetch'][0]['fetched'] and res['rehomed'][0]['to_city'] == 'Köln'
+    assert _row(db, 'main')['city'] == 'Köln'
+    d.apply_cleanup(db, 'koeln', fetch_impressum=True)            # cached: no second fetch
+    assert len(calls) == 1
+
+
+def test_fetch_impressum_failure_is_harmless(tmp_path, monkeypatch):
+    from lead_scraper import crawl
+
+    def boom(*a, **k):
+        raise OSError('offline')
+    monkeypatch.setattr(crawl, 'fetch_impressum', boom)
+    db = _hq_db(tmp_path, None)
+    res = d.apply_cleanup(db, 'koeln', fetch_impressum=True)
+    assert 'offline' in res['impressum_fetch'][0]['error'] and res['rehomed'] == []
+    assert _row(db, 'koe')['excluded'] == 'office of main'
+
+
+def test_crawl_fetch_impressum_stores_only_impressum(tmp_path, monkeypatch):
+    from lead_scraper import crawl
+    db = core.connect(tmp_path / 't.sqlite')
+    mk = lambda u, k: crawl.Page(url=u, kind=k, status=200, fetched_at='x', blocks=[{'id': 'b0', 'text': k}])
+    monkeypatch.setattr(crawl, 'crawl_lead_pages', lambda lead, max_pages, fetcher=None: (
+        [mk('https://a.de/', 'home'), mk('https://a.de/impressum', 'impressum')], {'lead_id': 'L'}))
+    assert crawl.fetch_impressum(db, {'id': 'L', 'website': 'https://a.de'}) == 'https://a.de/impressum'
+    assert [r['kind'] for r in core.rows(db, 'SELECT kind FROM pages')] == ['impressum']
