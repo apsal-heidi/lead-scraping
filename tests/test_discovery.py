@@ -384,3 +384,74 @@ def test_overture_offices_missing_file(tmp_path):
     _lead(db, 'L', 'Muster HV', 'Köln', 'koeln', 'https://muster-hv.de')
     r = context.overture_offices(db, ['L'], path=tmp_path / 'nope.parquet')
     assert r['offices'] == 0 and 'skipped' in r
+
+
+# ------------------------------------------------------------ head office re-home (cross-city)
+def _impressum(db, lead, text, url='https://muster-hv.de/impressum'):
+    db.execute('INSERT INTO pages(id,lead_id,url,kind,blocks_json) VALUES(?,?,?,?,?)',
+               (f'pg-{lead}', lead, url, 'impressum', json.dumps([{'id': 'b0', 'text': text}])))
+    db.execute("INSERT INTO facts(id,lead_id,kpi,value_json,status,pass) VALUES('keep','%s',4,'{}','found','deep')" % lead)
+    db.execute("UPDATE leads SET sample='s1', wave='pilot' WHERE id=?", (lead,))
+    db.commit()
+
+
+def _hq_db(tmp_path, text):
+    db = core.connect(tmp_path / 't.sqlite')
+    _lead(db, 'main', 'Muster Wohnungsgesellschaft', 'Hamburg', 'hamburg', 'https://muster-hv.de', plz='22177')
+    _lead(db, 'koe', 'Muster Wohnungsgesellschaft', 'Köln', 'koeln', 'https://www.muster-hv.de', plz='50668')
+    db.execute("UPDATE leads SET state='Nordrhein-Westfalen', street='Mevissenstraße 14' WHERE id='koe'")
+    if text:
+        _impressum(db, 'main', text)
+    d.apply_cleanup(db, 'hamburg')
+    return db
+
+
+def _row(db, i):
+    return core.rows(db, 'SELECT * FROM leads WHERE id=?', (i,))[0]
+
+
+def test_rehome_head_office_in_new_city(tmp_path):
+    db = _hq_db(tmp_path, 'Angaben gemäß § 5 TMG: Muster Wohnungsgesellschaft mbH, Mevissenstraße 14, 50668 Köln')
+    res = d.apply_cleanup(db, 'koeln')
+    m = _row(db, 'main')
+    assert (m['city'], m['batch'], m['street'], m['postcode'], m['state']) == \
+        ('Köln', 'koeln', 'Mevissenstraße 14', '50668', 'Nordrhein-Westfalen')
+    assert (m['sample'], m['wave'], m['excluded']) == ('s1', 'pilot', None)
+    k = _row(db, 'koe')
+    assert (k['excluded'], k['cluster_id']) == ('office of main', 'main')
+    assert core.rows(db, "SELECT id FROM facts WHERE id='keep'") and core.rows(db, "SELECT id FROM pages WHERE lead_id='main'")
+    (p, city, url, quote, st), = _offices(db, 'main')               # Hamburg office only, no Köln office
+    assert (p, city, st) == ('office_match', 'Hamburg', 'found') and 'Hamburg' in quote
+    r, = res['rehomed']
+    assert (r['lead_id'], r['from_city'], r['to_city']) == ('main', 'Hamburg', 'Köln')
+    assert '50668 Köln' in r['evidence']['quote'] and r['evidence']['url'].endswith('/impressum')
+    assert res['offices'] == []
+
+
+def test_rehome_idempotent_and_survives_other_batches(tmp_path):
+    db = _hq_db(tmp_path, 'Muster Wohnungsgesellschaft, Mevissenstraße 14, 50668 Köln')
+    d.apply_cleanup(db, 'koeln')
+    snap = lambda: ([(r['id'], r['city'], r['batch'], r['excluded'], r['cluster_id'])
+                     for r in core.rows(db, 'SELECT * FROM leads ORDER BY id')], _offices(db, 'main'))
+    first = snap()
+    res = d.apply_cleanup(db, 'koeln')
+    assert snap() == first and res['rehomed'] == []
+    d.apply_cleanup(db, 'hamburg')                                  # earlier batch rerun: no flip back
+    assert snap() == first
+    _lead(db, 'dus', 'Muster Wohnungsgesellschaft', 'Düsseldorf', 'duesseldorf', 'https://muster-hv.de', plz='40219')
+    d.apply_cleanup(db, 'duesseldorf')
+    assert _row(db, 'main')['city'] == 'Köln' and _row(db, 'dus')['excluded'] == 'office of main'
+    assert sorted(c for _, c, *_ in _offices(db, 'main')) == ['Düsseldorf', 'Hamburg']
+
+
+def test_no_rehome_when_hq_elsewhere_or_no_impressum(tmp_path):
+    for n, text in enumerate(('Muster Wohnungsgesellschaft, Fabriciusstraße 63A, 22177 Hamburg', None)):
+        sub = tmp_path / str(n)
+        sub.mkdir()
+        db = _hq_db(sub, text)
+        res = d.apply_cleanup(db, 'koeln')
+        assert res['rehomed'] == []
+        assert (_row(db, 'main')['city'], _row(db, 'main')['batch']) == ('Hamburg', 'hamburg')
+        assert _row(db, 'koe')['excluded'] == 'office of main'
+        (p, city, *_), = _offices(db, 'main')
+        assert (p, city) == ('office_match', 'Köln')

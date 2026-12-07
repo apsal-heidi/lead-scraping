@@ -622,8 +622,50 @@ OFFICE_PASS = 'office_match'
 
 def _batch_rank(db) -> dict[str, int]:
     """Batch order = order of first insertion (rowid); the earliest batch owns the main lead."""
-    return {r['batch']: n for n, r in enumerate(core.rows(
-        db, 'SELECT batch, MIN(rowid) AS m FROM leads WHERE batch IS NOT NULL GROUP BY batch ORDER BY m'))}
+    # a re-homed main lead keeps its old (early) rowid but now carries a later batch: it must not
+    # pull that batch forward, so it only counts for its batch when the batch has no other lead.
+    homed = (f"SELECT DISTINCT lead_id FROM facts WHERE pass='{OFFICE_PASS}' "
+             "AND json_extract(value_json, '$.rehomed_to_lead') IS NOT NULL")
+    order = core.rows(db, f'SELECT batch, MIN(rowid) AS m FROM leads WHERE batch IS NOT NULL AND id NOT IN ({homed}) '
+                          'GROUP BY batch ORDER BY m')
+    rank = {r['batch']: n for n, r in enumerate(order)}
+    for r in core.rows(db, 'SELECT DISTINCT batch FROM leads WHERE batch IS NOT NULL ORDER BY batch'):
+        rank.setdefault(r['batch'], len(rank))
+    return rank
+
+
+_PLZ_CITY = re.compile(r'\b(\d{5})\s+([A-ZÄÖÜ][\wäöüÄÖÜß.\-]*(?:\s+[a-zäöüß(][\wäöüÄÖÜß.\-()]*)*)')
+
+
+def impressum_hq(db, lead_id: str, city: 'City') -> dict | None:
+    """The firm's own legal address on its cached Impressum page, if it lies in `city`.
+
+    Code only: first '<PLZ> <Ort>' on the Impressum page (the provider address comes first), accepted when
+    the postcode is in the city's ranges and the place name is the city, an alias or a district (or the
+    ranges are postcode_sufficient). Returns {url, quote, postcode, city} or None.
+    """
+    for pg in core.rows(db, "SELECT url, blocks_json FROM pages WHERE lead_id=? AND kind='impressum' "
+                            'ORDER BY fetched_at, url', (lead_id,)):
+        try:
+            blocks = json.loads(pg['blocks_json'] or '[]')
+        except ValueError:
+            continue
+        for b in blocks:
+            text = b.get('text') or ''
+            m = _PLZ_CITY.search(text)
+            if not m:
+                continue
+            plz, place = int(m.group(1)), m.group(2)
+            if not any(lo <= plz <= hi for lo, hi in city.postcode_ranges):
+                return None                              # first address is elsewhere: head office elsewhere
+            loc = _loc_key(place)
+            names = {_loc_key(city.name)} | {_loc_key(x) for x in city.aliases}
+            if city.postcode_sufficient or any(loc.startswith(n) for n in names) or \
+                    loc in {_loc_key(x) for x in city.districts}:
+                return {'url': pg['url'], 'postcode': m.group(1), 'city': city.name,
+                        'quote': core.norm(text[max(0, m.start() - 80):m.end() + 40])}
+            return None
+    return None
 
 
 def _match_keys(r: dict) -> list[str]:
@@ -631,6 +673,64 @@ def _match_keys(r: dict) -> list[str]:
     keys = [f'd:{d}' for d in domain_keys(r.get('website'), None)]
     p = core.phone_key(r.get('main_phone'))
     return keys + ([f'p:{p}'] if p else [])
+
+
+def _rehome_evidence(db, main: dict, batch: str) -> dict | None:
+    key = batch.removesuffix('-toy')
+    if key not in CITIES:
+        return None
+    return impressum_hq(db, main['id'], CITIES[key])
+
+
+def _rehome(db, main: dict, r: dict, hq: dict, kind: str, ts: str) -> dict:
+    """The main lead's own Impressum puts the head office in the new city: move the main lead there.
+
+    The main lead keeps its id (facts, contacts, pages, scores stay), takes batch/city/street/postcode/state/
+    coordinates of the new-city lead, keeps sample/wave. Its old location becomes a KPI 13 office fact
+    (pass office_match), the new-city lead is excluded as its office.
+    """
+    src = main.get('source') or 'Overture'
+    publisher = {'overture': 'Overture Maps Foundation', 'osm': 'OpenStreetMap',
+                 'google_places': 'Google Places'}.get(src, src)
+    old = {'city': main.get('city'), 'postcode': main.get('postcode'), 'batch': main.get('batch')}
+    listing = ', '.join(x for x in (main['name'], main.get('street'), ' '.join(
+        x for x in (main.get('postcode'), main.get('city')) if x)) if x)
+    value = {'city': old['city'], 'postcode': old['postcode'], 'source_type': 'registry',
+             'publisher': publisher, 'match': kind, 'rehomed_from_batch': old['batch'],
+             'rehomed_to_lead': r['id'], 'hq_evidence': {'url': hq['url'], 'quote': hq['quote']}}
+    quote = f'{listing} (listed in {old["city"]}; head office per Impressum is {hq["city"]})'
+    db.execute("INSERT OR REPLACE INTO facts(id,lead_id,kpi,value_json,status,page_id,url,block_id,quote,"
+               "evidence_date,historical,reason,pass,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+               (core.ident(main['id'], OFFICE_PASS, 13, 'rehomed'), main['id'], 13, core.jdump(value), 'found', None,
+                main.get('website') or f'{src}:{main["id"]}', None, quote,
+                RELEASE if src == 'overture' else None, 0,
+                f'former listing of the main lead; Impressum puts the head office in {hq["city"]}', OFFICE_PASS, ts))
+    db.execute('UPDATE leads SET batch=?, city=?, street=?, postcode=?, state=?, lat=?, lon=?, cluster_id=id, '
+               'updated_at=? WHERE id=?',
+               (r['batch'], r['city'], r.get('street'), r.get('postcode'), r.get('state'), r.get('lat'),
+                r.get('lon'), ts, main['id']))
+    db.execute('UPDATE leads SET excluded=?, cluster_id=?, updated_at=? WHERE id=?',
+               (OFFICE_PREFIX + main['id'], main['id'], ts, r['id']))
+    return {'rehomed': main['id'], 'office': r['id'], 'main': main['id'], 'city': r['city'],
+            'from_city': old['city'], 'to_city': r['city'], 'match': kind,
+            'evidence': {'quote': hq['quote'], 'url': hq['url']}}
+
+
+def _reassert_rehomed(db, mine: list[dict]) -> set[str]:
+    """Rerun: keep earlier re-homes. The re-homed main stays main, its new-city twin stays its office."""
+    kept: set[str] = set()
+    ids = {r['id']: r for r in mine}
+    for f in core.rows(db, "SELECT lead_id, value_json FROM facts WHERE pass=? AND kpi=13", (OFFICE_PASS,)):
+        twin = json.loads(f['value_json']).get('rehomed_to_lead')
+        main = ids.get(f['lead_id'])
+        if not twin or not main or twin not in ids:
+            continue
+        db.execute("UPDATE leads SET cluster_id=id, excluded=NULL WHERE id=? AND (excluded IS NULL "
+                   "OR excluded LIKE 'duplicate of %')", (main['id'],))
+        db.execute('UPDATE leads SET excluded=?, cluster_id=? WHERE id=? AND exclusion_evidence IS NULL',
+                   (OFFICE_PREFIX + main['id'], main['id'], twin))
+        kept |= {main['id'], twin}
+    return kept
 
 
 def apply_cross_city(db, batch: str) -> list[dict]:
@@ -648,7 +748,10 @@ def apply_cross_city(db, batch: str) -> list[dict]:
     db.execute(f"DELETE FROM facts WHERE pass=? AND json_extract(value_json, '$.office_lead_id') IN "
                f"(SELECT id FROM leads WHERE batch=?)", (OFFICE_PASS, batch))
     mine = core.rows(db, 'SELECT * FROM leads WHERE batch = ?', (batch,))
+    kept = _reassert_rehomed(db, mine)
     for r in mine:
+        if r['id'] in kept:
+            continue
         if (r.get('excluded') or '').startswith(OFFICE_PREFIX) and not r.get('exclusion_evidence'):
             db.execute('UPDATE leads SET excluded=NULL, cluster_id=id WHERE id=?', (r['id'],))
             r['excluded'] = None
@@ -662,7 +765,7 @@ def apply_cross_city(db, batch: str) -> list[dict]:
             index.setdefault(k, r)
     out, ts = [], core.now()
     for r in mine:
-        if r['excluded'] is not None or (r.get('research_status') or 'not_started') != 'not_started':
+        if r['id'] in kept or r['excluded'] is not None or (r.get('research_status') or 'not_started') != 'not_started':
             continue
         if r.get('cluster_id') not in (None, r['id']):
             continue                                   # same-batch duplicate: its representative decides
@@ -674,6 +777,10 @@ def apply_cross_city(db, batch: str) -> list[dict]:
         if not main or not r.get('city') or core.norm(r['city']).casefold() == core.norm(main.get('city')).casefold():
             continue
         kind = 'Domain' if via.startswith('d:') else 'Telefon'
+        hq = _rehome_evidence(db, main, batch)
+        if hq:
+            out.append(_rehome(db, main, r, hq, kind, ts))
+            continue
         src = r.get('source') or 'Overture'
         publisher = {'overture': 'Overture Maps Foundation', 'osm': 'OpenStreetMap',
                      'google_places': 'Google Places'}.get(src, src)
@@ -729,7 +836,9 @@ def apply_cleanup(db, batch: str) -> dict:
                    updates)
     db.commit()
     offices = apply_cross_city(db, batch)
-    return {'offices': offices, 'blocked': res.blocked, 'group_review': res.group_review,
+    rehomed = [{'lead_id': o['rehomed'], 'from_city': o['from_city'], 'to_city': o['to_city'],
+                'evidence': o['evidence']} for o in offices if o.get('rehomed')]
+    return {'offices': [o for o in offices if not o.get('rehomed')], 'rehomed': rehomed, 'blocked': res.blocked, 'group_review': res.group_review,
             'clusters': len(set(res.cluster.values())),
             'multi_clusters': sum(1 for c in set(res.cluster.values())
                                   if sum(1 for v in res.cluster.values() if v == c) > 1)}
