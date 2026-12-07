@@ -302,3 +302,11 @@ def test_deep_effort_only_for_deep(db, monkeypatch):
     seed(db)
     assert extract.request_body(extract.prepare(db, 'L1', None, 'deep', TODAY))['reasoning'] == {'effort': 'medium'}
     assert extract.request_body(extract.prepare(db, 'L1', None, 'qualify', TODAY))['reasoning'] == {'effort': extract.EFFORT}
+
+
+def test_kpi_regex_catches_remote_reading_wording():
+    for t in ('Fünf Wohnanlagen verfügen über fernauslesbare Technik', 'Probleme bei der Fernauslesung',
+              'Nicht fernauslesbare Verbrauchsausstattungen', 'Umrüstung auf Funk', 'Betriebs- & Heizkosten'):
+        assert extract.KPI_STRONG_RE.search(t), t
+    assert not extract.KPI_STRONG_RE.search('Die Funktion des Portals')
+    assert extract.kpi_score('Be\u00adtriebs\u00adkosten') >= 3          # soft hyphens ignored

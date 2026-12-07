@@ -106,9 +106,14 @@ def _allocate(pages: list[dict], budget: int) -> list[int]:
 # the model gets the page head, then each block that matches a KPI keyword plus the blocks after
 # it (the section), strongest matches first, then the rest in document order. Output keeps
 # document order; skipped stretches are marked "[…]".
+# metering words as pages actually write them ("fernauslesbare Technik", "Fernauslesung",
+# "Verbrauchsausstattung", "Umrüstung auf Funk"); 'funk' but not 'Funktion'
+METER_WORDS = (r'fernaus?les|fernables|\bfunk(?!tion)|lorawan|smart.?meter|unterjährig|\buvi\b|'
+               r'verbrauchsinformation|verbrauchsausstattung|wärmemengen|umrüst|nachrüst|eichfrist|gerätemiete')
+BILLING_WORDS = r'heizkosten|betriebskosten|nebenkosten|hausgeld|warmwasser'
 KPI_STRONG_RE = re.compile('|'.join([
-    checks.METER_READING_WORDS, r'heizkosten|betriebskosten|nebenkosten|warmwasser|funkzähler|funk-|'
-    r'fernables|ausschreibung|messdienstleist|verwaltungssoftware|wohnungswirtschaftliche software',
+    checks.METER_READING_WORDS, METER_WORDS, BILLING_WORDS,
+    r'ausschreibung|messdienstleist|verwaltungssoftware|wohnungswirtschaftliche software',
     *checks.PROVIDERS, *checks.ERP_SYSTEMS]), re.I)
 KPI_WEAK_RE = re.compile('|'.join([
     r'\bwohnungen\b|wohneinheiten|wohnungsbestand|verwalte|bewirtschafte|objektbetreu|bestandsbetreu|'
@@ -120,6 +125,7 @@ SECTION_AFTER = 2           # blocks kept after a matching block
 
 
 def kpi_score(text: str) -> int:
+    text = text.replace('\u00ad', '')                 # soft hyphens split keywords ("Be\u00adtriebskosten")
     return 3 * len(set(m.group(0).lower() for m in KPI_STRONG_RE.finditer(text))) + \
         len(set(m.group(0).lower() for m in KPI_WEAK_RE.finditer(text)))
 
