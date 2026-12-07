@@ -96,7 +96,7 @@ never published, and the sheet must keep that visible so sales asks on the call.
 |---|---|---|
 | `found` | Value with direct, current evidence | yes |
 | `found_indirect` | Value with indirect evidence, e.g. a provider named only in a privacy notice | no; shown with "(indirect)" |
-| `not_published` | Sources read, nothing found. Also used when the only evidence is older than 2 years (`historical`); the old fact stays on the Evidence tab, flagged historical. | no |
+| `not_published` | Sources read, nothing found. Also used when the only evidence is older than **5 years** (`historical`; was 2 years until 7 Dec 2026: firms don't publish these details every year, and contracts and meter setups often run longer). The old fact stays on the Evidence tab, flagged historical, and appears in the call notes marked "Historisch, bitte prüfen" (2.5). | no |
 | `not_researched` | Not looked at yet | no |
 | `rejected` | A checker found the fact wrong (5.0, Check). Kept in the database, removed from the sheet; the lead is re-scored. | no |
 
@@ -120,7 +120,7 @@ the fact:
 - Wrong-company check: the company name must appear on the page, together with the city, the
   address or the register number. A namesake counts as a stop-rule error (section 7). Name
   matches are exact: "Wohnungsunternehmen Theo Urbach" is not the acquirer Theo.
-- Age: news older than 2 years is `historical` (as above). Ownership and register events keep
+- Age: news older than 5 years is `historical` (as above). Ownership and register events keep
   their date and stay current until a newer event replaces them.
 - Conflicts: when the own site and a third-party page disagree, both are shown and neither scores
   or sets a flag until checked.
@@ -289,8 +289,11 @@ German.
 - **Only valid, lead-specific points.** Each point states one fact about this lead from `found`,
   direct evidence, with its source and an evidence link. Optionally it adds a few words on why the
   fact matters.
-- **Nothing generic.** No product claims or boilerplate that would fit any lead. No indirect,
-  historical or rejected facts.
+- **Nothing generic.** No product claims or boilerplate that would fit any lead. No indirect or
+  rejected facts.
+- **Historical facts** (older than 5 years) of KPIs 5, 7, 8, 6 and 8b appear only when that KPI has
+  no current fact, as "Historisch (source, date), bitte prüfen: …" in past tense. The KPI stays in
+  the Fragen line. They never score.
 - **Short:** at most 5 points. Order doesn't matter. If more than 5 apply, the higher-priority KPIs
   (2.4) win.
 - **Third-party points name their source** (publisher and date), see 2.2.
@@ -550,7 +553,7 @@ scores, and sales decides whom to filter.
      (Karriere, Stellenangebote; billing or building-management jobs higher) > tenant/member
      magazines, reports and flyers (PDF) > portfolio and reference pages > news > Standorte /
      Niederlassungen pages (KPI 13). Pages dated older
-     than 2 years, application forms, internships/apprenticeships, Exposés, sample documents and
+     than 5 years, application forms, internships/apprenticeships, Exposés, sample documents and
      pagination are skipped. Job and news listings are followed one level to matching detail pages.
      At most 8 pages per lead (per kind: job 3, PDF 3, tenant 4, portfolio 2, news 2). Steps 3–4
      run on them.
@@ -703,7 +706,7 @@ OpenAI costs are reviewed after the pilot (M4).
 | 4 | Parking spaces counted as flats. | Rule: units must be Wohnungen/Wohneinheiten/Einheiten; Stellplätze/Garagen are rejected. |
 | 5 | Regional totals read as city totals; group totals read as one company. | Store `scope` (`company` / `group` / `region`) and the geography as written. Only `company` scope scores. Never add up numbers. |
 | 6 | Smoke detectors read as heat meters. | Rule: Rauchwarnmelder is never a consumption meter. |
-| 7 | Old job ads and dated pages read as current. | Store the page or ad date. Facts older than 2 years are flagged `historical`; the KPI stays `not_published` (2.2). |
+| 7 | Old job ads and dated pages read as current. | Store the page or ad date. Facts older than 5 years are flagged `historical`; the KPI stays `not_published` and the call notes show them for verification (2.2, 2.5). Page dates are detected for only about 7% of pages (7 Dec 2026), so date detection is improved before the 4-city run. |
 | 8 | "Our customers" misread as "existing Heidi customer", which excluded good leads. | No existing-customer field until the CRM merge (section 9). |
 | 9 | A metering provider named only in a privacy notice or an example list counted as their provider. | Status `found_indirect`: shown, never scored (2.2). |
 | 10 | Cleaning, caretaker and letting firms slipped into the top tiers. | The 4.3 exclusion list by name, then the website check (5.1 step 5). Caretakers kept with a `caretaker_check` flag and decided case by case. Hand check per wave. |
@@ -733,8 +736,25 @@ OpenAI costs are reviewed after the pilot (M4).
 | M3 | **Stage 2, pilot:** Qualify and Deep passes on all pilot-city leads and on the benchmark cohort; Check of A leads | Precision on a 100-fact hand sample: **≥ 98% for priority 1–3 KPIs and contacts**, ≥ 95% for the rest. Model accuracy per dollar measured. Coverage reported but not a target. |
 | M3b | **Sales test:** pick 30–50 pilot leads (mostly A, some B and C as a control); collect their Google reviews (5.1 step 8); sales calls them and fills the Sales feedback tab | Per tier: right person reached, fit as described, demo booked. A should beat B and C clearly; if not, the scores are recalibrated before Wave 1. Review availability measured. |
 | M4 | **Decisions after the pilot:** score weights (from M3b), tenant concerns (collect for all, switch source, or sales-call field), paid enrichment (KPIs 3 and 4 gaps), model, Deep pass budget, OpenAI cost review | Decisions recorded in this file |
+| M4b | **Final test run, 4 cities** (decided 7 Dec 2026): Köln, Düsseldorf, Hilden, Langenfeld. Large cities first, then the small ones, so firms already researched in a large city are linked as offices in the small city and not researched again. Everything approved before it is built; hardening and smoke runs below | No crashes; under 2% of leads fail for reasons other than a dead site; multi-city firms hand-checked (20); precision targets as M3; cost per lead measured; readiness review held. Only then M5. |
 | M5 | **Wave 1:** ~80 cities over 100k, in batches of 10 cities | Sheet filled per batch. Run report after each batch; stop rule checked. |
 | M6 | **Waves 2–3:** smaller cities and counties | Germany complete; refresh cycle defined |
+
+**M4b preparation** (in this order):
+
+1. **Build what is approved:** brokers with the sister-firm relation, KPIs 12–15 and the acquirer
+   list, forced tier C, context KPIs in the gap call, lighter search for tier C, guessed e-mail (8b),
+   better page dates (5.1 step 2 note). Handelsregister only if its rules are confirmed.
+2. **New-city setup:** Germany-wide Overture extract (after open question 8), OSM city boundaries,
+   postcodes for the gap fill, regional association parsers (VDIV NRW, VdW Rheinland Westfalen),
+   municipal housing companies.
+3. **Cross-city rule:** the same firm (domain, phone, or name + owner) found in another city becomes
+   an office of the existing lead (KPI 13), not a merged duplicate and not a second deep research.
+4. **Hardening:** retries with backoff for network errors and OpenAI limits; failed leads marked and
+   retried; a per-batch budget guard and a dry-run cost estimate; one SQLite writer under load; cache
+   size per 1,000 leads; the export at full size.
+5. **Smoke run:** 10 leads per city through every step before each batch; stop if more than 5% fail.
+6. **Order:** Köln, then Düsseldorf, then Hilden and Langenfeld.
 
 **Stop rule per batch** (pause and fix before the next batch if any of these happens):
 
@@ -801,3 +821,4 @@ uses, a check for the call-notes point types (2.5).
 | 9 | Handelsregister usage rules: the portal's rules page could not be reached (7 Dec 2026); limits known only from secondary sources | Use the stricter reading (≤ 50 lookups per hour, A/B leads and ownership hints only, no extracts stored). Build the step last; confirm the rules with the portal support first. |
 | 10 | VC/PE acquirer list: who keeps it current? | apsal-heidi plus sales add names; each entry needs a source URL. Reviewed per wave. |
 | 11 | Guessed e-mails (step 8b) are personal data generated by us: is the legitimate-interest note for GDPR in place? | Field kept internal (private sheet); used only in the second round of contact, never for cold e-mail. Check with whoever handles legal at Heidi before the first use. |
+| 12 | M4b research scope: full research of every lead in the 4 cities (≈ $230–280), or full lead lists with research for both small cities, every multi-city firm and 300 sampled leads per large city (≈ $80–100)? | Open |

@@ -1884,8 +1884,8 @@ def topic_score(url: str, text: str = '', today_year: int | None = None) -> tupl
     if not d and (m := re.search(r'/((?:19|20)\d{2})/', path)):
         d = m.group(1)                                   # /aktuelles/2019/... (year folder)
     year = today_year or int(core.now()[:4])
-    if d and int(d[:4]) < year - 2:
-        return 0, ''                                     # would be historical evidence anyway
+    if d and int(d[:4]) < year - 5:
+        return 0, ''                                     # would be historical evidence anyway (5 years)
     pdf = is_pdf_url(url)
     pts, kind = 0, ''
     for p, k, rx in TOPIC_RULES:

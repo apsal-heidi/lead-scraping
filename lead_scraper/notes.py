@@ -1,8 +1,11 @@
 """Call notes (Gesprächsnotizen), PLAN 2.5.
 
 Built by code from fixed German phrases per point type, filled with the lead's values. Only
-`found`, direct, current evidence (never indirect, historical or rejected facts). At most 5
-points; the "Fragen" line from the research gaps is the last one and counts within the 5.
+`found`, direct, current evidence (never indirect or rejected facts). At most 5 points; the "Fragen"
+line from the research gaps is the last one and counts within the 5.
+
+Historical facts (page older than 5 years) of the metering and billing KPIs appear only when the KPI
+has no current fact, marked "Historisch (source), bitte prüfen" so sales verifies them on the call.
 """
 from __future__ import annotations
 
@@ -43,7 +46,21 @@ PHRASES = {
     'owner_is_manager': 'Inhaber ist zugleich Verwalter ({src})',
     'type_contact': '{person} ({role}) zuständig für {type}{resp} ({src})',
     'questions': 'Fragen: {gaps}',
+    'historical': 'Historisch ({src}), bitte prüfen: {text}',
 }
+
+# Short phrases for historical facts (PLAN 2.5): past tense where the setup may have changed since.
+HIST_TEXT = {
+    (5, 'not_remote_readable'): 'Zähler wurden vor Ort abgelesen',
+    (5, 'retrofit_planned'): 'Umrüstung auf Funkzähler war geplant',
+    (5, 'remote_readable'): 'Zähler waren fernablesbar',
+    (7, 'switch_intent'): 'Wechsel des Messdienstes war angekündigt',
+    (7, 'tender'): 'Ausschreibung des Messdienstes',
+    (8, 'external_provider'): 'Abrechnung durch externen Dienstleister',
+    (8, 'mixed'): 'Abrechnung teils intern, teils extern',
+    (8, 'in_house'): 'Abrechnung in Eigenregie',
+}
+HIST_KPIS = (5, 7, 8, 6, 11)            # priority order; one point per KPI at most
 
 # Review themes (KPI 9) are labels from a fixed list; unknown labels are dropped, never echoed.
 THEME_DE = {'late_bill': 'verspätete Heizkostenabrechnung', 'estimated_reading': 'geschätzte Ablesung',
@@ -62,6 +79,27 @@ def _best(facts, order):
             if want(f):
                 return f
     return None
+
+
+def _hist_text(kpi: int, v: dict) -> str:
+    if kpi == 5:
+        return HIST_TEXT.get((5, v.get('setup')), '')
+    if kpi == 7:
+        if v.get('signal') == 'end_date' and v.get('date'):
+            prov = norm(v.get('provider'))
+            return f'Messdienstvertrag{" mit " + prov if prov else ""} bis {fmt_month(v.get("date"))}'
+        return HIST_TEXT.get((7, v.get('signal')), '')
+    if kpi == 8:
+        prov = norm(v.get('provider'))
+        if v.get('billing') == 'external_provider' and prov:
+            return f'Abrechnung durch {prov}'
+        return HIST_TEXT.get((8, v.get('billing')), '')
+    if kpi == 6:
+        prov = norm(v.get('provider'))
+        return f'Messdienst: {prov}' if prov and not is_in_house(prov) else ('Messdienst in Eigenregie' if prov else '')
+    if kpi == 11:
+        return f'Verwaltungssoftware: {v["erp"]}' if v.get('erp') else ''
+    return ''
 
 
 def build_notes(an: dict) -> str:
@@ -167,6 +205,16 @@ def build_notes(an: dict) -> str:
                              role='Inhaber/GF, zugleich Verwalter' if c.get('same_as_owner')
                              else ROLE_LABEL.get(c.get('role') or '', 'Mitarbeiter'),
                              type=TYPE_LABEL[t], resp=f': {resp}' if resp else '', src=source_label(c))))
+
+    # Historical facts (older than 5 years) for KPIs without a current point; sales verifies them.
+    for k, prio in zip(HIST_KPIS, (1.5, 2.5, 3.5, 4.5, 4.5)):
+        if valid.get(k):
+            continue
+        hist = [f for f in an['by_kpi'].get(k, []) if f.get('historical') and f['status'] in ('found', 'not_published')]
+        f = max(hist, key=fact_date, default=None)
+        text = _hist_text(k, f['v']) if f else ''
+        if text:
+            points.append((prio, _p('historical', src=source_label(f), text=text)))
 
     room = MAX_POINTS - (1 if an['gaps'] else 0)
     points.sort(key=lambda p: p[0])                      # stable: keeps the order built above

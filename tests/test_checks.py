@@ -1,7 +1,7 @@
 """Offline tests for lead_scraper.checks (quote location, slicing and the PLAN section 6 rules)."""
 from datetime import date
 
-from lead_scraper.checks import (Ctx, Page, check_contact, check_fact, check_output, dates_in, locate,
+from lead_scraper.checks import (Ctx, Page, canon_erp, check_contact, check_fact, check_output, dates_in, locate,
                                  numbers_in, slice_unit, unit_words)
 
 TODAY = date(2026, 12, 2)
@@ -160,11 +160,11 @@ def test_billing_and_same_quote_provider_note():
 
 
 def test_old_page_is_historical_not_published():
-    c = ctx(page(page_date='2023-05-01', b1='Der Ableser kommt am 12.03.2023, bitte ermöglichen Sie den Zutritt.'))
-    r = check_fact(fact(5, 'p1:b1', 'Der Ableser kommt am 12.03.2023', setup='not_remote_readable'), c)
+    c = ctx(page(page_date='2020-05-01', b1='Der Ableser kommt am 12.03.2020, bitte ermöglichen Sie den Zutritt.'))
+    r = check_fact(fact(5, 'p1:b1', 'Der Ableser kommt am 12.03.2020', setup='not_remote_readable'), c)
     assert r['status'] == 'not_published' and r['historical'] == 1 and r['value']['setup'] == 'not_remote_readable'
-    c2 = ctx(page(page_date='2026-03-01', b1='Der Ableser kommt am 12.03.2026, bitte ermöglichen Sie den Zutritt.'))
-    r = check_fact(fact(5, 'p1:b1', 'Der Ableser kommt am 12.03.2026', setup='not_remote_readable'), c2)
+    c2 = ctx(page(page_date='2023-03-01', b1='Der Ableser kommt am 12.03.2023, bitte ermöglichen Sie den Zutritt.'))
+    r = check_fact(fact(5, 'p1:b1', 'Der Ableser kommt am 12.03.2023', setup='not_remote_readable'), c2)   # 3.7 years: current
     assert r['status'] == 'found' and r['historical'] == 0
 
 
@@ -436,3 +436,8 @@ def test_fuzzy_accepts_small_inflection_but_not_wrong_numbers():
     s, e, m = locate(block, 'rund 2.200 Wohneinheiten mit lokal erzeugtem Strom versorgt')
     assert m == 'fuzzy' and '2.200 Wohneinheiten' in block[s:e]
     assert locate(block, 'rund 3.200 Wohneinheiten mit lokal erzeugtem Strom versorgt') is None
+
+
+def test_erp_impower_and_alco_known():
+    assert canon_erp('Impower') == 'Impower' and canon_erp('ALCO') == 'Alco'
+    assert canon_erp('casavi') is None                      # tenant portal, not an ERP

@@ -70,7 +70,19 @@ def test_no_indirect_historical_rejected_facts(fx):
     fx.provider('Techem', status='found_indirect')
     fx.assoc('VDIV', status='not_published')
     text = notes.call_notes(fx.db, 'L1', TODAY)
-    assert lines(text) == ['• Fragen: Vertragsende, Abrechnung, Objektbetreuer']
+    # historical (older than 5 years): shown for verification, the KPI stays a question
+    assert lines(text) == ['• Historisch (Website), bitte prüfen: Wechsel des Messdienstes war angekündigt',
+                           '• Fragen: Vertragsende, Abrechnung, Objektbetreuer']
+
+
+def test_historical_shown_only_without_current_fact(fx):
+    fx.meter('not_remote_readable', historical=1, status='not_published', evidence_date='2019-03-01')
+    fx.billing('external_provider', 'Techem', historical=1, status='not_published', evidence_date='2018-05-01')
+    fx.billing('in_house', quote='Heizkostenabrechnung erstellen wir selbst')
+    ls = lines(notes.call_notes(fx.db, 'L1', TODAY))
+    assert '• Historisch (Website, 03/2019), bitte prüfen: Zähler wurden vor Ort abgelesen' in ls
+    assert not any('Techem' in l for l in ls)               # billing has a current fact: no historical point
+    assert fx.an()['fit'] == 10                             # historical meter fact never scores
 
 
 def test_empty_when_nothing(fx):

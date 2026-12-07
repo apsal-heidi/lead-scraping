@@ -23,7 +23,7 @@ from .core import (BILLING, CONTRACT_SIGNAL, METER_SETUP, PHONE_TYPE, QUALIFIER,
 
 MAX_WORDS = 50
 FUZZY_MIN = 0.85            # quote words found in a window of the block (numbers always exact); stored quote is cut from the page
-HISTORICAL_DAYS = 730
+HISTORICAL_DAYS = 1826          # 5 years (decided 7 Dec 2026; was 2): contracts and setups last longer
 
 # ------------------------------------------------------------------ normalisation + location
 _CHARMAP = {'„': '"', '“': '"', '”': '"', '‟': '"', '«': '"', '»': '"', '‚': "'", '‘': "'",
@@ -334,6 +334,7 @@ ERP_SYSTEMS = {  # alias regex -> canonical name (property-management software, 
     r'\bsap\b': 'SAP', r'\bkarthago\b': 'Karthago', r'immoware\s*24|\bimmoware\b': 'Immoware24',
     r'hausperfekt': 'Hausperfekt', r'\bobjego\b': 'objego', r'\bwincasa\b': 'WinCASA',
     r'\bfairwalter\b': 'Fairwalter', r'\bgeswo\b|aareon ges\b|\bges[- ]system': 'GES',
+    r'\bimpower\b': 'Impower', r'\balco\b': 'Alco',
     r'\bhaufe\b': 'Haufe', r'\baareon\b': 'Aareon',
 }
 ERP_CONTEXT = r'software|erp|programm|system|kenntnis|erfahrung|arbeiten mit|umgang mit|anwender|datenbank|verwaltungsprogramm|einsatz'
@@ -728,8 +729,9 @@ def check_fact(item: dict, ctx: Ctx) -> dict:
 
     out['value'] = value
     if is_historical(ctx, a.page):
-        out.update(status='not_published', historical=1,
-                   reason=f'page older than 2 years ({a.page.page_date})')
+        out.update(status='not_published', historical=1,                # status before kept in the reason, so a
+                   reason=f'page older than 5 years ({a.page.page_date}); '  # later threshold change can restore it
+                          f'status before: {status}' + (f' ({note})' if note else ''))
         return out
     out.update(status=status, reason=note)
     if a.method == 'fuzzy':
@@ -783,7 +785,7 @@ def check_contact(item: dict, ctx: Ctx) -> dict:
         return out
     if is_historical(ctx, a.page):
         out['historical'] = 1
-        out['notes'].append(f'page older than 2 years ({a.page.page_date})')
+        out['notes'].append(f'page older than 5 years ({a.page.page_date})')
 
     context = [q, a.block, *reversed(a.page.prev_blocks(a.block_id))]   # nearest first
     rt = item.get('role_text')
