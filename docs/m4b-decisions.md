@@ -33,3 +33,9 @@ decisions later. Each entry: decision, why, how to undo.
     Deep on 100 (multi-city cap 20) instead of 250. Purpose of the run: check that the extras
     (KPIs 12–16, brokers, guessed e-mail) are fetched properly. Deep can be topped up to 250 later
     (sample_m4b is idempotent: rerun with --size 250 keeps the 100).
+12. **User decision: guessed e-mail only with at least 2 agreeing staff addresses** on the domain;
+    a single example is no pattern. Shared role addresses (info@, kontakt@) don't count as a contact's
+    own address, so such a contact can still get a guess.
+13. **Sheet:** one Google Sheet with tabs Sales (best first, one row per company: 97 of the 100, because
+    3 sample leads share a company with another), Contacts, Evidence, Full (100 Deep). The full view of
+    every lead of the 4 cities stays local (data/exports/full-m4b.csv, 2 MB).
