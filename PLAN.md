@@ -52,9 +52,11 @@ Work runs in two stages, in this order:
 | Model provider | **OpenAI API** for web search and fact extraction. Key file `openai.key` in the repo root (git-ignored). |
 | Priority | Higher-quality leads with a higher chance of conversion over number of leads or KPI coverage. Nothing dropped for quality: sales filters by scores. |
 | Conversion | **Demo booked** |
-| Exclusions | One list, used everywhere (4.3): brokers (Makler only), metering competitors, cleaning firms, commercial-only managers, closed businesses, and businesses that are not property managers at all (e.g. a fashion showroom filed under real estate). Managers with both apartments and commercial property are kept. Caretakers are kept and flagged, decided case by case. |
+| Exclusions | One list, used everywhere (4.3): metering competitors, cleaning firms, commercial-only managers, closed businesses, and businesses that are not property managers at all (e.g. a fashion showroom filed under real estate). Managers with both apartments and commercial property are kept. Caretakers are kept and flagged, decided case by case. |
 | Research order | Collect and filter first, then research. The Deep pass runs on **every** non-excluded lead, in wave order, not Fit order. The budget is a safety stop only. |
 | Scores | Fit and Access (2.4). Fit order: meters read in person > contract end > billing method > rest. Tender = weakest contract-end signal (2 points). Billing: external 15 > mixed 12 > in-house 10; ERP named +5 (KPI 8b, 3 Dec 2026). Contract "hot" window: 12 months. Association scores once (VDIV 5, other 2); all memberships shown. Fit capped at 100. Tier A needs meters read in person or a contract signal. Access targets the **building manager** for every type, one best contact per type, no size dependence. |
+| Brokers (7 Dec 2026) | No longer excluded. Kept, flagged, checked for an own management arm or a sister management firm, and always tier C (2.4). A sister management firm is its own lead, scored normally; both rows show the relation. |
+| KPIs added (7 Dec 2026) | Digitalisation affinity (12), cities active (13), ownership (14), legal history (15). Flags, fields and call notes only: **0 Fit points**. A lead owned by a **VC- or private-equity-funded acquirer** (Buena, Theo, Erste Hausverwaltung/Odevo, COTINGA, …) is always tier C: these owners usually buy metering by tender, which Heidi doesn't want. Research for these KPIs is not limited to the company's own site: news, trade media and business pages count, always cited (2.2). |
 | Call notes | Per lead, in German: only valid, lead-specific points worth knowing before a call, built from evidence. No scripted sentences, no generic points, no fixed order (2.5). |
 
 ---
@@ -79,6 +81,11 @@ Work runs in two stages, in this order:
 | 8b | **ERP** (under billing method) | Property-management software the company works with; the meter data and bill go into it | canonical name from a fixed list (Domus, Haufe PowerHaus, Haufe axera, iX-Haus, Wodis, RELion, SAP, Karthago, Immoware24, Hausperfekt, objego, WinCASA, Fairwalter, GES); others not stored. Rejected when the word is part of the company name; SAP/Haufe/Aareon/Domus need software wording next to them; a list of systems ("z. B. Domus oder Karthago") is indirect. Stored as KPI 11 in the database. | Job ads ("Kenntnisse in Domus"), privacy notice processor lists, partner pages | new |
 | 9 | **Tenant concerns** | Metering complaints tenants post online | count of metering-related reviews / reviews read, themes (late bill, estimated reading, back payment, missed appointment), latest date, quote **without reviewer name** | Google reviews, **sales-test leads only** (5.1 step 8) | new, not collected in Berlin |
 | 10 | **Association** | Membership in a trade or housing association | multi: `VDIV` (+ state branch), `BVI`, `BBU` (Berlin-Brandenburg), other GdW regional associations (VNW, VdW Bayern, VdW Rheinland Westfalen, vbw, …), `Haus & Grund`, `IVD`, other. All memberships are shown. | Association member directories, "Mitglied im …" text and logos on the website | 20% VDIV in Berlin |
+| 12 | **Digitalisation affinity** (added 7 Dec 2026) | Signs the firm is open to digital tools: a named portal or app (casavi, facilioo, Mieter-App, Eigentümerportal), digital invoice processing, online owners' meetings, software named in job ads; marketing wording ("Innovation", "digitale Verwaltung") also counts | flag `digital`, evidence per mention, kind (`tool` / `process` / `wording`) | Own website, trade media, news, software vendors' customer stories, job ads | Hamburg: digital or innovation wording on 140 of 412 crawled leads |
+| 13 | **Cities active** (added 7 Dec 2026) | Cities where the firm has an office or manages buildings | count + list of cities, each with evidence | Standorte/Niederlassungen pages, Impressum branches, Overture places with the same domain (Germany-wide), directory branch entries, news on new offices, the same firm found in other city waves | new |
+| 14 | **Ownership** (added 7 Dec 2026) | Parent company or owner; above all, whether a **VC- or private-equity-funded acquirer** owns the firm | `independent` / `group` (parent named) / `vc_pe_owned` (acquirer named, date) | Impressum ("Ein Unternehmen der …", Gesellschafter), acquirer websites (case pages, subsidiary lists), press releases, law-firm deal notices, trade media, Handelsregister shareholder list (4.2) | Hamburg: parent or group wording on 44 leads, Gesellschafter named on 23 |
+| 15 | **Legal history** (added 7 Dec 2026) | Events worth knowing before a call, last 5 years: takeover or merger, change of shareholders, new managing director, renaming, change of seat | list of events, each with date and evidence | News, press releases, Handelsregister announcements (A/B leads only, 4.2) | new |
+| B | **Broker relation** (flag, added 7 Dec 2026) | For brokers (Makler): does the firm manage property itself, or does it have a sister management firm? | `broker_pm_arm` / `broker_sister_pm` (linked lead + details) / `broker_only` | Own website, Impressum, same owner, phone or domain as another lead, one web search | Hamburg: 145 leads excluded as brokers before 7 Dec 2026 |
 
 ### 2.2 Rules that apply to every KPI
 
@@ -101,6 +108,22 @@ never published, and the sheet must keep that visible so sales asks on the call.
 - "Same quote" (e.g. a phone and the person's name) means the same sentence, list item or table
   row.
 - Search snippets are never evidence; the original page is fetched and checked.
+
+**Third-party sources** (news, trade media, business directories, acquirer and vendor sites, the
+Handelsregister; added 7 Dec 2026). They are welcome for every KPI, and the citation is part of
+the fact:
+
+- Each fact stores the URL, publisher, publication date, quote and source type (`own_site`,
+  `news`, `trade_media`, `register`, `directory`, `acquirer_site`, `vendor_site`).
+- The sheet and the call notes show the source inline, e.g. "gehört zu Buena seit 02/2026
+  (Quelle: KPMG Law, 03/2026, Link)".
+- Wrong-company check: the company name must appear on the page, together with the city, the
+  address or the register number. A namesake counts as a stop-rule error (section 7). Name
+  matches are exact: "Wohnungsunternehmen Theo Urbach" is not the acquirer Theo.
+- Age: news older than 2 years is `historical` (as above). Ownership and register events keep
+  their date and stay current until a newer event replaces them.
+- Conflicts: when the own site and a third-party page disagree, both are shown and neither scores
+  or sets a flag until checked.
 
 **Scores use `found` values only.** One quote can score in only one KPI. If the same quote gives
 both a provider name and external billing ("Abrechnung durch ista"), billing scores and the
@@ -167,17 +190,24 @@ Notes on Fit:
   - With several company-scope numbers, the most recent one is used.
 - Meters read in person are urgent: meters must be remote-readable from 1 Jan 2027, a month after
   this plan.
+- **No points for KPIs 12–15 or the broker flag** (decided 7 Dec 2026). They appear as fields,
+  flags and call notes. Cities active is not used as a size proxy either.
 - **Segment (2) is a gate, not points.** A lead needs a `found` residential segment (WEG, rental,
   own stock) to reach tier A or B. In the case study, "manages apartments +25" went to almost
   every lead and separated nothing.
 
 **Tiers (rule-based):**
 
+**Forced tier C** (7 Dec 2026): brokers (flag B, whatever the relation) and leads owned by a VC- or
+private-equity-funded acquirer (KPI 14 `vc_pe_owned`) are always tier C, even with meter or
+contract signals. Fit is still computed for sorting. A broker's sister management firm is its own
+lead and is tiered normally.
+
 | Tier | Rule |
 |---|---|
-| **A** | Segment found **and** either meters read in person (`not_remote_readable`) **or** a contract signal (ends in under 12 months, or `switch_intent`) |
-| **B** | Segment found, Fit ≥ 15, not A |
-| **C** | Everything else, including segment not found |
+| **A** | Not forced C, segment found **and** either meters read in person (`not_remote_readable`) **or** a contract signal (ends in under 12 months, or `switch_intent`) |
+| **B** | Not forced C, segment found, Fit ≥ 15, not A |
+| **C** | Everything else, including segment not found, brokers and VC/PE-owned leads |
 
 Expect a small A tier: in Berlin only ~2% had a meter-reading signal and under 1% a contract
 signal. Most leads sit in B or C until sales fills the gaps on calls.
@@ -260,6 +290,7 @@ German.
   historical or rejected facts.
 - **Short:** at most 5 points. Order doesn't matter. If more than 5 apply, the higher-priority KPIs
   (2.4) win.
+- **Third-party points name their source** (publisher and date), see 2.2.
 - **No evidence, no points.** A lead with no valid points gets only the "Fragen" line, or stays
   empty.
 - **Built by code** from fixed German phrases per point type, filled with the lead's values. No
@@ -278,6 +309,12 @@ German.
 | ERP | KPI 8b | "Verwaltungssoftware: Domus (Stellenanzeige, 10/2026)" |
 | Portfolio size | KPI 1 | "ca. 2.400 Wohnungen (Über uns): Key Account" |
 | VDIV member | KPI 10 | "VDIV-Mitglied: Heidi ist Kooperationspartner" |
+| Digitalisation | KPI 12 | "Digitalisierung der Rechnungsverarbeitung (News auf der Website, 09/2026)" / "Eigentümerportal casavi" |
+| Cities active | KPI 13 | "Aktiv in 4 Städten: Hamburg, Kiel, Lübeck, Bremen" |
+| Parent group | KPI 14 `group` | "Teil der Bruhn-Gruppe (Impressum)" |
+| VC/PE owner | KPI 14 `vc_pe_owned` | "Gehört zu Buena seit 02/2026 (Quelle: KPMG Law, 03/2026): Ausschreibung wahrscheinlich" |
+| Legal event | KPI 15 | "Neuer Geschäftsführer seit 03/2026 (Handelsregister)" / "Umfirmierung 2025 (Quelle: Immobilien Zeitung)" |
+| Broker relation | flag B | On the broker: "Makler; Schwesterfirma X Hausverwaltung GmbH (Lead, Impressum)". On the sister firm: "Schwesterfirma des Maklers Y (Impressum)" |
 | Contact specifics | KPI 4 | "Frau X betreut die WEGs in Altona/Ottensen" / "Inhaber ist zugleich Verwalter" (only when it adds to the contact columns) |
 | Fragen (open questions) | research gaps (2.2) | "Fragen: Ablesung, Vertragsende" |
 
@@ -305,7 +342,7 @@ Not carried over, because they are not in the sheet or were assumptions:
 |---|---|---|
 | Generated sales opener | Rebuilt as Call notes (2.5) | Sales wants evidence-based points before a call, not scripted sentences. |
 | Heating type (central/individual) | Moved (8.3) | Not in the sheet. It affects the 2027 obligation, so it is a likely first addition. |
-| Property-management software (Domus, Karthago, casavi, …) | Moved (8.4) | Useful for integration pitches but not in the sheet. Found for 11% of Berlin companies. |
+| Property-management software (Domus, Karthago, casavi, …) | Back as KPI 8b ERP (3 Dec 2026); portals like casavi count for digitalisation (KPI 12) | Found for 11% of Berlin companies. |
 | Hiring signal (LinkedIn job ads) | Moved (8.5) | Not in the sheet. Job ad **text** is still read as a source for KPIs 1, 4, 5 and 8. |
 | LinkedIn contact search | Moved (8.6), partly back as step 7c | Most expensive step in Berlin ($0.05/lead, 60% of model spend) when used to find contacts. Now only profile links for senior contacts already found on the website, for up to 3 senior people per lead in the deep pass (5.1 step 7c). Phones never come from LinkedIn. |
 | Dedicated tender search | Moved (8.9) | Low priority. Tenders found by chance still score 2 (2.4). |
@@ -351,8 +388,8 @@ Berlin test (release 2026-11-18, against case-study data, matching on domain, ph
 **Overture category filter:** `property_management`, `housing_cooperative`, `real_estate_agent`,
 `real_estate_service`, `home_developer`, or a name matching management terms (Hausverwaltung,
 Immobilienverwaltung, WEG-Verwaltung, Mietverwaltung, Wohnungsbau, Genossenschaft, …). Category
-can't separate brokers from managers. Brokers are removed by name keywords in 4.3 where the name
-is clear, and otherwise by the website check in the Qualify pass (5.1 step 5).
+can't separate brokers from managers. Brokers are flagged, not removed (7 Dec 2026): by name keywords in
+4.3 and 4.4, and by the website check in the Qualify pass (5.1 step 5).
 
 **Licence:** check the Overture places licence and attribution terms before the pilot (open
 question 8). I believe it is CDLA-Permissive-2.0; one catalog lists ODbL.
@@ -367,6 +404,9 @@ question 8). I believe it is CDLA-Permissive-2.0; one catalog lists ODbL.
 | GdW regional associations (BBU, VNW, VdW Bayern, VdW Rheinland Westfalen, vbw, VdWg, …) and wohnungsbaugenossenschaften.de | Housing companies and cooperatives; Association = that branch | Free. Markup differs per site, so build one small parser each, only where member lists are public. |
 | Municipal housing company lists per city | Large housing companies | Free. Verify every hard-coded entry against its website, unlike the Berlin list typed from memory. |
 | IVD | — | **Skip:** robots.txt disallows automated access. |
+| **Handelsregister** (handelsregister.de, added 7 Dec 2026) | Shareholder list (Gesellschafterliste), register announcements: KPIs 14 and 15 | Free, no official API. Usage rules as quoted by secondary sources (the portal's own rules page could not be reached, open question 9): **at most 60 searches or retrievals per hour**, no systematic retrieval to build full or partial copies of the register. So: only A/B leads and leads with an ownership hint, at most 50 lookups per hour, one company at a time, only the cited facts are stored, never the extracts. |
+| **VC/PE acquirer list** (`checks.ACQUIRERS`, added 7 Dec 2026) | Acquirer names, known subsidiaries and acquired firms: KPI 14 | Each entry has a source URL (mistake 17). Start: Buena (buena.com/en/succession; Krasemann, Verwaltung Runkel), Theo/hallo theo, Erste Hausverwaltung (majority owned by Odevo since 12/2024), COTINGA Group (subsidiaries Friesecke, Heye, Janus REO, Renkes, Stennmanns, PASS, Frohling). Acquirer sites are crawled monthly and the firms they name are matched to leads by exact name and city. |
+| Overture places, Germany-wide domain match | Other offices of the same firm: KPI 13 | Free; uses the Germany extract planned for the waves. |
 | Gelbe Seiten, Das Örtliche, 11880 | Listings | **Single-company lookups only** (leads without a website, 5.1 step 1). Copying large parts of a database is restricted under German database law (§87b UrhG), and Gelbe Seiten blocks its search pages in robots.txt. |
 | Google Places Text Search | — | **Not used for discovery.** Used only for reviews of the sales-test leads (5.1 step 8). |
 
@@ -379,7 +419,6 @@ honest User-Agent.
    on shared platform hosts (facebook, jimdo, immoscout, …). Group vs subsidiary duplicates
    go to a review list instead of being merged automatically.
 2. **Exclude non-targets** (they are not customers at all; this is not a quality filter). The list:
-   - brokers (Makler only)
    - metering competitors (ista, Techem, Brunata, Minol, Kalo, and other Messdienst firms)
    - cleaning firms
    - commercial-only managers
@@ -391,6 +430,9 @@ honest User-Agent.
    check of 50 random kept and 50 random excluded rows per wave. Non-targets the name can't reveal
    (e.g. "XY Immobilien" that only sells, or only manages offices) are caught by the website
    check in the Qualify pass (5.1 step 5).
+
+   **Brokers (Makler) are kept** (7 Dec 2026), flagged `broker`, and always tier C (2.4). The
+   Qualify pass checks for an own management arm or a sister management firm (5.1 step 6b).
 
    **Caretaker firms (Hausmeisterservice) are kept, flagged `caretaker_check`.** Some also manage
    buildings, or coordinate meter-reading access. The Qualify pass records which, and sales or the
@@ -404,8 +446,8 @@ honest User-Agent.
 
 Leads whose name has no management term go to a cheap model call (50 names per call: name,
 Overture category, website domain). Labels: `property_manager` / `broker` / `not_property_manager`
-/ `unclear`. Only `broker` and `not_property_manager` exclude, and only when the name itself shows it; code checks
-that:
+/ `unclear`. Only `not_property_manager` excludes, and `broker` sets the broker flag (7 Dec 2026); both only when the name
+itself shows it. Code checks that:
 - `broker` needs sales wording in the name (Makler, Vermittlung, Verkauf, a brokerage brand).
 - `not_property_manager` needs the model to point to the business word in the name (Glaserei,
   Boutique, Kanzlei, ...). Real-estate, developer, holding and generic words never count, and a
@@ -478,13 +520,21 @@ scores, and sales decides whom to filter.
    - A personal number must differ from the office main line and appear in the same quote as the
      person's name.
    - The known traps (section 6) are coded as rules.
-5. **Non-target website check:** if the extracted services show broker-only (sales and letting,
-   no management), commercial-only, cleaning-only, metering services, or no property management at
+5. **Non-target website check:** if the extracted services show commercial-only, cleaning-only, metering services, or no property management at
    all (another business; only when no residential segment or building manager was found), the lead moves to the
    Excluded tab with the quote as the reason. Caretaker firms get their `caretaker_check` role
    recorded (also manages buildings / coordinates meter access / neither).
 6. **Association:** from directory hits in Stage 1, plus "Mitglied im …" text or logo alt text on
    the crawled pages.
+6b. **Broker relation** (flag B; 7 Dec 2026; for leads flagged `broker` by name or by broker-only
+   services): own management arm from the extracted services (`broker_pm_arm`); sister management
+   firm from the Impressum or footer, or another lead with the same owner or managing director,
+   phone, address or domain (`broker_sister_pm`, linked both ways, with the sister firm's name,
+   website, city and evidence). Otherwise `broker_only`. A sister firm not yet in the database is
+   added as a lead (source `broker_sister`).
+6c. **Code-only signals from the crawled pages** (no model call): digitalisation wording and tools
+   (KPI 12), parent or owner wording in the Impressum (KPI 14, matched against the acquirer list,
+   4.2), branch addresses (KPI 13).
 
 **Deep pass**
 
@@ -495,7 +545,8 @@ scores, and sales decides whom to filter.
      `/sitemap_index.xml`, `/wp-sitemap.xml`). Code scores each URL by its path and link text:
      meter/billing words (Ablesung, Heizkosten, Betriebskosten, Zähler, Verbrauch, UVI) > job ads
      (Karriere, Stellenangebote; billing or building-management jobs higher) > tenant/member
-     magazines, reports and flyers (PDF) > portfolio and reference pages > news. Pages dated older
+     magazines, reports and flyers (PDF) > portfolio and reference pages > news > Standorte /
+     Niederlassungen pages (KPI 13). Pages dated older
      than 2 years, application forms, internships/apprenticeships, Exposés, sample documents and
      pagination are skipped. Job and news listings are followed one level to matching detail pages.
      At most 8 pages per lead (per kind: job 3, PDF 3, tenant 4, portfolio 2, news 2). Steps 3–4
@@ -520,6 +571,15 @@ scores, and sales decides whom to filter.
        found", so it is not searched again).
      - Phones and e-mails never come from LinkedIn. The `linkedin` step backfills older leads.
      - Hamburg test (33 leads): 21 senior people searched, 5 profiles found.
+   - **7d. Context search** (7 Dec 2026): KPIs 12–15 and the broker relation, beyond the own site.
+     - One extra search round per lead, e.g. `"<name>" <city> Übernahme OR Digitalisierung OR
+       Standorte OR Geschäftsführer`, and for brokers `"<name>" Hausverwaltung <city>`. About 2–3
+       Serper queries (≈ $0.003) or 1 OpenAI call (≈ $0.01) per lead.
+     - Found pages are fetched and checked like any other (2.2, third-party rules).
+     - **Acquirer reverse match:** monthly crawl of the acquirer sites (4.2); named firms are
+       matched to leads by exact name and city.
+     - **Handelsregister** (4.2 limits): shareholder list and announcements for A/B leads and leads
+       with an ownership hint. Built last, after the usage rules are confirmed (open question 9).
 8. **Tenant reviews (KPI 9, +5 Fit; decided 3 Dec 2026):** after the deep pass and **before
    scoring**, for every researched lead that can reach tier A/B (a segment was found).
    - One Google Places Text Search per lead ("name, street, city"), with a field mask of only
@@ -563,9 +623,9 @@ scores, and sales decides whom to filter.
 
 | Tab | Content |
 |---|---|
-| **Leads** | **All non-excluded leads**, with filters, so sales selects by Tier, Fit, Access and flags. One row per lead, sorted Tier → Fit → Access → Portfolio size. Columns: Tier, Fit, Fit breakdown ("meters read in person +35; VDIV +5"), Access (highest across types), best contact + Access label per type (WEG, rental, own stock), Building manager found, Call notes, Research gaps, Research status, Checked, `caretaker_check` flag, base fields, then for each KPI: value, status (2.2), evidence link. KPI 3 and 4 cells show the overall best contact. |
+| **Leads** | **All non-excluded leads**, with filters, so sales selects by Tier, Fit, Access and flags. One row per lead, sorted Tier → Fit → Access → Portfolio size. Columns: Tier, Fit, Fit breakdown ("meters read in person +35; VDIV +5"), Access (highest across types), best contact + Access label per type (WEG, rental, own stock), Building manager found, Call notes, Research gaps, Research status, Checked, `caretaker_check` flag, Broker relation (flag + sister firm or broker: name, website, city, link), Digital flag, Cities active (count + list), Owner (independent / group / VC-PE owner, with source), Legal history (latest events, with source), base fields, then for each KPI: value, status (2.2), evidence link. KPI 3 and 4 cells show the overall best contact. |
 | **Contacts** | One row per named contact: lead ID, management type (or "all"), role, role text, responsibility (buildings, addresses, districts), personal number, Access, LinkedIn (senior contacts, step 7c), evidence link |
-| **Evidence** | One row per fact: lead ID, KPI, value, status, quote, URL, date read, historical flag |
+| **Evidence** | One row per fact: lead ID, KPI, value, status, quote, URL, source type, publisher, publication date, date read, historical flag |
 | **Excluded** | Non-targets (the 4.3 list) with the reason and, when found by the website check, the quote |
 | **Sources & runs** | Per wave and batch: candidates, excluded, leads per tier, Deep passes run, precision of checked facts, demos booked per tier, cost per lead and per booked demo |
 | **Sales feedback** | Per called lead: right person reached (y/n), lead fit as described (y/n), demo booked (y/n), which call-notes point opened the conversation, wrong facts noted. Feeds calibration (2.4) and the stop rule (section 7). |
@@ -657,7 +717,7 @@ OpenAI costs are reviewed after the pilot (M4).
 2. **Call-notes refinement:** drop point types that never open a conversation and add ones sales
    asks for, based on the Sales feedback tab and later CRM outcomes.
 3. **Heating type** (central vs individual; individual heating changes the 2027 obligation).
-4. **Property-management software** (integration pitch).
+4. ~~Property-management software~~: done as KPI 8b ERP (3 Dec 2026).
 5. **Hiring signal** from public job ads (growing or stretched team).
 6. **LinkedIn contact search** for roles, if KPI 4 coverage is low after the pilot. (Profile links
    for senior contacts already found run as 5.1 step 7c.)
@@ -702,3 +762,5 @@ uses, a check for the call-notes point types (2.5).
 | 6 | Who hand-labels the benchmark cohort (M1), checks fact samples and checks A leads? | apsal-heidi: ~2 h per fact sample, ~2 min per A lead |
 | 7 | Who on the sales team calls the M3b pilot leads, and when? | To agree before M3 ends |
 | 8 | Overture places licence and attribution terms (CDLA-Permissive-2.0 or ODbL?) | Check before M2; record the answer in 4.2 |
+| 9 | Handelsregister usage rules: the portal's rules page could not be reached (7 Dec 2026); limits known only from secondary sources | Use the stricter reading (≤ 50 lookups per hour, A/B leads and ownership hints only, no extracts stored). Build the step last; confirm the rules with the portal support first. |
+| 10 | VC/PE acquirer list: who keeps it current? | apsal-heidi plus sales add names; each entry needs a source URL. Reviewed per wave. |
