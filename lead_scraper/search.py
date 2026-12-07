@@ -26,14 +26,16 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from . import core
 
 SEARCH_CACHE = core.CACHE / 'search'
-# 'openai' = Responses API web_search (default); 'serper' = model-written queries on Google via Serper
-BACKEND = os.environ.get('LS_SEARCH_BACKEND', 'openai')
 REASONING_EFFORT = 'low'          # web_search does not run with 'minimal'
 MAX_OUTPUT_TOKENS = 6000          # includes reasoning tokens
 CONTEXT_SIZE = 'low'
 # One responses.create may run several web searches (each billed as a tool call). Cap them.
 # Not part of the cache key: changing it does not re-spend on cached queries.
+# Measured 7 Dec 2026: gpt-5.4-mini runs one search more than the cap (cap 1 -> 2, 2 -> 3, 3 -> 4);
+# gpt-6-luna keeps to it. Per-step caps override the default (LS_CAP_<STEP>, e.g. LS_CAP_GAP=2).
 MAX_TOOL_CALLS = 3
+STEP_CAPS = {step: int(os.environ.get(f'LS_CAP_{step.split(".")[-1].upper()}', cap))
+             for step, cap in {'search.gap': 3, 'search.find_website': 3, 'search.linkedin': 3}.items()}
 
 # Directory hosts that list a company but are not its own site (single-company lookups only, 4.2).
 DIRECTORY_HOSTS = ('gelbeseiten.de', '11880.com', 'dasoertliche.de', 'dastelefonbuch.de',
@@ -202,16 +204,10 @@ def cache_path(model: str, prompt: str, fmt: dict, city: str | None) -> Path:
 
 
 def run_search(db, step: str, lead_id: str | None, prompt: str, fmt: dict, *, city: str | None = None,
-               client=None, refresh: bool = False, model: str | None = None, meta: dict | None = None) -> dict:
+               client=None, refresh: bool = False, model: str | None = None) -> dict:
     """One web-search call (or its cached result). Returns the cache record:
     {query, model, step, lead_id, at, cached, items, citations, sources, opened, queries,
-     web_search_calls, usage}. `items` is the model's structured list.
-    With BACKEND == 'serper' the same record comes from serper.run_search_serper; `meta` (structured
-    task details for its template queries) is ignored by the OpenAI backend."""
-    if BACKEND == 'serper':
-        from .serper import run_search_serper
-        return run_search_serper(db, step, lead_id, prompt, fmt, city=city, client=client, refresh=refresh,
-                                 meta=meta)
+     web_search_calls, usage}. `items` is the model's structured list."""
     model = model or core.SEARCH_MODEL
     tool = _tool(city)
     path = cache_path(model, prompt, fmt, city)
@@ -224,7 +220,7 @@ def run_search(db, step: str, lead_id: str | None, prompt: str, fmt: dict, *, ci
         model=model, instructions=INSTRUCTIONS, input=prompt, tools=[tool],
         include=['web_search_call.action.sources'], text={'format': fmt},
         reasoning={'effort': REASONING_EFFORT}, max_output_tokens=MAX_OUTPUT_TOKENS,
-        max_tool_calls=MAX_TOOL_CALLS, store=False)
+        max_tool_calls=STEP_CAPS.get(step, MAX_TOOL_CALLS), store=False)
     usage = getattr(resp, 'usage', None) if not isinstance(resp, dict) else resp.get('usage')
     udict = _usage_dict(usage)
     p = parse_response(resp)
@@ -380,9 +376,8 @@ def gap_urls(db, lead, missing_kpis, *, max_urls: int = 6, client=None, refresh:
     missing = [k for k in dict.fromkeys(int(k) for k in missing_kpis) if k in KPI_HINTS]
     if not missing:
         return []
-    meta = {'lead': {k: lead.get(k) for k in ('name', 'website', 'city')}, 'missing': missing}
     rec = run_search(db, 'search.gap', lead.get('id'), gap_prompt(lead, missing, max_urls), GAP_FMT,
-                     city=lead.get('city'), client=client, refresh=refresh, meta=meta)
+                     city=lead.get('city'), client=client, refresh=refresh)
     seen = _seen(rec)
     have = set()
     if lead.get('id'):

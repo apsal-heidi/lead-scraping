@@ -239,12 +239,14 @@ def deep_lead(lead):
                    if r['id'] not in before]
             if new:
                 extract.extract_lead_deep(db, lead['id'], new)
-        # 7c. LinkedIn profile links for senior people (CEO/owner/Vorstand/head of department)
+        # 7c. LinkedIn: public links (own pages, search traces) for every contact, then explicit search
+        # for senior people (CEO/owner/Vorstand/head of department) still without one
+        pub = linkedin.match_public(db, lead)
         li = linkedin.run(db, [(lead, c) for c in linkedin.senior_contacts(db, lead['id'])])
         db.execute("UPDATE leads SET research_status='deep_done' WHERE id=?", (lead['id'],))
         db.commit()
         return {'id': lead['id'], 'missing': miss, 'topic_pages': len(topic['page_ids']), 'new_pages': len(new),
-                'linkedin_found': li['found']}
+                'linkedin_found': li['found'], 'linkedin_public': pub}
     except Exception as e:  # noqa: BLE001 - one lead must not stop the batch; it stays qualify_done
         return {'id': lead['id'], 'error': f'{type(e).__name__}: {e}'}
     finally:
@@ -269,11 +271,12 @@ def step_linkedin(db, batch, tiers=None, n=40):
     from lead_scraper import linkedin
     ids = _ids(db, batch)
     lead_ids = top_tier_leads(db, batch, ids, tiers, n) if tiers else (ids or [l['id'] for l in _leads(db, batch)])
-    pairs = []
+    pairs, public = [], 0
     for lid in lead_ids:
         lead = core.rows(db, 'SELECT * FROM leads WHERE id=?', (lid,))[0]
+        public += linkedin.match_public(db, lead)
         pairs += [(lead, c) for c in linkedin.senior_contacts(db, lid)]
-    return {'leads': len(lead_ids), 'senior_contacts': len(pairs), **linkedin.run(db, pairs)}
+    return {'leads': len(lead_ids), 'public_links': public, 'senior_contacts': len(pairs), **linkedin.run(db, pairs)}
 
 
 def step_score(db, batch):
@@ -378,15 +381,11 @@ def main(argv=None):
     p.add_argument('--test-leads', type=int, default=40)
     p.add_argument('--max-requests', type=int, default=60)
     p.add_argument('--dry-run', action='store_true')
-    p.add_argument('--search', choices=['openai', 'serper'], help='search backend (default: LS_SEARCH_BACKEND or openai)')
     p.add_argument('--toy', action='store_true', help='discover: small bbox to validate the code')
     p.add_argument('--full', action='store_true', help='directories: complete member lists')
     a = p.parse_args(argv)
     global SAMPLE
     SAMPLE = a.sample if a.step != 'sample' else None
-    if a.search:
-        from lead_scraper import search
-        search.BACKEND = a.search
     db = core.connect()
     if a.step == 'discover':
         r = step_discover(db, a.city or 'hamburg', a.toy)

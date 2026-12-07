@@ -559,13 +559,30 @@ scores, and sales decides whom to filter.
      One call with the OpenAI `web_search` tool, which returns URLs only (job boards, news, PDFs on
      other hosts, association directories, own-site pages 7a missed). The crawler fetches those
      pages, and steps 3–4 run on them. Snippets are never accepted.
-   - **Search method test:** OpenAI `web_search` is compared with a plain search API using fixed
-     queries written by code (e.g. `site:<domain> Ablesetermin`, `site:<domain> filetype:pdf
-     Heizkosten`, `"<name>" Stellenanzeige`) on the same 50 leads: facts found per lead and cost.
-     The better one becomes 7b.
-   - **7c. LinkedIn profiles for senior contacts** (moved into the deep pass 3 Dec 2026): up to 3
-     CEO / owner / Vorstand / head-of-department people per lead, CEO first.
-     - One web-search call per person ("name, role, company, city, LinkedIn").
+   - **Search backend: OpenAI `web_search`** (decided 7 Dec 2026, after the Serper comparison: on par
+     in quality, cheaper, but Serper credits are bought separately while OpenAI credits are already
+     available). The Serper code is removed.
+     - **Same call, more KPIs:** the context KPIs 12–15 and the broker relation are asked in this same
+       gap call, after the metering KPIs, not in a separate search step. Metering (5) stays first in
+       the prompt.
+     - **Caps per step** (`search.STEP_CAPS`, `LS_CAP_<STEP>`): gpt-5.4-mini runs one search more than
+       the cap (measured 7 Dec 2026: cap 1 → 2 searches, 2 → 3, 3 → 4); gpt-6-luna keeps to it. Each
+       search costs $0.01 plus its content tokens, so the caps are set from the 33-lead test.
+     - **Search model under test:** gpt-6-luna instead of gpt-5.4-mini for the search calls (search
+       content tokens about 7× cheaper; the $0.01 per search stays). Decided from the 33-lead test,
+       KPI 5 first, then billing.
+     - **Forced tier C leads** (brokers, VC/PE-owned, 2.4) get a lighter gap call: only the broker
+       relation, ownership and the metering KPIs, with a lower cap. No lead is skipped.
+   - **7c. LinkedIn profiles** (moved into the deep pass 3 Dec 2026; changed 7 Dec 2026):
+     - **Public links first, for every named contact, no API cost:** linkedin.com/in/ links on the
+       lead's own crawled pages (raw HTML in the fetch cache) and in the search traces already paid
+       for (gap search sources). Accepted when exactly one link carries the contact's first and last
+       name in its URL.
+     - **Explicit search only for senior people:** up to 3 CEO / owner / Vorstand /
+       head-of-department people per lead, CEO first, still without a link. Never for other staff
+       (caretakers, cleaners, technicians, assistants).
+     - One web-search call per person today; **one call per lead for all its senior people** is under
+       test (`LS_LINKEDIN_MODE=lead`).
      - LinkedIn itself is never fetched (its terms forbid automated access); only profile URLs that
        appear in the search results are used.
      - Code accepts a URL only if it is a personal profile (`linkedin.com/in/...`), it appears in the
@@ -574,10 +591,9 @@ scores, and sales decides whom to filter.
        found", so it is not searched again).
      - Phones and e-mails never come from LinkedIn. The `linkedin` step backfills older leads.
      - Hamburg test (33 leads): 21 senior people searched, 5 profiles found.
-   - **7d. Context search** (7 Dec 2026): KPIs 12–15 and the broker relation, beyond the own site.
-     - One extra search round per lead, e.g. `"<name>" <city> Übernahme OR Digitalisierung OR
-       Standorte OR Geschäftsführer`, and for brokers `"<name>" Hausverwaltung <city>`. About 2–3
-       Serper queries (≈ $0.003) or 1 OpenAI call (≈ $0.01) per lead.
+   - **7d. Context sources** (7 Dec 2026): KPIs 12–15 and the broker relation, beyond the own site.
+     - **No separate search call:** asked in the 7b gap call (above), e.g. takeover, digitalisation,
+       Standorte and managing-director news, and for brokers a sister management firm.
      - Found pages are fetched and checked like any other (2.2, third-party rules).
      - **Acquirer reverse match:** monthly crawl of the acquirer sites (4.2); named firms are
        matched to leads by exact name and city.
