@@ -27,6 +27,8 @@ GOOGLE_KEY_FILE = Path(os.environ.get('GOOGLE_PLACES_KEY_FILE', ROOT / 'google_p
 
 # Models are config values (PLAN 5.2).
 EXTRACT_MODEL = os.environ.get('LS_EXTRACT_MODEL', 'gpt-5.4-mini')
+# Qualify extraction has its own model (deep stays on EXTRACT_MODEL); default gpt-6-luna (A/B 8 Dec 2026).
+QUALIFY_MODEL = os.environ.get('LS_QUALIFY_MODEL', 'gpt-6-luna')
 SMALL_MODEL = os.environ.get('LS_SMALL_MODEL', 'gpt-5.4-nano')
 SEARCH_MODEL = os.environ.get('LS_SEARCH_MODEL', 'gpt-5.4-mini')
 
@@ -128,6 +130,14 @@ CREATE TABLE IF NOT EXISTS usage (
   id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT, step TEXT, lead_id TEXT, model TEXT,
   input_tokens INTEGER, output_tokens INTEGER, cost_usd REAL,
   tool_calls INTEGER DEFAULT 0     -- web searches inside the call (billed per search)
+);
+CREATE TABLE IF NOT EXISTS page_reads (   -- blocks of a page sent to a model, per pass (8 Dec 2026)
+  page_id TEXT NOT NULL, pass TEXT NOT NULL, block_ids TEXT, model TEXT, at TEXT,
+  PRIMARY KEY (page_id, pass)
+);
+CREATE TABLE IF NOT EXISTS site_links (   -- own-site links the crawler found; fetched=0: seen, not fetched (max_pages)
+  lead_id TEXT NOT NULL, url TEXT NOT NULL, kind TEXT, anchor TEXT, fetched INTEGER DEFAULT 0,
+  PRIMARY KEY (lead_id, url)
 );
 CREATE TABLE IF NOT EXISTS lead_failures (   -- a lead whose step raised; cleared when it succeeds (7 Dec 2026)
   lead_id TEXT NOT NULL, step TEXT NOT NULL, error TEXT, attempts INTEGER DEFAULT 1, at TEXT,
@@ -305,9 +315,12 @@ def create_response(client, **body):
 # USD per 1M tokens (input, output): docs/development-log.md "Cheaper-model test"; nano is an estimate.
 PRICES = {'gpt-5.4-mini': (0.75, 4.50), 'gpt-5.4-nano': (0.20, 1.25), 'gpt-6-luna': (0.10, 0.50)}
 SEARCH_CALL_USD = 0.01     # one web_search tool call (OpenAI list price, $10 per 1k)
-QUALIFY_EXTRACT_USD = 0.0098   # measured: usage log extract_qualify, 400 leads (3.07M in, 0.36M out) at mini prices
+QUALIFY_EXTRACT_USD = 0.0015   # measured 8 Dec 2026: A/B on 40 leads, gpt-6-luna with cleanup + relevance selection, sync price (batch: half). Was 0.0098 on mini
 FIND_WEBSITE_USD = 0.054       # measured: usage log search.find_website, 183 calls (~4 searches each)
-DEEP_USD = 0.103               # measured: test F2 per deep lead
+DEEP_USD = 0.049               # measured 8 Dec 2026: 10 leads, luna round 1 + mini round 2 extraction, sync (searches ~$0.03). Was 0.103
+
+
+BATCH_FACTOR = 0.5            # Batch API: half price for tokens
 
 
 def cost_usd(model: str, inp: int, out: int, tool_calls: int = 0) -> float:
@@ -395,7 +408,7 @@ def log_usage(db, step: str, lead_id: str | None, model: str, usage, tool_calls:
         return
     inp = getattr(usage, 'input_tokens', None) or getattr(usage, 'prompt_tokens', 0) or 0
     out = getattr(usage, 'output_tokens', None) or getattr(usage, 'completion_tokens', 0) or 0
-    cost = cost_usd(model, inp, out, tool_calls)
+    cost = cost_usd(model, inp, out, tool_calls) * (BATCH_FACTOR if step.endswith('_batch') else 1)
     with _spend_lock:
         SPEND[0] += cost
     with write_lock:

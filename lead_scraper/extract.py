@@ -23,15 +23,25 @@ from types import SimpleNamespace
 from . import core
 from . import checks
 from .checks import Ctx, Page, check_output
-from .core import EXTRACT_MODEL, ident, jdump, log_usage, norm, now, rows
+from .core import EXTRACT_MODEL, QUALIFY_MODEL, ident, jdump, log_usage, norm, now, rows
 from .prompts import FIELD_GUIDE, text_format
 
 TOKEN_BUDGET = int(os.environ.get('LS_EXTRACT_TOKENS', 20000))
 CHARS_PER_TOKEN = 3.5                      # German web text, conservative
 EFFORT = os.environ.get('LS_EXTRACT_EFFORT', 'low')
+# Qualify input: clean the pages and send only the relevant blocks (LS_QUALIFY_SELECT=0 = old path:
+# whole pages up to the budget, keyword sections only for long pages).
+QUALIFY_SELECT = os.environ.get('LS_QUALIFY_SELECT', '1') == '1'
+# models that reject the reasoning.effort parameter (comma list)
+NO_REASONING_MODELS = {m for m in os.environ.get('LS_NO_REASONING_MODELS', '').split(',') if m}
 DEEP_EFFORT = os.environ.get('LS_DEEP_EFFORT', EFFORT)          # deep pass may reason longer
 # deep pass: pages longer than this get their own call (full budget); shorter ones are bundled
 DEEP_SPLIT = os.environ.get('LS_DEEP_SPLIT', '0') == '1'
+# deep search rounds read with their own model (8 Dec 2026): round 1 luna (cheap, unsent parts + new pages),
+# round 2/3 mini (qualify pages in full + new pages)
+DEEP_MODELS = {1: os.environ.get('LS_DEEP1_EXTRACT_MODEL', 'gpt-6-luna'),
+               2: os.environ.get('LS_DEEP2_EXTRACT_MODEL', 'gpt-5.4-mini'),
+               3: os.environ.get('LS_DEEP2_EXTRACT_MODEL', 'gpt-5.4-mini')}
 LONG_PAGE_CHARS = 12000
 BUNDLE_CHARS, BUNDLE_PAGES = 30000, 3
 MAX_OUTPUT_TOKENS = 12000
@@ -51,6 +61,8 @@ class Prepared:
     input_text: str
     page_ids: list[str]
     full_scope: bool                       # all pages of the lead were offered (not a subset)
+    model: str | None = None               # model for this call (None: model_for(pass_))
+    merge: bool = False                    # deep rounds: add to earlier facts instead of replacing them per page
 
     @property
     def lead_id(self) -> str:
@@ -81,9 +93,10 @@ def load_pages(db, lead_id: str, page_ids=None) -> list[dict]:
     return sorted(pages, key=_prio)
 
 
-def _allocate(pages: list[dict], budget: int) -> list[int]:
+def _allocate(pages: list[dict], budget: int, sizes: list[int] | None = None) -> list[int]:
     """Chars per page: priority kinds first (capped), then leftovers in priority order."""
-    sizes = [sum(len(norm(b['text'])) + len(b['id']) + 8 for b in _blocks(p)) for p in pages]
+    if sizes is None:
+        sizes = [sum(len(norm(b['text'])) + len(b['id']) + 8 for b in _blocks(p)) for p in pages]
     give = [0] * len(pages)
     left = budget
     for i, p in enumerate(pages):
@@ -162,24 +175,207 @@ def select_blocks(lines: list[str], room: int) -> list[int]:
     return sorted(chosen)
 
 
+# ------------------------------------------------------------------ qualify: cleanup + relevance
+# Cleanup drops text that cannot carry a KPI or a contact (cookie banners, menus, social buttons,
+# copyright lines, generic privacy/legal text, footers repeated on several pages); relevance keeps
+# the head of each page, blocks with KPI / contact / segment words and the blocks after them, and
+# contact pages whole. Block ids never change and ctx pages keep every block, so quotes verify.
+CONTACT_RE = re.compile(
+    r'geschäftsführ|inhaber|vorstand|prokur|objektbetreu|bestandsbetreu|verwalter|buchhalt|ansprechpartner|'
+    r'kundenbetreu|mieterbetreu|sachbearbeit|abteilungsleit|\bleiter(in)?\b|\bteam\b|\btel\b|telefon|durchwahl|'
+    r'e-?mail|\bmobil|\bfax\b|vertreten durch|registergericht|handelsregister|\bhrb\b|verantwortlich', re.I)
+TOPIC_RE = re.compile(
+    r'\bweg\b|mietverwaltung|sondereigentum|gewerbe|wohnungseigentum|eigentümergemeinschaft|genossenschaft|'
+    r'digital|\bapp\b|portal|online|software|papierlos|'
+    r'standort|niederlassung|filiale|zweigstelle|büro in|'
+    r'gesellschafter|tochter|\bgruppe\b|konzern|übernommen|übernahme|zusammenschluss|fusion|'
+    r'gericht|urteil|insolvenz|umfirmier|neuer? geschäftsführ', re.I)
+_PROTECT_RE = re.compile(r'@|\b\d{5}\s+[A-ZÄÖÜ][a-zäöüß]|'
+                         r'\d[\d.]*\s*(wohn|einheit|\bwe\b|mitglied|objekt|häuser|gebäude)', re.I)
+COOKIE_RE = re.compile(r'cookie|consent|tracking|einwilligung|datenschutzeinstellung', re.I)
+COOKIE_ACT_RE = re.compile(r'akzeptier|zustimm|ablehn|alle zulassen|auswahl speichern|einstellungen|'
+                           r'notwendig|erforderlich|statistik|marketing|funktional|speichern', re.I)
+LEGAL_RE = re.compile(      # one hit is enough
+    r'dsgvo|datenschutz-?grundverordnung|art\.\s*\d+\s*(abs|dsgvo|lit)|betroffenenrecht|recht auf (auskunft|'
+    r'löschung|berichtigung|widerspruch|datenübertragbarkeit|einschränkung)|google analytics|matomo|'
+    r'google fonts|server-?log|ip-adresse|rechtsgrundlage|aufsichtsbehörde|haftung für (inhalte|links)|'
+    r'urheberrecht|speicherdauer|\bssl\b|\btls\b|cookies?\b|facebook pixel|'
+    r'streitbeilegung|verbraucherschlichtung|haftungsausschluss|erhebung und speicherung', re.I)
+LEGAL_WEAK_RE = re.compile(r'personenbezogene daten|browser|verarbeitung|newsletter|youtube|google maps|'
+                           r'datenschutz|einwilligung|übermittlung|drittland', re.I)        # two hits needed
+KEEP_TOPIC_RE = re.compile(r'portal|\bapp\b|standort|niederlassung|filiale|gesellschafter|tochter|übernommen|'
+                           r'übernahme|gericht|urteil|insolvenz|umfirmier', re.I)
+NAV_WORDS = {
+    'home', 'startseite', 'kontakt', 'impressum', 'datenschutz', 'datenschutzerklärung', 'leistungen', 'über uns',
+    'menü', 'menu', 'suche', 'login', 'logout', 'karriere', 'jobs', 'news', 'aktuelles', 'downloads', 'links',
+    'sitemap', 'agb', 'mehr erfahren', 'weiterlesen', 'mehr', 'zurück', 'nach oben', 'nach oben scrollen',
+    'zum inhalt springen', 'skip to content', 'kontaktformular', 'anfahrt', 'öffnungszeiten', 'referenzen',
+    'unternehmen', 'service', 'seite bearbeiten', 'logout | seite bearbeiten', 'cookies', 'cookie-einstellungen',
+    'webansichtmobile-ansicht', 'kontakt aufnehmen', 'angebot anfordern', 'häufige fragen', 'faq', 'presse',
+    'newsletter', 'weiter', 'vor', 'schließen', 'öffnen', 'navigation', 'hauptnavigation', 'mobile navigation',
+    'barrierefreiheit', 'haftungsausschluss', 'urheberrecht', 'haftung für links', 'haftung für inhalte',
+    'startseite | impressum | datenschutz', 'nachricht', 'anrede', 'name', 'e-mail', 'telefon', 'senden'}
+SOCIAL_RE = re.compile(r'facebook|instagram|linkedin|xing|twitter|youtube|whatsapp|pinterest|tiktok|'
+                       r'\bteilen\b|\bshare\b|folgen sie uns|follow us|\bdrucken\b|\bmerken\b', re.I)
+COPY_RE = re.compile(r'^\W*(©|\(c\)|copyright)|alle rechte vorbehalten|all rights reserved|realisiert (von|durch)|'
+                     r'webdesign (von|by)|powered by|erstellt (von|mit)|umgesetzt (von|durch)', re.I)
+_WORD_RE = re.compile(r'\w+')
+
+
+def _norm_key(text: str) -> str:
+    return re.sub(r'\W+', ' ', text.replace('­', '')).strip().casefold()
+
+
+def block_protected(text: str) -> bool:
+    """Blocks cleanup must never drop: phone, e-mail, address, role words, any KPI keyword."""
+    t = text.replace('­', '')
+    if _PROTECT_RE.search(t) or kpi_score(t) or re.search(
+            r'geschäftsführ|inhaber|vorstand|prokur|objektbetreu|verwalter|buchhalt|ansprechpartner|'
+            r'registergericht|handelsregister|\bhrb\b|verantwortlich|vertreten durch', t, re.I):
+        return True
+    return any(len(re.sub(r'\D', '', m.group())) >= 6 for m in checks._PHONE.finditer(t))
+
+
+def drop_reason(text: str) -> str | None:
+    """Why a block carries nothing for the extraction (None = keep). Protected blocks are never dropped."""
+    t = text.strip()
+    if block_protected(t):
+        return None
+    k = _norm_key(t)
+    if k in NAV_WORDS or (len(t) <= 60 and re.fullmatch(r'(\W*(' + '|'.join(
+            re.escape(w) for w in sorted(NAV_WORDS, key=len, reverse=True)) + r')\W*)+', k + ' ', re.I)):
+        return 'nav'
+    if len(t) <= 2000 and COOKIE_RE.search(t) and COOKIE_ACT_RE.search(t):
+        return 'cookie'
+    if len(t) <= 100 and SOCIAL_RE.search(t):
+        return 'social'
+    if COPY_RE.search(t) and len(t) <= 200:
+        return 'copyright'
+    if not KEEP_TOPIC_RE.search(t) and (
+            LEGAL_RE.search(t) or len(set(m.lower() for m in LEGAL_WEAK_RE.findall(t))) >= 2):
+        return 'legal'
+    return None
+
+
+def clean_blocks(pages: list[dict]) -> dict[str, list[dict]]:
+    """page id -> blocks left after cleanup, for the pages of ONE lead (sorted by priority).
+    Footers and menus repeated on 2+ pages stay once, on the first page (impressum/contact kinds come first)."""
+    seen_on: dict[str, set[str]] = {}
+    for p in pages:
+        for b in _blocks(p):
+            seen_on.setdefault(_norm_key(b['text']), set()).add(p['id'])
+    kept_once: set[str] = set()
+    out: dict[str, list[dict]] = {}
+    for p in pages:
+        keep = []
+        for b in _blocks(p):
+            if drop_reason(b['text']):
+                continue
+            k = _norm_key(b['text'])
+            if len(seen_on[k]) >= 2 and k:
+                if k in kept_once:
+                    # repeated block: its first copy stays; KPI keyword blocks stay everywhere
+                    if not kpi_score(b['text']):
+                        continue
+                else:
+                    kept_once.add(k)
+            keep.append(b)
+        out[p['id']] = keep
+    return out
+
+
+CONTACT_KINDS = ('impressum', 'ansprechpartner', 'team', 'kontakt')
+REL_HEAD_CHARS = 800
+
+
+def relevance_score(text: str) -> int:
+    t = text.replace('­', '')
+    return kpi_score(t) + 2 * len(CONTACT_RE.findall(t)[:3]) + len(TOPIC_RE.findall(t)[:3]) + \
+        (2 if _PROTECT_RE.search(t) else 0)
+
+
+def relevant_indices(lines: list[str], kind: str | None) -> list[int]:
+    """Indices (document order) of the lines worth sending: contact pages whole; other pages the head,
+    each matching block, the short heading before it and SECTION_AFTER blocks after it."""
+    if kind in CONTACT_KINDS:
+        return list(range(len(lines)))
+    chosen, used = set(), 0
+    for j, x in enumerate(lines):
+        if used + len(x) + 1 > REL_HEAD_CHARS and j:
+            break
+        chosen.add(j)
+        used += len(x) + 1
+    for i, x in enumerate(lines):
+        if relevance_score(x) <= 0:
+            continue
+        if i > 0 and len(lines[i - 1]) < 200:
+            chosen.add(i - 1)
+        chosen.update(range(i, min(i + 1 + SECTION_AFTER, len(lines))))
+    return sorted(chosen)
+
+
 def build_input(lead: dict, pages: list[dict], refs: list[str] | None = None,
-                token_budget: int = TOKEN_BUDGET) -> tuple[str, dict[str, Page]]:
+                token_budget: int = TOKEN_BUDGET, select: bool = False, clean_only: bool = False,
+                skip_ids: dict[str, set] | None = None) -> tuple[str, dict[str, Page]]:
+    """select: qualify relevance mode (cleanup, then only relevant blocks of every page).
+    clean_only: cleanup but no relevance cut (deep round 2). skip_ids: page id -> block ids not to send again."""
+    use_clean = select or clean_only
     budget = int(token_budget * CHARS_PER_TOKEN) - len(FIELD_GUIDE) - 400
-    give = _allocate(pages, max(budget, 2000))
-    out = [f"Firma: {lead.get('name')} | Website: {lead.get('website') or '-'} | "
-           f"Zentrale: {lead.get('main_phone') or '-'} | Ort: {lead.get('city') or '-'}"]
+    offered_len: list[int] = []
+    page_lines: list[list[tuple[int, str]]] = []        # per page: (original index, line) offered to the model
     ctx_pages: dict[str, Page] = {}
+    cleaned = clean_blocks(pages) if use_clean else {}
     for i, p in enumerate(pages):
         ref = refs[i] if refs else f'p{i + 1}'
         blocks = _blocks(p)
         ctx_pages[ref] = Page(ref, p['id'], p['url'], p.get('kind'), p.get('page_date'),
                               {b['id']: b['text'] for b in blocks}, [b['id'] for b in blocks],
                               date_source=p.get('page_date_source'))
-        if give[i] <= 0:
+        offered = cleaned[p['id']] if use_clean else blocks
+        if skip_ids and skip_ids.get(p['id']):
+            offered = [b for b in offered if b['id'] not in skip_ids[p['id']]]
+        offered_len.append(len(offered))
+        lines = [(j, f"[{ref}:{b['id']}] {norm(b['text'])}") for j, b in enumerate(offered)]
+        if select:
+            keep = relevant_indices([x for _, x in lines], p.get('kind'))
+            lines = [lines[j] for j in keep]
+        page_lines.append(lines)
+    sizes = [sum(len(x) + 1 for _, x in ln) for ln in page_lines] if use_clean else None
+    give = _allocate(pages, max(budget, 2000), sizes)
+    out = [f"Firma: {lead.get('name')} | Website: {lead.get('website') or '-'} | "
+           f"Zentrale: {lead.get('main_phone') or '-'} | Ort: {lead.get('city') or '-'}"]
+    for i, p in enumerate(pages):
+        ref = refs[i] if refs else f'p{i + 1}'
+        if give[i] <= 0 or (use_clean and not page_lines[i]):
             continue
         out.append(f"\n=== {ref} | {p.get('kind') or 'other'} | {p['url']}"
                    f"{' | Stand ' + p['page_date'] if p.get('page_date') else ''} ===")
-        lines = [f"[{ref}:{b['id']}] {norm(b['text'])}" for b in blocks]
+        if use_clean:
+            idx, texts = [j for j, _ in page_lines[i]], [x for _, x in page_lines[i]]
+            total = offered_len[i]
+            if sum(len(x) + 1 for x in texts) > give[i] and give[i] >= 2 * HEAD_CHARS:
+                texts_i = [texts[k] for k in select_blocks(texts, give[i])]
+                idx = [idx[texts.index(x)] for x in texts_i]
+                texts = texts_i
+            last = -1
+            used = 0
+            for j, line in zip(idx, texts):
+                if j != last + 1:
+                    out.append('[…]')
+                room = give[i] - used
+                if len(line) > room:
+                    if room < 60:
+                        out.append('[... gekürzt]')
+                        last = total
+                        break
+                    line = line[:room].rsplit(' ', 1)[0] + ' …'
+                out.append(line)
+                used += len(line) + 1
+                last = j
+            if last < total - 1:
+                out.append('[…]')
+            continue
+        lines = [x for _, x in page_lines[i]]
         if sum(len(x) + 1 for x in lines) > give[i] and give[i] >= 2 * HEAD_CHARS:
             keep, last = select_blocks(lines, give[i]), -1
             for j in keep:
@@ -236,32 +432,78 @@ def known_contacts_text(db, lead_id: str, pass_: str, page_ids) -> str:
             'Seiten eine fehlende Durchwahl/E-Mail oder eine andere Rolle zeigen.\n' + '\n'.join(lines))
 
 
+def sent_block_ids(db, page_ids, pass_: str = 'qualify') -> dict[str, set]:
+    """page id -> block ids an earlier call of `pass_` already sent to a model (page_reads)."""
+    out: dict[str, set] = {}
+    for r in rows(db, f"SELECT page_id, block_ids FROM page_reads WHERE pass=? AND page_id IN ({','.join('?' * len(page_ids)) or 'NULL'})",
+                  (pass_, *page_ids)):
+        out[r['page_id']] = set(json.loads(r['block_ids'] or '[]'))
+    return out
+
+
+_SENT_RE = re.compile(r'^\[(p\d+):([^\]]+)\]', re.M)
+
+
+def record_reads(db, prep: Prepared, model: str | None = None, pass_: str | None = None) -> None:
+    """Remember which blocks of each page the call's input contained (qualify: deep round 1 sends the rest)."""
+    by_ref: dict[str, list[str]] = {}
+    for ref, bid in _SENT_RE.findall(prep.input_text):
+        by_ref.setdefault(ref, []).append(bid)
+    pass_ = pass_ or prep.pass_
+    with core.write_lock:
+        for ref, ids in by_ref.items():
+            pg = prep.ctx.pages.get(ref)
+            if pg is None:
+                continue
+            old = set(json.loads((rows(db, 'SELECT block_ids FROM page_reads WHERE page_id=? AND pass=?',
+                                       (pg.id, pass_)) or [{'block_ids': '[]'}])[0]['block_ids'] or '[]')) if prep.merge else set()
+            db.execute('INSERT OR REPLACE INTO page_reads(page_id,pass,block_ids,model,at) VALUES(?,?,?,?,?)',
+                       (pg.id, pass_, json.dumps(sorted(old | set(ids))), model or model_for(prep.pass_), now()))
+        db.commit()
+
+
 def prepare(db, lead_id: str, page_ids=None, pass_: str = 'qualify', today: date | None = None,
-            refs_map: dict[str, str] | None = None) -> Prepared:
+            refs_map: dict[str, str] | None = None, select: bool | None = None,
+            deep_mode: str | None = None, model: str | None = None) -> Prepared:
+    """deep_mode (deep rounds, 8 Dec 2026): 'unsent' = relevant blocks not yet sent by qualify;
+    'full' = cleaned pages in full. merge: the call adds to earlier deep facts."""
     lead = rows(db, 'SELECT * FROM leads WHERE id=?', (lead_id,))
     if not lead:
         raise KeyError(f'unknown lead {lead_id}')
+    select = QUALIFY_SELECT and pass_ == 'qualify' if select is None else select
+    kw: dict = {'select': select}
+    if deep_mode:
+        kw = {'select': deep_mode == 'unsent', 'clean_only': deep_mode == 'full'}
     if refs_map:                       # batch ingest: rebuild with the refs used at request time
         by_id = {p['id']: p for p in load_pages(db, lead_id, list(refs_map.values()))}
         pairs = [(r, by_id[pid]) for r, pid in refs_map.items() if pid in by_id]
-        text, ctx_pages = build_input(lead[0], [p for _, p in pairs], [r for r, _ in pairs])
         pages = [p for _, p in pairs]
+        refs = [r for r, _ in pairs]
     else:
         pages = load_pages(db, lead_id, page_ids)
-        text, ctx_pages = build_input(lead[0], pages)
+        refs = None
+    if deep_mode == 'unsent':
+        kw['skip_ids'] = sent_block_ids(db, [p['id'] for p in pages])
+    text, ctx_pages = build_input(lead[0], pages, refs, **kw)
     if pass_ == 'deep':
         text += DEEP_CONTACT_RULE
         if page_ids is not None:
             text += known_contacts_text(db, lead_id, pass_, [p['id'] for p in pages])
     ctx = Ctx(lead=lead[0], pages=ctx_pages, today=today or date.today())
-    return Prepared(lead[0], pass_, ctx, text, [p['id'] for p in pages], page_ids is None)
+    return Prepared(lead[0], pass_, ctx, text, [p['id'] for p in pages], page_ids is None,
+                    model=model, merge=bool(deep_mode))
 
 
-def request_body(prep: Prepared) -> dict:
-    body = {'model': EXTRACT_MODEL, 'instructions': FIELD_GUIDE, 'input': prep.input_text,
+def model_for(pass_: str) -> str:
+    return QUALIFY_MODEL if pass_ == 'qualify' else EXTRACT_MODEL
+
+
+def request_body(prep: Prepared, model: str | None = None) -> dict:
+    model = model or getattr(prep, 'model', None) or model_for(prep.pass_)
+    body = {'model': model, 'instructions': FIELD_GUIDE, 'input': prep.input_text,
             'text': text_format(), 'max_output_tokens': MAX_OUTPUT_TOKENS, 'store': False}
     effort = DEEP_EFFORT if prep.pass_ == 'deep' else EFFORT
-    if effort:
+    if effort and model not in NO_REASONING_MODELS:
         body['reasoning'] = {'effort': effort}
     return body
 
@@ -313,7 +555,9 @@ def apply(db, prep: Prepared, output: dict) -> dict:
     website = [a for a in accepted if a['type'] == 'website']
     caretaker = [a for a in accepted if a['type'] == 'caretaker']
 
-    if prep.full_scope:
+    if prep.merge:
+        pass                  # deep rounds add to what earlier rounds found (ids are deterministic per page/value)
+    elif prep.full_scope:
         db.execute('DELETE FROM facts WHERE lead_id=? AND pass=?', (lead_id, pass_))
         db.execute('DELETE FROM contacts WHERE lead_id=? AND id LIKE ?', (lead_id, f'{pass_}:%'))
     else:
@@ -415,10 +659,11 @@ def _no_pages(db, prep: Prepared) -> dict:
 
 # ------------------------------------------------------------------ public API
 def extract_lead(db, lead_id: str, page_ids=None, pass_: str = 'qualify', client=None,
-                 today: date | None = None, overflowed: bool = False) -> dict:
+                 today: date | None = None, overflowed: bool = False, deep_mode: str | None = None,
+                 model: str | None = None) -> dict:
     """overflowed: the caller already got max_output_tokens for this exact request (extract_many), so
     go straight to the split / double-budget path instead of repeating the failing call."""
-    prep = prepare(db, lead_id, page_ids, pass_, today)
+    prep = prepare(db, lead_id, page_ids, pass_, today, deep_mode=deep_mode, model=model)
     if not prep.page_ids:
         return _no_pages(db, prep)
     client = client or core.openai_client()
@@ -434,11 +679,14 @@ def extract_lead(db, lead_id: str, page_ids=None, pass_: str = 'qualify', client
         # several pages is split in half; otherwise one retry with twice the output budget.
         if pass_ == 'deep' and len(prep.page_ids) > 1:
             half = len(prep.page_ids) // 2
-            parts = [extract_lead(db, lead_id, page_ids=g, pass_=pass_, client=client, today=today)
+            parts = [extract_lead(db, lead_id, page_ids=g, pass_=pass_, client=client, today=today,
+                                  deep_mode=deep_mode, model=model)
                      for g in (prep.page_ids[:half], prep.page_ids[half:])]
             return merge_summaries(parts)
         output, usage = call_model(client, {**body, 'max_output_tokens': 2 * body['max_output_tokens']})
-    log_usage(db, f'extract_{pass_}', lead_id, EXTRACT_MODEL, usage)
+    log_usage(db, f'extract_{pass_}', lead_id, body['model'], usage)
+    if pass_ == 'qualify':
+        record_reads(db, prep, body['model'])
     return apply(db, prep, output)
 
 
@@ -474,12 +722,39 @@ def page_groups(db, lead_id: str, page_ids) -> list[list[str]]:
     return groups
 
 
+def budget_groups(db, lead_id: str, page_ids, token_budget: int = TOKEN_BUDGET) -> list[list[str]]:
+    """Call groups so each call's cleaned pages fit one input budget (a page larger than the budget goes
+    alone; build_input cuts it). Order = page priority."""
+    room = int(token_budget * CHARS_PER_TOKEN) - len(FIELD_GUIDE) - 400
+    pages = load_pages(db, lead_id, page_ids)
+    cleaned = clean_blocks(pages)
+    groups, cur, size = [], [], 0
+    for p in pages:
+        n = sum(len(norm(b['text'])) + len(b['id']) + 8 for b in cleaned[p['id']])
+        if not n:
+            continue
+        if cur and size + n > room:
+            groups.append(cur)
+            cur, size = [], 0
+        cur.append(p['id'])
+        size += n
+    if cur:
+        groups.append(cur)
+    return groups
+
+
 def extract_lead_deep(db, lead_id: str, page_ids, client=None, today: date | None = None,
-                      split: bool | None = None) -> list[dict]:
-    """Deep-pass extraction of the given pages: one call, or (DEEP_SPLIT) one call per page group."""
+                      split: bool | None = None, deep_mode: str | None = None, model: str | None = None,
+                      budget_split: bool = False) -> list[dict]:
+    """Deep-pass extraction of the given pages: one call, or (DEEP_SPLIT) one call per page group.
+    deep_mode 'unsent' / 'full' (see prepare); budget_split: one call per input-budget group."""
     split = DEEP_SPLIT if split is None else split
-    groups = page_groups(db, lead_id, page_ids) if split else [list(page_ids)]
-    return [extract_lead(db, lead_id, page_ids=g, pass_='deep', client=client, today=today) for g in groups if g]
+    if budget_split:
+        groups = budget_groups(db, lead_id, page_ids)
+    else:
+        groups = page_groups(db, lead_id, page_ids) if split else [list(page_ids)]
+    return [extract_lead(db, lead_id, page_ids=g, pass_='deep', client=client, today=today,
+                         deep_mode=deep_mode, model=model) for g in groups if g]
 
 
 class Skipped(Exception):
@@ -547,7 +822,9 @@ def extract_many(db, lead_ids, workers: int = 4, pass_: str = 'qualify', client=
                     continue
                 results.append({'lead_id': p.lead_id, 'error': f'{type(e).__name__}: {e}'[:300]})
                 continue
-            log_usage(db, f'extract_{pass_}', p.lead_id, EXTRACT_MODEL, usage)
+            log_usage(db, f'extract_{pass_}', p.lead_id, model_for(pass_), usage)
+            if pass_ == 'qualify':
+                record_reads(db, p, model_for(pass_))
             try:
                 results.append(apply(db, p, output))
             except Exception as e:                      # a bad answer for one lead never stops the batch
@@ -603,7 +880,9 @@ def ingest_batch_results(db, results_path: Path | str, meta_path: Path | str | N
         except ExtractError as e:
             out.append({'lead_id': lead_id, 'error': str(e)[:300]})
             continue
-        log_usage(db, f'extract_{pass_}_batch', lead_id, (resp.get('body') or {}).get('model', EXTRACT_MODEL), usage)
+        log_usage(db, f'extract_{pass_}_batch', lead_id, (resp.get('body') or {}).get('model') or model_for(pass_ or 'qualify'), usage)
         prep = prepare(db, lead_id, None, pass_ or 'qualify', today, refs_map=info['refs'])
+        if (pass_ or 'qualify') == 'qualify':
+            record_reads(db, prep)
         out.append(apply(db, prep, output))
     return out

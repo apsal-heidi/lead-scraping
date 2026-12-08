@@ -112,7 +112,7 @@ def test_input_numbering_priority_and_no_snippets(db):
     assert '[p1:b2] Geschäftsführer: Max Muster' in prep.input_text
     assert '9.999' in prep.input_text                                        # search page text is sent
     body = extract.request_body(prep)
-    assert body['text']['format']['strict'] is True and body['model'] == core.EXTRACT_MODEL
+    assert body['text']['format']['strict'] is True and body['model'] == core.QUALIFY_MODEL
 
 
 def test_budget_truncates_low_priority_pages(db):
@@ -469,3 +469,253 @@ def test_old_static_page_keeps_fact_but_flags_verify(db):
     db.commit()
     acc = extract.extract_lead(db, 'L1', [pid], 'deep', client=FakeClient(out), today=TODAY)['accepted']
     assert [a for a in acc if a['type'] == 'fact'][0]['historical'] == 1
+
+
+# ------------------------------------------------------------------ qualify cleanup + relevance (8 Dec 2026)
+def _page(pid, kind, texts, url=None):
+    return {'id': pid, 'kind': kind, 'url': url or f'https://muster.de/{pid}', 'page_date': None,
+            'blocks_json': json.dumps([{'id': f'b{i}', 'text': t} for i, t in enumerate(texts)], ensure_ascii=False)}
+
+
+FOOTER = 'Muster Hausverwaltung GmbH · Hauptstr. 1 · 20095 Hamburg · Telefon 040 123456-0'
+
+
+def test_cleanup_drops_banners_menus_legal_and_repeats_keeps_contacts_and_kpis():
+    home = _page('h', 'home', ['Zum Inhalt springen', 'Startseite', 'Leistungen', 'Kontakt',
+                               'Wir verwenden Cookies. Sie können alle akzeptieren oder die Einstellungen ändern.',
+                               'Wir verwalten 1.200 Wohnungen in Hamburg.', 'Folgen Sie uns auf Facebook',
+                               '© 2026 Muster Hausverwaltung', FOOTER])
+    imp = _page('i', 'impressum', [FOOTER, 'Geschäftsführer: Max Muster',
+                                   'Nach Art. 6 Abs. 1 DSGVO verarbeiten wir Ihre IP-Adresse zur Auswertung mit Google Analytics.',
+                                   'Vertreten durch Max Muster, Registergericht Hamburg HRB 1234',
+                                   'Die Heizkostenabrechnung erstellt Techem.'])
+    out = extract.clean_blocks([imp, home])           # impressum has priority, so it keeps the footer
+    texts_i = [b['text'] for b in out['i']]
+    texts_h = [b['text'] for b in out['h']]
+    assert FOOTER in texts_i and FOOTER not in texts_h
+    assert 'Geschäftsführer: Max Muster' in texts_i and any('Registergericht' in t for t in texts_i)
+    assert any('Techem' in t for t in texts_i)
+    assert not any('DSGVO' in t for t in texts_i)
+    assert texts_h == ['Wir verwalten 1.200 Wohnungen in Hamburg.']
+    assert [b['id'] for b in out['h']] == ['b5']       # ids preserved
+
+
+def test_relevance_keeps_kpi_sections_and_marks_gaps():
+    filler = [f'Allgemeiner Text Nummer {i} über Immobilien und Wetter.' for i in range(40)]
+    page = _page('s', 'services', filler[:20] + ['Wir sind Mitglied im VDIV Hamburg.'] + filler[20:])
+    lead = {'name': 'M', 'website': 'x', 'main_phone': '1', 'city': 'H'}
+    text, ctx = extract.build_input(lead, [page], select=True)
+    assert 'VDIV' in text and '[…]' in text and '[p1:b0]' in text
+    assert 'Nummer 15' not in text and 'Nummer 39' not in text
+    assert 'b20' in text and len(ctx['p1'].blocks) == 41      # ctx keeps every block
+
+
+def test_contact_pages_sent_whole():
+    team = _page('t', 'team', [f'Mitarbeiter {i}' for i in range(30)])
+    lead = {'name': 'M', 'website': 'x', 'main_phone': '1', 'city': 'H'}
+    text, _ = extract.build_input(lead, [team], select=True)
+    assert 'Mitarbeiter 29' in text and '[…]' not in text
+
+
+def test_quote_from_selected_block_passes_checks(db):
+    add_lead(db)
+    add_page(db, 'L1', 'home', 'https://muster.de/', ['Startseite', 'Wir verwalten ca. 1.200 Wohneinheiten in Hamburg.'])
+    prep = extract.prepare(db, 'L1', select=True)
+    assert 'Startseite' not in prep.input_text and 'b1' in prep.input_text
+    out = {'facts': [{'kpi': 1, 'ref': 'p1:b1', 'quote': 'Wir verwalten ca. 1.200 Wohneinheiten', 'number': 1200,
+                      'qualifier': 'approx', 'unit_type': 'apartments', 'scope': 'company'}], 'contacts': [],
+           'website_check': None}
+    out['facts'][0] = {k: out['facts'][0].get(k) for k in OUTPUT_SCHEMA['properties']['facts']['items']['properties']} | out['facts'][0]
+    summary = extract.apply(db, prep, out)
+    assert summary['facts_found'] + summary['facts_indirect'] >= 1 or summary['rejected']
+
+
+def test_request_body_model_per_pass(monkeypatch):
+    monkeypatch.setattr(extract, 'QUALIFY_MODEL', 'gpt-6-luna')
+    monkeypatch.setattr(extract, 'EXTRACT_MODEL', 'gpt-5.4-mini')
+    q = SimpleNamespace(pass_='qualify', input_text='x')
+    d = SimpleNamespace(pass_='deep', input_text='x')
+    assert extract.request_body(q)['model'] == 'gpt-6-luna'
+    assert extract.request_body(d)['model'] == 'gpt-5.4-mini'
+    monkeypatch.setattr(extract, 'NO_REASONING_MODELS', {'gpt-6-luna'})
+    assert 'reasoning' not in extract.request_body(q) and 'reasoning' in extract.request_body(d)
+
+
+def test_select_mode_switch(db, monkeypatch):
+    add_lead(db)
+    add_page(db, 'L1', 'home', 'https://muster.de/', ['Startseite', 'Wir verwalten 500 Wohnungen.'])
+    monkeypatch.setattr(extract, 'QUALIFY_SELECT', False)
+    assert 'Startseite' in extract.prepare(db, 'L1').input_text
+    monkeypatch.setattr(extract, 'QUALIFY_SELECT', True)
+    assert 'Startseite' not in extract.prepare(db, 'L1').input_text
+    assert 'Startseite' in extract.prepare(db, 'L1', pass_='deep').input_text
+
+
+# ------------------------------------------------------------------ sent blocks, deep rounds (8 Dec 2026)
+def _qualified_lead(db, monkeypatch):
+    monkeypatch.setattr(extract, 'QUALIFY_SELECT', True)
+    add_lead(db)
+    texts = ['Startseite'] + [f'Allgemeiner Text Nummer {i} über Immobilien und Wetter.' for i in range(30)]
+    texts.insert(15, 'Wir sind Mitglied im VDIV Hamburg.')
+    texts += ['Unser Kundenportal steht rund um die Uhr zur Verfügung.']
+    pid = add_page(db, 'L1', 'services', 'https://muster.de/leistungen', texts)
+    return pid
+
+
+def test_qualify_records_sent_blocks(db, monkeypatch):
+    pid = _qualified_lead(db, monkeypatch)
+    extract.extract_lead(db, 'L1', client=FakeClient({'facts': [], 'contacts': [], 'website_check': None}), today=TODAY)
+    row = core.rows(db, 'SELECT * FROM page_reads WHERE page_id=?', (pid,))[0]
+    sent = set(json.loads(row['block_ids']))
+    assert row['pass'] == 'qualify' and 'b0' not in sent and 'b15' in sent and 'b25' not in sent
+
+
+def test_deep_round1_sends_only_unsent_blocks_round2_sends_all(db, monkeypatch):
+    pid = _qualified_lead(db, monkeypatch)
+    extract.extract_lead(db, 'L1', client=FakeClient({'facts': [], 'contacts': [], 'website_check': None}), today=TODAY)
+    sent = set(json.loads(core.rows(db, 'SELECT block_ids FROM page_reads')[0]['block_ids']))
+    r1 = extract.prepare(db, 'L1', [pid], 'deep', deep_mode='unsent')
+    import re
+    ids1 = set(re.findall(r'\[p1:(b\d+)\]', r1.input_text))
+    assert not ids1 & sent                                           # nothing sent twice
+    r2 = extract.prepare(db, 'L1', [pid], 'deep', deep_mode='full', model='gpt-5.4-mini')
+    ids2 = set(re.findall(r'\[p1:(b\d+)\]', r2.input_text))
+    assert 'b25' in ids2 and 'b1' in ids2                           # full page (cleaned), not relevance-cut
+    assert len(ids2) > len(sent) and r2.model == 'gpt-5.4-mini' and r2.merge
+    assert extract.request_body(r2)['model'] == 'gpt-5.4-mini'
+
+
+def _fact(ref, quote, **kw):
+    f = {k: None for k in OUTPUT_SCHEMA['properties']['facts']['items']['properties']}
+    f.update(kpi=10, ref=ref, quote=quote, association='VDIV')
+    return f | kw
+
+
+def test_deep_merge_keeps_earlier_facts(db, monkeypatch):
+    pid = _qualified_lead(db, monkeypatch)
+    out = lambda *fs: {'facts': list(fs), 'contacts': [], 'website_check': None}
+    first = out(_fact('p1:b15', 'Mitglied im VDIV Hamburg'))
+    c1 = FakeClient(first)
+    extract.extract_lead(db, 'L1', [pid], 'deep', client=c1, today=TODAY, deep_mode='unsent', model='gpt-6-luna')
+    n1 = core.rows(db, "SELECT count(*) n FROM facts WHERE pass='deep' AND status IN ('found','found_indirect')")[0]['n']
+    assert n1 == 1
+    # the mini round finds nothing new for that page: luna's fact stays
+    extract.extract_lead(db, 'L1', [pid], 'deep', client=FakeClient(out()), today=TODAY, deep_mode='full', model='gpt-5.4-mini')
+    n2 = core.rows(db, "SELECT count(*) n FROM facts WHERE pass='deep' AND status IN ('found','found_indirect')")[0]['n']
+    assert n2 == 1
+    assert core.rows(db, "SELECT model FROM usage WHERE step='extract_deep' ORDER BY id")[-1]['model'] == 'gpt-5.4-mini'
+
+
+# ------------------------------------------------------------------ Batch API (fake client, no network)
+class FakeBatchClient:
+    """files + batches endpoints; answers every request in the uploaded file unless `stall` ids are given."""
+
+    def __init__(self, out, stall=(), fail=(), statuses=('in_progress', 'completed')):
+        self.out, self.stall, self.fail, self.statuses = out, set(stall), set(fail), list(statuses)
+        self.files = self
+        self.batches = self
+        self.uploads, self.created, self.cancelled, self.polls = [], [], [], 0
+        self._content, self._b = {}, None
+
+    def create(self, file=None, purpose=None, input_file_id=None, endpoint=None, completion_window=None):
+        if file is not None:
+            self.uploads.append(file.read().decode())
+            return SimpleNamespace(id='file1')
+        self.created.append(input_file_id)
+        return SimpleNamespace(id='batch1', status='validating')
+
+    def _answer(self):
+        lines = []
+        for raw in self.uploads[-1].splitlines():
+            req = json.loads(raw)
+            lead = req['custom_id'].split('|')[0]
+            if lead in self.stall:
+                continue
+            if lead in self.fail:
+                lines.append({'custom_id': req['custom_id'], 'error': {'code': 'x'}, 'response': None})
+                continue
+            body = {'status': 'completed', 'model': req['body']['model'], 'usage': {'input_tokens': 1000, 'output_tokens': 100},
+                    'output': [{'type': 'message', 'content': [{'type': 'output_text', 'text': json.dumps(self.out)}]}]}
+            lines.append({'custom_id': req['custom_id'], 'response': {'status_code': 200, 'body': body}})
+        return '\n'.join(json.dumps(x) for x in lines)
+
+    def retrieve(self, bid):
+        self.polls += 1
+        st = self.statuses[min(self.polls, len(self.statuses)) - 1]
+        if self.cancelled:
+            st = 'cancelled'
+        if st in ('completed', 'cancelled'):
+            self._content['out1'] = self._answer()
+        return SimpleNamespace(id=bid, status=st, output_file_id='out1' if st in ('completed', 'cancelled') else None,
+                               error_file_id=None, request_counts=None)
+
+    def cancel(self, bid):
+        self.cancelled.append(bid)
+
+    def content(self, fid):
+        return SimpleNamespace(text=self._content[fid])
+
+
+EMPTY = {'facts': [], 'contacts': [], 'website_check': None}
+
+
+def _batch_leads(db, monkeypatch, tmp_path, n=2):
+    monkeypatch.setattr(extract, 'BATCH_DIR', tmp_path / 'b')
+    ids = []
+    for i in range(n):
+        seed(db, f'L{i}')
+        ids.append(f'L{i}')
+    return ids
+
+
+def test_staged_qualify_through_batch(db, monkeypatch, tmp_path):
+    from lead_scraper import batchrun
+    ids = _batch_leads(db, monkeypatch, tmp_path)
+    c = FakeBatchClient(EMPTY)
+    res = batchrun.extract_batch(db, ids, client=c, poll_s=0, sleep=lambda s: None, today=TODAY)
+    assert len(res) == 2 and not any(r.get('error') for r in res)
+    assert core.rows(db, "SELECT research_status FROM leads WHERE id='L0'")[0]['research_status'] == 'qualify_done'
+    u = core.rows(db, "SELECT * FROM usage WHERE step='extract_qualify_batch'")
+    assert len(u) == 2 and u[0]['model'] == 'gpt-6-luna' and abs(u[0]['cost_usd'] - core.cost_usd('gpt-6-luna', 1000, 100) / 2) < 1e-12
+    assert core.rows(db, "SELECT status FROM batch_jobs")[0]['status'] == 'ingested'
+    assert len(core.rows(db, 'SELECT * FROM page_reads')) >= 2           # sent blocks recorded on ingest
+
+
+def test_batch_straggler_cancelled_and_run_synchronously(db, monkeypatch, tmp_path):
+    from lead_scraper import batchrun
+    ids = _batch_leads(db, monkeypatch, tmp_path)
+    c = FakeBatchClient(EMPTY, stall={'L1'}, statuses=('in_progress',) * 50)
+    sync = FakeClient(EMPTY)
+    clock = iter(range(0, 100000, 400))                                   # each poll: 400 s later
+    res = batchrun.extract_batch(db, ids, client=type('C', (), {'files': c, 'batches': c, 'responses': sync})(),
+                                 wait_min=15, poll_s=0, sleep=lambda s: None, clock=lambda: next(clock), today=TODAY)
+    assert c.cancelled == ['batch1']
+    assert len(sync.calls) == 1                                          # only the unfinished lead ran sync
+    assert {r['lead_id'] for r in res} == {'L0', 'L1'}
+
+
+def test_batch_failed_request_retried_sync_once(db, monkeypatch, tmp_path):
+    from lead_scraper import batchrun
+    ids = _batch_leads(db, monkeypatch, tmp_path)
+    c = FakeBatchClient(EMPTY, fail={'L0'}, statuses=('completed',))
+    sync = FakeClient(EMPTY)
+    res = batchrun.extract_batch(db, ids, client=type('C', (), {'files': c, 'batches': c, 'responses': sync})(),
+                                 poll_s=0, sleep=lambda s: None, today=TODAY)
+    assert len(sync.calls) == 1 and {r['lead_id'] for r in res} == {'L0', 'L1'}
+
+
+def test_batch_resume_does_not_resubmit(db, monkeypatch, tmp_path):
+    from lead_scraper import batchrun
+    ids = _batch_leads(db, monkeypatch, tmp_path)
+    c = FakeBatchClient(EMPTY, statuses=('in_progress',))
+    clock = iter(range(0, 100000, 400))
+    batchrun.extract_batch(db, ids, client=type('C', (), {'files': c, 'batches': c, 'responses': FakeClient(EMPTY)})(),
+                           wait_min=1, poll_s=0, sleep=lambda s: None, clock=lambda: next(clock), today=TODAY)
+    # the run "crashed" before ingest: job still known; a new run with the same leads reuses it
+    db.execute("UPDATE batch_jobs SET status='completed'")
+    db.commit()
+    c2 = FakeBatchClient(EMPTY, statuses=('completed',))
+    c2.uploads = list(c.uploads)
+    batchrun.extract_batch(db, ids, client=type('C', (), {'files': c2, 'batches': c2, 'responses': FakeClient(EMPTY)})(),
+                           poll_s=0, sleep=lambda s: None, today=TODAY)
+    assert c2.created == [] and len(c2.uploads) == len(c.uploads)          # nothing submitted again

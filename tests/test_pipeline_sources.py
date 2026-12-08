@@ -53,7 +53,7 @@ def test_deep_rounds_skip_or_reuse_pages_already_held(tmp_path, monkeypatch):
                        (core.ident('L1', u), 'L1', u, kind, '[]'))
         db.commit()
     monkeypatch.setattr(crawl, 'fetch_urls', fake_fetch)
-    monkeypatch.setattr(extract, 'extract_lead_deep', lambda db, lid, ids: read.append(list(ids)))
+    monkeypatch.setattr(extract, 'extract_lead_deep', lambda db, lid, ids, **kw: read.append(list(ids)))
     monkeypatch.setattr(linkedin, 'match_public', lambda db, lead: 0)
     monkeypatch.setattr(linkedin, 'run', lambda db, pairs: {'found': 0})
     r = pipeline.deep_lead(lead)
@@ -210,7 +210,7 @@ def test_deep_lead_rerun_is_idempotent(tmp_path, monkeypatch):
         return {'page_ids': [pid]}
     monkeypatch.setattr(crawl, 'topic_crawl', topic)
 
-    def fake_extract(db, lid, ids):                 # same write pattern as extract_lead: replace by page, deterministic ids
+    def fake_extract(db, lid, ids, **kw):                 # same write pattern as extract_lead: replace by page, deterministic ids
         db.execute("DELETE FROM facts WHERE lead_id=? AND pass='deep' AND page_id IN (%s)" % ','.join('?' * len(ids)), (lid, *ids))
         db.execute("DELETE FROM contacts WHERE lead_id=? AND id LIKE 'deep:%'", (lid,))
         db.execute("INSERT OR REPLACE INTO facts(id,lead_id,kpi,value_json,status,page_id,url,block_id,quote,pass) "
@@ -239,3 +239,52 @@ def test_deep_lead_rerun_is_idempotent(tmp_path, monkeypatch):
     assert 'error' not in r2
     assert n(snapshot()) == n(s1)
     assert core.rows(core.connect(dbp), "SELECT research_status FROM leads WHERE id='L1'")[0]['research_status'] == 'deep_done'
+
+
+def test_deep_rounds_models_unfetched_links_and_stop_after_round_2(tmp_path, monkeypatch):
+    """8 Dec 2026: round 1 = luna over new pages + unsent qualify blocks (+ unfetched own-site links),
+    round 2 = mini over qualify pages in full + all new pages; no round 3 (LS_GAP_ROUNDS=2)."""
+    import json
+    from lead_scraper import core, crawl, extract, linkedin, pipeline, search
+    dbp = tmp_path / 'd.sqlite'
+    db = core.connect(dbp)
+    db.execute("INSERT INTO leads(id,name,website) VALUES('L1','Muster','https://muster.de')")
+    qid = core.ident('L1', 'https://muster.de/team')
+    db.execute('INSERT INTO pages(id,lead_id,url,kind,blocks_json) VALUES(?,?,?,?,?)',
+               (qid, 'L1', 'https://muster.de/team', 'team', json.dumps([{'id': 'b0', 'text': 'x'}])))
+    db.execute("INSERT INTO page_reads(page_id,pass,block_ids) VALUES(?,?,?)", (qid, 'qualify', '["b0"]'))
+    db.execute("INSERT INTO site_links(lead_id,url,kind,anchor,fetched) VALUES('L1','https://muster.de/aktuelles/abrechnung','news','Abrechnung',0)")
+    db.commit()
+    lead = dict(core.rows(db, "SELECT * FROM leads WHERE id='L1'")[0])
+    connect = core.connect
+    monkeypatch.setattr(core, 'connect', lambda *a, **k: connect(dbp))
+    monkeypatch.setattr(crawl, 'topic_crawl', lambda db, lead: {'page_ids': []})
+    monkeypatch.setattr(crawl, 'topic_score', lambda url, text='', today_year=None: (5, 'news'))
+    monkeypatch.setattr(pipeline, 'missing_kpis', lambda db, lid: [5])
+    rounds = []
+    urls = {1: ['https://other.de/a'], 2: ['https://other.de/b'], 3: ['https://other.de/c']}
+    monkeypatch.setattr(search, 'gap_urls', lambda db, lead, todo, **k: rounds.append(k['round_']) or urls[k['round_']])
+    fetched = []
+
+    def fake_fetch(db, lead, us, kind='search'):
+        fetched.extend(us)
+        for u in us:
+            db.execute('INSERT INTO pages(id,lead_id,url,kind,blocks_json) VALUES(?,?,?,?,?)',
+                       (core.ident('L1', u), 'L1', u, kind, '[]'))
+        db.commit()
+    monkeypatch.setattr(crawl, 'fetch_urls', fake_fetch)
+    calls = []
+    monkeypatch.setattr(extract, 'extract_lead_deep', lambda db, lid, ids, **kw: calls.append((list(ids), kw)))
+    monkeypatch.setattr(linkedin, 'match_public', lambda db, lead: 0)
+    monkeypatch.setattr(linkedin, 'run', lambda db, pairs: {'found': 0})
+    r = pipeline.deep_lead(lead)
+    assert 'error' not in r and rounds == [1, 2] and r['search_rounds'] == 2
+    link = core.ident('L1', 'https://muster.de/aktuelles/abrechnung')
+    a, b = core.ident('L1', 'https://other.de/a'), core.ident('L1', 'https://other.de/b')
+    assert 'https://muster.de/aktuelles/abrechnung' in fetched
+    ids1, kw1 = calls[0]
+    assert kw1 == {'deep_mode': 'unsent', 'model': 'gpt-6-luna'} and {a, link, qid} <= set(ids1)
+    ids2, kw2 = calls[1]
+    assert kw2['deep_mode'] == 'full' and kw2['model'] == 'gpt-5.4-mini' and kw2['budget_split']
+    assert {qid, a, b, link} <= set(ids2)                              # qualify page in full + all new pages
+    assert core.rows(connect(dbp), "SELECT fetched FROM site_links")[0]['fetched'] == 1

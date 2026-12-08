@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -401,7 +402,11 @@ def step_qualify(db, batch, limit=None, workers=8, only=None, guard=None, retry_
     todo = [l for l in todo if l['id'] not in held]
     # steps 3-6: extract + checks + non-target check + associations
     ids = [l['id'] for l in todo if core.rows(db, 'SELECT 1 FROM pages WHERE lead_id=? LIMIT 1', (l['id'],))]
-    ext = extract.extract_many(db, ids, workers=max(1, workers // 2), guard=guard)
+    from lead_scraper import batchrun
+    if batchrun.use_batch(len(ids)):         # Batch API: half price, results within the wait limit (8 Dec 2026)
+        ext = batchrun.extract_batch(db, ids, workers=max(1, workers // 2), guard=guard)
+    else:
+        ext = extract.extract_many(db, ids, workers=max(1, workers // 2), guard=guard)
     bad = {r['lead_id']: r['error'] for r in ext if r.get('error')}
     for lid, err in bad.items():
         core.record_failure(db, lid, 'qualify', err)
@@ -459,6 +464,7 @@ def missing_kpis(db, lead_id):
     return [k for k in SEARCH_KPIS if k not in found]
 
 
+DEEP_LINKS = int(os.environ.get('LS_DEEP_LINKS', 4))     # unfetched own-site links fetched in round 1
 FORCED_C_KPIS = (5, 7, 8)          # lighter search for brokers (tier D) and VC/PE-owned leads (tier C) (PLAN 5.1 step 7b)
 
 
@@ -495,9 +501,13 @@ def deep_lead(lead):
     db = core.connect()
     try:
         # 7a. topic crawl of the own site (job ads, news, tenant notices, magazines, portfolio pages)
+        qual_ids = [r['page_id'] for r in core.rows(
+            db, "SELECT page_id FROM page_reads WHERE pass='qualify' AND page_id IN "
+                "(SELECT id FROM pages WHERE lead_id=?)", (lead['id'],))]
         topic = crawl.topic_crawl(db, lead)
         if topic['page_ids']:
-            extract.extract_lead_deep(db, lead['id'], topic['page_ids'])
+            extract.extract_lead_deep(db, lead['id'], topic['page_ids'], deep_mode='unsent',
+                                      model=extract.DEEP_MODELS[1])
         channels.scan_lead(db, lead['id'], 'deep_rule')       # topic pages may already show who a value belongs to
         # 7b. web search in rounds: broad first, then only what is still missing (PLAN 5.1 step 7b)
         miss, new, rounds = missing_kpis(db, lead['id']), [], 0
@@ -523,6 +533,7 @@ def deep_lead(lead):
                                    channel_hint=chan or None)
             urls = [u['url'] if isinstance(u, dict) else u for u in urls]
             rounds += 1
+            ids = []
             # A page the lead already has (any spelling: trailing slash, www., index page) is not fetched
             # again. Read in this deep pass already -> skipped; read only in qualify (shared budget, maybe
             # cut) -> re-read here on its own budget. 7 Dec 2026: a team page came back with a slash.
@@ -536,15 +547,39 @@ def deep_lead(lead):
                 elif pid not in deep_read and pid not in reuse:
                     reuse.append(pid)
             got = last_got = list(reuse)
+            if rd['round'] == 1 and not forced:
+                # own-site links the qualify crawl saw but did not fetch (page limit): the best few
+                added = 0
+                for l in crawl.unfetched_links(db, lead['id']):
+                    if added >= DEEP_LINKS:
+                        break
+                    if crawl.topic_score(l['url'], l['anchor'] or '')[0] > 0 and l['url'] not in fresh:
+                        fresh.append(l['url'])
+                        added += 1
+                        db.execute('UPDATE site_links SET fetched=1 WHERE lead_id=? AND url=?', (lead['id'], l['url']))
+                db.commit()
             if fresh:
                 before = set(have.values())
                 crawl.fetch_urls(db, lead, fresh, kind='search')
                 got += [r['id'] for r in core.rows(db, 'SELECT id FROM pages WHERE lead_id=?', (lead['id'],))
                         if r['id'] not in before]
+            if rd['round'] == 1:
+                # luna: new pages + the parts of the qualify pages qualify did not send
+                ids = got + [i for i in qual_ids if i not in got]
+                if ids:
+                    extract.extract_lead_deep(db, lead['id'], ids, deep_mode='unsent',
+                                              model=extract.DEEP_MODELS[1])
+            else:
+                # mini: qualify pages in full (cleaned), topic pages, earlier rounds' pages and the new ones
+                ids = list(dict.fromkeys(got + new + list(topic['page_ids']) + qual_ids))
+                if ids:
+                    extract.extract_lead_deep(db, lead['id'], ids, deep_mode='full',
+                                              model=extract.DEEP_MODELS.get(rd['round'], extract.DEEP_MODELS[2]),
+                                              budget_split=True)
             if got:
-                extract.extract_lead_deep(db, lead['id'], got)     # every KPI read from every new page
                 new += got
                 deep_read.update(got)
+            if ids:
                 channels.scan_lead(db, lead['id'], 'deep_rule')    # new pages may show who a value belongs to
         # 7c. LinkedIn: public links (own pages, search traces) for every contact, then explicit search
         # for senior people (CEO/owner/Vorstand/head of department) still without one
@@ -642,9 +677,11 @@ def estimate_cost(db, batch, step, limit=None, retry_failed=False, order=None, r
     if retry_failed:
         todo = [l for l in todo if l['id'] in core.failed_ids(db, 'qualify')]
     no_site = sum(1 for l in todo if not l['website'])
-    usd = len(todo) * core.QUALIFY_EXTRACT_USD + no_site * core.FIND_WEBSITE_USD   # dead sites not counted
+    from lead_scraper import batchrun
+    per = core.QUALIFY_EXTRACT_USD * (core.BATCH_FACTOR if batchrun.use_batch(len(todo)) else 1)
+    usd = len(todo) * per + no_site * core.FIND_WEBSITE_USD   # dead sites not counted
     return {'step': step, 'leads': len(todo), 'without_website': no_site,
-            'usd_per_lead': core.QUALIFY_EXTRACT_USD, 'usd_per_website_search': core.FIND_WEBSITE_USD,
+            'usd_per_lead': per, 'usd_per_website_search': core.FIND_WEBSITE_USD,
             'estimate_usd': round(usd, 2)}
 
 

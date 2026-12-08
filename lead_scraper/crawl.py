@@ -1813,6 +1813,10 @@ class _Crawl:
         rep['failure_counts'] = dict(Counter(_fail_bucket(f['error']) for f in self.failures))
         rep['found'] = {k: kinds.get(k, 0) > 0 for k in ('impressum', 'ansprechpartner', 'team', 'kontakt')}
         rep['elapsed_s'] = round(time.monotonic() - t0, 1)
+        # own-site links seen on the pages read but not fetched (page limit): deep round 1 may fetch them
+        links = [l for p in self.pages for l in p.links]
+        rep['unfetched_links'] = [{'url': u, 'kind': k, 'text': (t or '')[:120]}
+                                  for k, lst in self._candidates(links).items() for u, t in lst] if self.allowed else []
         return rep
 
 
@@ -1854,6 +1858,25 @@ def store_pages(db: sqlite3.Connection, lead_id: str, pages: list[Page]) -> int:
     return len(rows_)
 
 
+def store_links(db: sqlite3.Connection, lead_id: str, links: list[dict] | None) -> int:
+    """Remember own-site links found but not fetched (table site_links, fetched=0). Replaces the lead's
+    unfetched rows; rows already marked fetched stay."""
+    with db:
+        db.execute('DELETE FROM site_links WHERE lead_id=? AND fetched=0', (lead_id,))
+        db.executemany('INSERT OR IGNORE INTO site_links(lead_id,url,kind,anchor,fetched) VALUES(?,?,?,?,0)',
+                       [(lead_id, l['url'], l['kind'], l.get('text')) for l in links or []])
+    return len(links or [])
+
+
+def unfetched_links(db: sqlite3.Connection, lead_id: str) -> list[dict]:
+    """Stored links not (yet) a page of the lead, best candidates first (anchor or path names a topic)."""
+    have = {_url_key(normalize_url(r['url'])) for r in core.rows(db, 'SELECT url FROM pages WHERE lead_id=?', (lead_id,))}
+    out = [r for r in core.rows(db, 'SELECT url, kind, anchor FROM site_links WHERE lead_id=? AND fetched=0', (lead_id,))
+           if _url_key(normalize_url(r['url'])) not in have]
+    out.sort(key=lambda r: -topic_score(r['url'], r['anchor'] or '')[0])
+    return out
+
+
 # ============================================================== public API
 
 def crawl_lead_pages(lead, max_pages: int = 10, refresh: bool = False,
@@ -1868,6 +1891,7 @@ def crawl_lead(db: sqlite3.Connection, lead, max_pages: int = 10, refresh: bool 
     """Crawl lead['website'] into the pages table. Returns the per-lead report."""
     pages, report = crawl_lead_pages(lead, max_pages=max_pages, refresh=refresh, fetcher=fetcher)
     store_pages(db, report['lead_id'], pages)
+    store_links(db, report['lead_id'], report.get('unfetched_links'))
     return report
 
 
@@ -1936,6 +1960,7 @@ def crawl_many(db: sqlite3.Connection, leads, workers: int = 8, max_pages: int =
             for fut in as_completed(futs):
                 for pages, rep in fut.result():
                     store_pages(db, rep['lead_id'], pages)
+                    store_links(db, rep['lead_id'], rep.get('unfetched_links'))
                     reports.append(rep)
                     if progress:
                         progress(rep)

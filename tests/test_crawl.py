@@ -771,3 +771,15 @@ def test_best_page_date_prefers_printed_date():
     assert C.best_page_date('2020-01', '2024-05-01', None) == '2020-01'
     assert C.best_page_date(None, '2021-01-01', '2024-05-01') == '2024-05-01'
     assert C.best_page_date(None) is None
+
+
+def test_unfetched_links_stored_and_filtered(tmp_path):
+    import json
+    from lead_scraper import core, crawl
+    db = core.connect(tmp_path / 't.sqlite')
+    crawl.store_links(db, 'L1', [{'url': 'https://m.de/a', 'kind': 'news', 'text': 'A'},
+                                 {'url': 'https://m.de/b', 'kind': 'tenant', 'text': 'B'}])
+    db.execute('INSERT INTO pages(id,lead_id,url,kind,blocks_json) VALUES(?,?,?,?,?)',
+               ('p', 'L1', 'https://www.m.de/a/', 'news', json.dumps([])))
+    db.commit()
+    assert [l['url'] for l in crawl.unfetched_links(db, 'L1')] == ['https://m.de/b']     # /a is a page now

@@ -364,11 +364,13 @@ GAP_FMT = _schema('gap_search', {
 # Gap search in rounds (PLAN 5.1 step 7b, decided 7 Dec 2026): round 1 is broad (every missing KPI,
 # every keyword, as many pages about the company as possible, a cheap model); rounds 2 and 3 ask only
 # for what is still missing, told which pages were already read (a stronger model).
-GAP_ROUNDS = (
+_ALL_ROUNDS = (
     {'round': 1, 'step': 'search.gap', 'model': os.environ.get('LS_GAP1_MODEL', 'gpt-6-luna'), 'max_urls': 10},
     {'round': 2, 'step': 'search.gap2', 'model': os.environ.get('LS_GAP2_MODEL', 'gpt-5.4-mini'), 'max_urls': 6},
     {'round': 3, 'step': 'search.gap3', 'model': os.environ.get('LS_GAP3_MODEL', 'gpt-5.4-mini'), 'max_urls': 6},
 )
+# LS_GAP_ROUNDS: how many rounds run (default 2; round 3 stays available, 8 Dec 2026)
+GAP_ROUNDS = _ALL_ROUNDS[:max(1, min(3, int(os.environ.get('LS_GAP_ROUNDS', 2))))]
 TRIED_IN_PROMPT = 25        # already-read URLs listed in rounds 2 and 3
 # One web search per round (decided 7 Dec 2026). Cap 1 alone still gave 2 searches (mini and luna);
 # with this sentence mini ran exactly 1 search with several queries.

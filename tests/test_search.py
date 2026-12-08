@@ -195,7 +195,8 @@ def test_gap_rounds_broad_first_then_missing_only():
     p2 = search.gap_prompt(lead, [5], 6, 2, ['https://muster-hv.de/mieter', 'https://jobs.example/x'])
     assert 'Search round 2' in p2 and 'https://muster-hv.de/mieter' in p2 and 'do not return' in p2
     assert 'KPI 5:' in p2 and 'KPI 8:' not in p2
-    assert [r['model'] for r in search.GAP_ROUNDS] == ['gpt-6-luna', 'gpt-5.4-mini', 'gpt-5.4-mini']
+    assert [r['model'] for r in search._ALL_ROUNDS] == ['gpt-6-luna', 'gpt-5.4-mini', 'gpt-5.4-mini']
+    assert len(search.GAP_ROUNDS) == 2          # LS_GAP_ROUNDS default (round 3 off)
 
 
 def test_round_prompt_puts_missing_scoring_kpis_first_extras_after():
