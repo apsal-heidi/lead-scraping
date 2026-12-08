@@ -30,3 +30,26 @@ def test_parse_error():
 def test_cost_half_tokens_full_search():
     c = batchtest.batch_cost('gpt-5.4-mini', 1_000_000, 0, 3)
     assert abs(c - (0.75 * 0.5 + 0.03)) < 1e-9
+
+
+def _ext(output_text, status='completed'):
+    return {'custom_id': 'L:qualify', 'response': {'status_code': 200, 'body': {
+        'status': status, 'model': 'gpt-5.4-mini', 'completed_at': 100,
+        'output': [{'type': 'message', 'content': [{'type': 'output_text', 'text': output_text}]}],
+        'usage': {'input_tokens': 500, 'output_tokens': 50}}}}
+
+
+def test_parse_extract_ok():
+    r = batchtest.parse_extract_line(_ext(json.dumps({'facts': [{}, {}], 'contacts': [{}], 'website_check': None})))
+    assert r['ok'] and r['facts'] == 2 and r['contacts'] == 1 and r['input_tokens'] == 500
+
+
+def test_parse_extract_bad():
+    assert 'schema' in batchtest.parse_extract_line(_ext('{"x": 1}'))['error']
+    assert 'invalid JSON' in batchtest.parse_extract_line(_ext('nope'))['error']
+    assert batchtest.parse_extract_line({'custom_id': 'a', 'response': {'status_code': 500, 'body': {}}})['error']
+
+
+def test_percentiles():
+    t = batchtest.percentile_times([60, 120, 180, 240, 600], 0)
+    assert t == {'first': 1.0, 'p50': 3.0, 'p90': 10.0, 'p100': 10.0}
