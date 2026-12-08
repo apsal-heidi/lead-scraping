@@ -6,7 +6,7 @@ import pytest
 from lead_scraper import export, score
 from test_score import TODAY, Fx
 
-SALES_COLS = ['Tier', 'Firma', 'Bezirk/PLZ', 'Städte', 'Website', 'Segment', 'Wohnungen', 'Ansprechpartner', 'Rolle',
+SALES_COLS = ['Tier', 'Firma', 'Bezirk/PLZ', 'Weitere Städte', 'Website', 'Segment', 'Wohnungen', 'Ansprechpartner', 'Rolle',
               'Verwaltungsart', 'Zuständigkeit', 'Telefon direkt', 'E-Mail direkt', 'LinkedIn', 'Telefon Zentrale',
               'E-Mail Zentrale', 'E-Mail (geraten)', 'Weitere Kontakte', 'Gesprächsnotizen', 'Fragen',
               'Eigentümer / Gruppe', 'Ereignisse', 'Verband', 'Fit', 'Access', 'Quellen', 'Angerufen am', 'Richtige Person erreicht? (ja/nein)',
@@ -64,7 +64,7 @@ def test_sales_row_content(fx):
     assert row['Verwaltungsart'] == 'WEG' and row['Zuständigkeit'] == 'Altona'
     assert row['Telefon direkt'] == '040 1234567-22' and row['Telefon Zentrale'] == '040 1234567'
     assert row['E-Mail Zentrale'] == 'info@muster-hv.de'
-    assert row['Verband'] == 'VDIV' and row['Städte'] == '' and row['E-Mail (geraten)'] == ''
+    assert row['Verband'] == 'VDIV' and row['Weitere Städte'] == '' and row['E-Mail (geraten)'] == ''
     assert row['Gesprächsnotizen'].startswith('• Zähler werden vor Ort abgelesen')
     assert row['Fragen'] == 'Vertragsende'
     assert row['Fit'] == 35 + 15 + 10 + 5 and row['Access'] == 100
@@ -216,10 +216,19 @@ def _an(fx, **context):
     return an
 
 
-def test_sales_cities_only_when_multiple(fx):
-    assert _cell(_an(fx, cities=['Hamburg']), 'Städte') == ''
-    assert _cell(_an(fx, cities=[]), 'Städte') == ''
-    assert _cell(_an(fx, cities=['Hamburg', 'Lübeck', 'Hamburg', 'Elmshorn']), 'Städte') == '3: Hamburg, Lübeck, Elmshorn'
+def test_sales_weitere_staedte_excludes_hq_city(fx):
+    W = 'Weitere Städte'
+    assert _cell(_an(fx, other_cities=[]), W) == ''
+    assert _cell(_an(fx, other_cities=['Lübeck', 'Elmshorn']), W) == '2: Lübeck, Elmshorn'
+    hq = {'postcode': '50667', 'city': 'Köln', 'url': 'https://x.de/impressum', 'quote': 'q'}
+    assert _cell(_an(fx, hq=hq, other_cities=['Hamburg']), 'Bezirk/PLZ') == '50667 Köln'
+    assert _cell(_an(fx, hq=hq, other_cities=['Hamburg']), W) == '1: Hamburg'
+    assert _cell(_an(fx, hq=None, other_cities=[]), 'Bezirk/PLZ') == ' '.join(
+        x for x in (fx_lead(fx, 'postcode'), fx_lead(fx, 'city')) if x)
+
+
+def fx_lead(fx, col):
+    return (export._view(fx.db, 'L1', TODAY)['lead'].get(col) or '').strip()
 
 
 def test_sales_owner_and_events(fx):

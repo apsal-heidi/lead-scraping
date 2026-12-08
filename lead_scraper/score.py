@@ -11,6 +11,7 @@ import json
 import re
 from datetime import date
 
+from .context import _city_key, hq_fact
 from .core import SEGMENTS, jdump, norm, now, phone_key, rows
 
 # ---------------------------------------------------------------- labels (German, for sales)
@@ -231,6 +232,8 @@ def analyse(db, lead_id: str, today: date | None = None) -> dict:
     _gaps(an)
     an['dir_member'] = bool(rows(db, "SELECT 1 FROM facts WHERE lead_id=? AND pass='directory' LIMIT 1", (lead_id,)))
     _tier(an)
+    an['hq'] = hq_fact(lead, rows(db, "SELECT id, url, kind, page_date, blocks_json FROM pages WHERE lead_id = ? "
+                                  "AND (kind = 'impressum' OR url LIKE '%impressum%')", (lead_id,)))
     an['context'] = context_summary(an)
     return an
 
@@ -486,6 +489,14 @@ def context_summary(an: dict) -> dict:
         c = norm(f['v'].get('city'))
         if c and c.casefold() not in {x.casefold() for x in cities}:
             cities.append(c)
+    hq = an.get('hq')
+    hq_key = _city_key(hq['city'] if hq else lead.get('city'))
+    other, seen = [], set()
+    for c in cities:
+        k = _city_key(c)
+        if k != hq_key and not k.startswith(hq_key + '-') and not hq_key.startswith(k + '-') and k not in seen:
+            seen.add(k)
+            other.append(c)
     own = valid.get(14, [])
     vc = [f for f in own if f['v'].get('ownership') == 'vc_pe_owned']
     owner = (vc or own or [None])[0]
@@ -495,7 +506,8 @@ def context_summary(an: dict) -> dict:
         link = json.loads(lead.get('broker_link') or '{}')
     except (TypeError, ValueError):
         pass
-    return {'digital': dig[0] if dig else None, 'digital_all': dig, 'cities': cities, 'owner': owner,
+    return {'digital': dig[0] if dig else None, 'digital_all': dig, 'cities': cities, 'hq': hq,
+            'other_cities': other, 'owner': owner,
             'events': events, 'broker': lead.get('broker'), 'broker_relation': lead.get('broker_relation'),
             'broker_link': link}
 

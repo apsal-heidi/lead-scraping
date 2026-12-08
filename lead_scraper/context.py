@@ -146,6 +146,41 @@ def office_facts(lead: dict, pages: list[dict]) -> list[dict]:
     return out
 
 
+LEGAL_FORM = re.compile(r'\b(?:GmbH|mbH|e\.\s?K\.|eG|AG|KG|UG|OHG|GbR|SE)\b|Sitz|Anschrift|Geschäftssitz|Hauptsitz|Verantwortlich', re.I)
+HQ_SKIP = re.compile(r'gehostet|hosting|host(?:ed|er)|ionos|strato|prüfungsverband|verband|digital|agentur|design|'
+                     r'entwicklung|technische umsetzung|datenschutzbeauftragt|streitbeilegung|schlichtung', re.I)
+HQ_BRANCH = re.compile(r'niederlassung|filiale|zweigstelle|\boffice\b|büro|standort', re.I)
+STREET_RX = re.compile(r'([A-ZÄÖÜ][\wäöüß.\- ]{2,40}?\s\d+\s?[a-z]?)\s*[,·|\n]?\s*$')
+
+
+def hq_fact(lead: dict, pages: list[dict]) -> dict | None:
+    """Headquarters = legal seat from the Impressum (code only): first postcode + city in a block naming the
+    company or a legal form / "Sitz" wording, else the first match outside NOT_OFFICE blocks.
+    Returns {'postcode','city','url','quote'} or None."""
+    imp = [p for p in pages if p.get('kind') == 'impressum'] or [p for p in pages if 'impressum' in p['url'].lower()]
+    name = _city_key(lead.get('name'))
+    first = name.split(' ')[0] if name else ''
+    fallback = None
+    for p in imp:
+        for b in _blocks(p):
+            t = b['text']
+            if NOT_OFFICE.search(t) or HQ_SKIP.search(t):
+                continue
+            if HQ_BRANCH.search(t) and not re.search(r'sitz', t, re.I):
+                continue
+            m = CITY_RX.search(t)
+            if not m:
+                continue
+            hit = {'postcode': m.group('plz'), 'city': m.group('city'), 'url': p['url'], 'quote': _snip(t, m, 200)}
+            sm = STREET_RX.search(t[:m.start()])
+            if sm:
+                hit['street'] = norm(sm.group(1))
+            if LEGAL_FORM.search(t) or (len(first) >= 4 and first in _city_key(t)):
+                return hit
+            fallback = fallback or hit
+    return fallback
+
+
 def _acquirer_in(text: str):
     for a in ACQUIRERS:
         m = re.search(a['alias'], text, re.I)

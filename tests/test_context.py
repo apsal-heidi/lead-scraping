@@ -41,6 +41,26 @@ def test_offices_outside_home_city_only():
     assert cities == ['Bonn', 'Düsseldorf']
 
 
+def test_hq_company_block_skips_court_agency_and_branch():
+    imp = page('p1', 'impressum', 'https://m.de/impressum',
+               'Webdesign und Umsetzung: Pixel GmbH, Hafenstr. 1, 20457 Hamburg',
+               'Amtsgericht Düsseldorf HRB 1, 40213 Düsseldorf',
+               'Büro Bonn · Markt 2 · 53111 Bonn',
+               'Muster Hausverwaltung GmbH · Ringstr. 1 · 50667 Köln · Tel. 0221 1')
+    hq = context.hq_fact(LEAD, [imp])
+    assert (hq['postcode'], hq['city'], hq['url']) == ('50667', 'Köln', 'https://m.de/impressum')
+    assert hq['street'] == 'Ringstr. 1'
+
+
+def test_hq_sitz_wording_fallback_and_none():
+    lead = {'id': 'L1', 'name': 'Xyz', 'city': 'Bonn'}
+    sitz = page('p1', 'impressum', 'https://m.de/impressum', 'Sitz der Gesellschaft: 80331 München')
+    assert context.hq_fact(lead, [sitz])['city'] == 'München'
+    plain = page('p2', 'other', 'https://m.de/impressum.html', 'Kontakt 20095 Hamburg')
+    assert context.hq_fact(lead, [plain])['city'] == 'Hamburg'            # URL fallback, first match
+    assert context.hq_fact(lead, [page('p3', 'home', 'https://m.de/', 'Ringstr. 1, 50667 Köln')]) is None
+
+
 @pytest.mark.parametrize('name,text,expect,status', [
     ('Muster HV', 'Ein Unternehmen der Buena Gruppe', ('vc_pe_owned', 'Buena'), 'found'),
     ('Muster HV', 'Die Muster HV ist Teil der Vality Group. Das heißt für Sie', ('group', 'Vality Group'), 'found'),
@@ -80,3 +100,15 @@ def test_digital_apps_and_hybrid_meeting():
     assert context.DIGITAL['tool'].search('Die Immo42 Apps - die mobile Hausverwaltung.')
     assert context.DIGITAL['process'].search('Moderation von Eigentümerversammlungen – auf Wunsch auch als Hybridversammlung')
     assert not context.DIGITAL['tool'].search('Wir sind ein engagiertes Team aus Architekten')
+
+
+def test_other_cities_exclude_hq_and_keep_discovery_city():
+    from lead_scraper import score
+    f13 = lambda c: {'v': {'city': c}}
+    an = {'lead': {'city': 'Hamburg', 'postcode': '20095'}, 'valid': {13: [f13('Köln'), f13('Köln'), f13('Bonn')]},
+          'hq': {'postcode': '50667', 'city': 'Köln'}}
+    assert score.context_summary(an)['other_cities'] == ['Hamburg', 'Bonn']
+    an['hq'] = None
+    assert score.context_summary(an)['other_cities'] == ['Köln', 'Bonn']
+    an['valid'] = {}
+    assert score.context_summary(an)['other_cities'] == []

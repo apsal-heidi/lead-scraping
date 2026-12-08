@@ -20,7 +20,7 @@ from .score import (ROLE_LABEL, _closeness, TIER_ORDER, TYPE_LABEL, _personal_ph
 EXPORTS = DATA / 'exports'
 
 SALES_HEADER = [
-    'Tier', 'Firma', 'Bezirk/PLZ', 'Städte', 'Website', 'Segment', 'Wohnungen', 'Ansprechpartner', 'Rolle',
+    'Tier', 'Firma', 'Bezirk/PLZ', 'Weitere Städte', 'Website', 'Segment', 'Wohnungen', 'Ansprechpartner', 'Rolle',
     'Verwaltungsart', 'Zuständigkeit', 'Telefon direkt', 'E-Mail direkt', 'LinkedIn', 'Telefon Zentrale',
     'E-Mail Zentrale', 'E-Mail (geraten)', 'Weitere Kontakte',
     'Gesprächsnotizen', 'Fragen', 'Eigentümer / Gruppe', 'Ereignisse', 'Verband',
@@ -209,8 +209,13 @@ def _direct_email(an: dict, c: dict) -> str:
 
 
 def _cities_text(an: dict) -> str:
-    cities = list(dict.fromkeys((an.get('context') or {}).get('cities') or []))
-    return f"{len(cities)}: {', '.join(cities)}" if len(cities) > 1 else ''
+    cities = list(dict.fromkeys((an.get('context') or {}).get('other_cities') or []))
+    return f"{len(cities)}: {', '.join(cities)}" if cities else ''
+
+
+def _bezirk_text(an: dict) -> str:
+    src = (an.get('context') or {}).get('hq') or an['lead']
+    return ' '.join(x for x in (norm(src.get('postcode')), norm(src.get('city'))) if x)
 
 
 def _owner_text(an: dict) -> str:
@@ -249,7 +254,7 @@ def sales_row(an: dict) -> list:
     zust = norm(c.get('responsibility')) if c else ''
     gaps = (s.get('research_gaps') or '').removeprefix('Fragen: ')
     return [
-        s['tier'], lead['name'], ' '.join(x for x in (norm(lead.get('postcode')), norm(lead.get('city'))) if x),
+        s['tier'], lead['name'], _bezirk_text(an),
         _cities_text(an),
         lead.get('website') or '',
         ', '.join(SEGMENT_DE[x] for x in an['segments']),
