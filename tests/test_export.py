@@ -42,7 +42,7 @@ def fx(tmp_path):
                'geography': None}, lead='L3')
     f.contact('Max Muster', 'CEO_owner', lead='L3')
     # L4: tier C, no segment; L5 excluded
-    f.lead('L4', name='Deich GmbH', main_phone=None, general_email=None)
+    f.lead('L4', name='Deich Hausverwaltung', main_phone=None, general_email=None)
     f.lead('L5', name='Makler XY', excluded='broker')
     score.score_all(f.db, TODAY)
     return f
@@ -51,7 +51,7 @@ def fx(tmp_path):
 def test_sales_header_and_order(fx):
     data = export.sales_rows(fx.db, 'b1', today=TODAY)
     assert data[0] == SALES_COLS
-    assert [r[1] for r in data[1:]] == ['Alster Verwaltung', 'Chaussee Wohnen', 'Binnen Immobilien', 'Deich GmbH']
+    assert [r[1] for r in data[1:]] == ['Alster Verwaltung', 'Chaussee Wohnen', 'Binnen Immobilien', 'Deich Hausverwaltung']
     assert all(len(r) == len(SALES_COLS) for r in data)
 
 
@@ -76,7 +76,7 @@ def test_sales_unknown_size_and_no_contact(fx):
     assert rows['Binnen Immobilien']['Wohnungen'] == ''
     assert rows['Chaussee Wohnen']['Wohnungen'] == 'mind. 60'
     assert rows['Binnen Immobilien']['Telefon direkt'] == ''          # no personal number
-    d = rows['Deich GmbH']
+    d = rows['Deich Hausverwaltung']
     assert d['Tier'] == 'C' and d['Ansprechpartner'] == '' and d['Access'] == 0
 
 
@@ -130,7 +130,7 @@ def _tiered(tmp_path, n_a, n_b, n_c):
     for t, n in (('A', n_a), ('B', n_b), ('C', n_c)):
         for i in range(n):
             lid = f'{t}{i:02d}'
-            f.lead(lid, name=lid)
+            f.lead(lid, name=f'{lid} Verwaltung')
             if t in 'AB':
                 f.seg(lead=lid)
                 f.fact(5, {'setup': 'not_remote_readable' if t == 'A' else 'retrofit_planned'}, lead=lid)
@@ -194,7 +194,7 @@ def test_full_view_context_columns(fx):
     score.score_lead(fx.db, 'L1', TODAY)                    # the score step runs before the export
     leads, contacts, evidence = export.full_rows(fx.db, 'b1', TODAY)
     row = dict(zip(leads[0], leads[1 + [r[leads[0].index('lead_id')] for r in leads[1:]].index('L1')]))
-    assert row['Tier'] == 'C' and row['Forced tier C'] == 'broker'
+    assert row['Tier'] == 'C' and row['Forced tier'] == 'vc_pe_owned'   # VC/PE wins over broker
     assert row['Broker relation'] == 'broker_sister_pm: Schmidt HV GmbH | https://s-hv.de | Hamburg | Lead S1'
     assert row['Owner'].startswith('vc_pe_owned: Buena (Quelle: KPMG Law') and 'kpmg-law.de/x' in row['Owner']
     assert row['Digital'] == 'yes: casavi'

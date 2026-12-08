@@ -173,10 +173,9 @@ def step_sample_priority(db, batch, tag, size):
 def _likely_split(db, rows_):
     """(likely managers, other) ids: category property_management / housing_cooperative, association
     member, a management term in the name, or name classifier = property_manager."""
-    from lead_scraper.discovery import MGMT_TERM_RX, fold
     members = {r['lead_id'] for r in core.rows(db, "SELECT DISTINCT lead_id FROM facts WHERE pass='directory'")}
-    likely = [r['id'] for r in rows_ if r['category'] in PRIORITY_CATEGORIES or r['id'] in members
-              or MGMT_TERM_RX.search(fold(r['name'])) or r['name_label'] == 'property_manager']
+    from lead_scraper.score import likely_manager
+    likely = [r['id'] for r in rows_ if likely_manager(r, r['id'] in members)]
     ls = set(likely)
     return likely, [r['id'] for r in rows_ if r['id'] not in ls]
 
@@ -460,7 +459,7 @@ def missing_kpis(db, lead_id):
     return [k for k in SEARCH_KPIS if k not in found]
 
 
-FORCED_C_KPIS = (5, 7, 8)          # lighter search for forced tier C leads (PLAN 5.1 step 7b)
+FORCED_C_KPIS = (5, 7, 8)          # lighter search for brokers (tier D) and VC/PE-owned leads (tier C) (PLAN 5.1 step 7b)
 
 
 def context_missing(db, lead, round_: int = 1) -> list[int]:
@@ -503,7 +502,7 @@ def deep_lead(lead):
         # 7b. web search in rounds: broad first, then only what is still missing (PLAN 5.1 step 7b)
         miss, new, rounds = missing_kpis(db, lead['id']), [], 0
         deep_read, last_got = set(topic['page_ids']), []
-        forced = forced_c(db, lead)           # brokers, VC/PE-owned: tier C anyway, so one light round
+        forced = forced_c(db, lead)           # brokers (tier D), VC/PE-owned (tier C): not worth a full search, so one light round
         for rd in search.GAP_ROUNDS:
             todo = missing_kpis(db, lead['id'])
             if forced:
@@ -578,13 +577,40 @@ def _deep_guarded(lead, guard):
     return r
 
 
-def step_deep(db, batch, limit=None, workers=8, guard=None, retry_failed=False):
+def deep_pool(db, batch, limit=None, order=None, rerun=False, skip=None):
+    """Leads for the deep pass. Default: qualify_done in id order. order='priority' (8 Dec 2026): current
+    tier A, B, C, D; within a tier Fit desc, Access desc, id. rerun adds deep_done leads (full rerun).
+    A lead without a scores row is analysed in memory (nothing written) and ranked by that result."""
+    if order not in (None, 'priority'):
+        raise ValueError(f'unknown deep order {order!r}')
+    if order is None and not rerun:
+        return _leads(db, batch, status='qualify_done', limit=limit, skip=skip)
+    pool = _leads(db, batch, status='qualify_done', skip=skip)
+    if rerun:
+        pool += _leads(db, batch, status='deep_done', skip=skip)
+    if order == 'priority':
+        from lead_scraper import score
+        stored = {r['lead_id']: r for r in core.rows(db, 'SELECT lead_id, tier, fit, access FROM scores')}
+
+        def key(l):
+            sc = stored.get(l['id'])
+            if not sc or sc['tier'] is None:
+                sc = score.analyse(db, l['id'])
+                sc = {'tier': sc['tier'], 'fit': sc['fit'], 'access': sc['access']}
+            return (score.TIER_ORDER.get(sc['tier'], 9), -(sc['fit'] or 0), -(sc['access'] or 0), l['id'])
+        pool.sort(key=key)
+    else:
+        pool.sort(key=lambda l: l['id'])
+    return pool[:int(limit)] if limit else pool
+
+
+def step_deep(db, batch, limit=None, workers=8, guard=None, retry_failed=False, order=None, rerun=False):
     """Deep pass (PLAN 5.1 step 7) for qualified, non-excluded leads, in batch order. Errors are recorded
     in lead_failures (lead stays qualify_done, retried next run; retry_failed = only those)."""
     from concurrent.futures import ThreadPoolExecutor
     gave = set() if retry_failed else core.gave_up_ids(db, 'deep')
-    gave_up = len(gave & {l['id'] for l in _leads(db, batch, status='qualify_done')})
-    todo = _leads(db, batch, status='qualify_done', limit=None if retry_failed else limit, skip=gave)
+    gave_up = len(gave & {l['id'] for l in deep_pool(db, batch, order=order, rerun=rerun)})
+    todo = deep_pool(db, batch, limit=None if retry_failed else limit, order=order, rerun=rerun, skip=gave)
     if retry_failed:
         failed = core.failed_ids(db, 'deep')
         todo = [l for l in todo if l['id'] in failed][:limit or None]
@@ -603,10 +629,10 @@ def step_deep(db, batch, limit=None, workers=8, guard=None, retry_failed=False):
     return out
 
 
-def estimate_cost(db, batch, step, limit=None, retry_failed=False):
+def estimate_cost(db, batch, step, limit=None, retry_failed=False, order=None, rerun=False):
     """Dry run for qualify / deep: leads x measured average cost per lead (constants in core)."""
     if step == 'deep':
-        n = len(_leads(db, batch, status='qualify_done', limit=limit))
+        n = len(deep_pool(db, batch, limit=limit, order=order, rerun=rerun))
         return {'step': step, 'leads': n, 'usd_per_lead': core.DEEP_USD, 'estimate_usd': round(n * core.DEEP_USD, 2)}
     todo = _leads(db, batch, status='not_started', limit=limit)
     if retry_failed:
@@ -775,6 +801,8 @@ def main(argv=None):
     p.add_argument('--test-leads', type=int, default=40)
     p.add_argument('--max-requests', type=int, default=60)
     p.add_argument('--dry-run', action='store_true')
+    p.add_argument('--order', choices=['priority'], help='deep: tier A, B, C, D; Fit, Access within a tier')
+    p.add_argument('--rerun', action='store_true', help='deep: also rerun leads that are already deep_done')
     p.add_argument('--retry-failed', action='store_true', help='qualify/deep: only leads recorded in lead_failures')
     p.add_argument('--budget-usd', type=float, help='qualify/deep: stop starting new leads at this spend (USD)')
     p.add_argument('--max-fail-pct', type=float, help='qualify/deep: stop starting new leads above this failure rate (%%)')
@@ -803,11 +831,12 @@ def main(argv=None):
     elif a.step == 'sample_m4b':
         r = step_sample_m4b(db, a.batch, a.sample or 'm4b-deep', a.size if a.size != 150 else 250, a.multi_cap)
     elif a.step in ('qualify', 'deep') and a.dry_run:
-        r = estimate_cost(db, a.batch, a.step, a.limit, a.retry_failed)
+        r = estimate_cost(db, a.batch, a.step, a.limit, a.retry_failed, a.order, a.rerun)
     elif a.step == 'qualify':
         r = step_qualify(db, a.batch, a.limit, a.workers, guard=_guard(a), retry_failed=a.retry_failed)
     elif a.step == 'deep':
-        r = step_deep(db, a.batch, a.limit, a.workers, guard=_guard(a), retry_failed=a.retry_failed)
+        r = step_deep(db, a.batch, a.limit, a.workers, guard=_guard(a), retry_failed=a.retry_failed,
+                      order=a.order, rerun=a.rerun)
     elif a.step == 'cache':
         r = step_cache(db, a.prune, a.days, a.apply)
     elif a.step == 'context':

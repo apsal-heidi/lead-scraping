@@ -480,7 +480,7 @@ def test_score_all_counts_and_skips_excluded(fx):
     fx.meter('not_remote_readable')
     fx.lead('L2')
     fx.lead('L3', excluded='broker')
-    assert score.score_all(fx.db, TODAY) == {'A': 1, 'B': 0, 'C': 1}
+    assert score.score_all(fx.db, TODAY) == {'A': 1, 'B': 0, 'C': 1, 'D': 0}
     assert {r['lead_id'] for r in core.rows(fx.db, 'SELECT lead_id FROM scores')} == {'L1', 'L2'}
 
 
@@ -505,7 +505,45 @@ def test_broker_forced_c_fit_kept(fx):
     fx.seg(); fx.meter('not_remote_readable')
     fx.db.execute("UPDATE leads SET broker='name' WHERE id='L1'")
     a = fx.an()
-    assert a['tier'] == 'C' and a['forced_c'] == 'broker' and a['fit'] >= 35
+    assert a['tier'] == 'D' and a['tier_d'] == 'broker' and a['forced_c'] is None and a['fit'] >= 35
+
+
+def test_broker_tier_d_even_with_manager_name_and_any_relation(fx):
+    fx.db.execute("UPDATE leads SET broker='name', broker_relation='broker_sister_pm' WHERE id='L1'")
+    assert fx.an()['tier'] == 'D'
+
+
+def test_non_manager_without_segment_is_d(fx):
+    fx.db.execute("UPDATE leads SET name='Schmidt Elektrotechnik GmbH' WHERE id='L1'")
+    a = fx.an()
+    assert a['tier'] == 'D' and a['tier_d'] == 'non_manager'
+
+
+def test_non_manager_with_segment_is_not_d(fx):
+    fx.db.execute("UPDATE leads SET name='Schmidt Elektrotechnik GmbH' WHERE id='L1'")
+    fx.seg()
+    assert fx.an()['tier'] == 'C'
+
+
+def test_non_manager_signals_keep_c(fx):
+    fx.db.execute("UPDATE leads SET name='Schmidt GmbH', category='property_management' WHERE id='L1'")
+    assert fx.an()['tier'] == 'C'
+    fx.db.execute("UPDATE leads SET category=NULL, name_label='property_manager' WHERE id='L1'")
+    assert fx.an()['tier'] == 'C'
+    fx.db.execute("UPDATE leads SET name_label=NULL WHERE id='L1'")
+    assert fx.an()['tier'] == 'D'
+    fx.db.execute("INSERT INTO facts(id,lead_id,kpi,value_json,status,pass) VALUES('dm','L1',11,'{}','found','directory')")
+    assert fx.an()['tier'] == 'C'                       # association member
+
+
+def test_manager_without_segment_is_c(fx):
+    assert fx.an()['tier'] == 'C' and fx.an()['tier_d'] is None
+
+
+def test_vc_pe_non_manager_stays_c(fx):
+    fx.db.execute("UPDATE leads SET name='Schmidt GmbH' WHERE id='L1'")
+    fx.fact(14, {'ownership': 'vc_pe_owned', 'owner': 'Buena'})
+    assert fx.an()['tier'] == 'C'
 
 
 def test_vc_pe_owned_forced_c(fx):

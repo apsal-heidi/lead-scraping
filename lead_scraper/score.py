@@ -43,7 +43,9 @@ BILLING_FIT_LABEL = {'external_provider': 'Abrechnung extern', 'mixed': 'Abrechn
 ERP_POINTS = 5                       # KPI 8b, under billing method
 TENANT_POINTS = 5                    # KPI 9, recent metering complaints in reviews (decided 3 Dec 2026)
 IN_HOUSE = {'in_house', 'in-house', 'inhouse', 'intern', 'eigenregie'}
-TIER_ORDER = {'A': 0, 'B': 1, 'C': 2}
+TIER_ORDER = {'A': 0, 'B': 1, 'C': 2, 'D': 3}
+TIERS = tuple(TIER_ORDER)
+MANAGER_CATEGORIES = ('property_management', 'housing_cooperative')
 
 
 # ---------------------------------------------------------------- small helpers
@@ -222,6 +224,7 @@ def analyse(db, lead_id: str, today: date | None = None) -> dict:
     _access(an, _load_contacts(db, lead_id))
     an['status'] = {k: kpi_status(an, k) for k in range(1, 12)}
     _gaps(an)
+    an['dir_member'] = bool(rows(db, "SELECT 1 FROM facts WHERE lead_id=? AND pass='directory' LIMIT 1", (lead_id,)))
     _tier(an)
     an['context'] = context_summary(an)
     return an
@@ -483,21 +486,40 @@ def context_summary(an: dict) -> dict:
             'broker_link': link}
 
 
+def likely_manager(lead: dict, dir_member: bool) -> bool:
+    """Looks like a property manager: category, association member, management term in the name,
+    or name classifier (same rule as pipeline._likely_split)."""
+    from .discovery import MGMT_TERM_RX, fold
+    return bool(lead.get('category') in MANAGER_CATEGORIES or dir_member
+                or MGMT_TERM_RX.search(fold(lead.get('name') or '')) or lead.get('name_label') == 'property_manager')
+
+
 def forced_c(an: dict) -> str | None:
-    """Reason a lead is always tier C (PLAN 2.4, 7 Dec 2026): brokers, and leads owned by a
-    VC- or private-equity-funded acquirer (they buy metering by tender)."""
-    if an['lead'].get('broker'):
-        return 'broker'
+    """Reason a lead is always tier C (PLAN 2.4, 7 Dec 2026): leads owned by a VC- or
+    private-equity-funded acquirer (they buy metering by tender). Brokers are tier D (8 Dec 2026)."""
     if any(f['v'].get('ownership') == 'vc_pe_owned' for f in an['valid'].get(14, [])):
         return 'vc_pe_owned'
+    return None
+
+
+def tier_d_reason(an: dict) -> str | None:
+    """Tier D (8 Dec 2026): brokers (any relation), and leads that are not property managers (do not look
+    like one and no segment found). A VC/PE-owned lead stays C."""
+    if an['lead'].get('broker'):
+        return 'broker'
+    if not an['segments'] and not likely_manager(an['lead'], an.get('dir_member', False)):
+        return 'non_manager'
     return None
 
 
 def _tier(an: dict) -> None:
     seg = bool(an['segments'])
     an['forced_c'] = forced_c(an)
+    an['tier_d'] = None if an['forced_c'] else tier_d_reason(an)
     if an['forced_c']:
         an['tier'] = 'C'
+    elif an['tier_d']:
+        an['tier'] = 'D'
     elif seg and (an['meter_in_person'] or an['contract_hot']):
         an['tier'] = 'A'
     elif seg and an['fit'] >= 15:
@@ -547,7 +569,7 @@ def score_all(db, today: date | None = None, batch: str | None = None, sample: s
         sql, args = sql + ' AND batch = ?', (batch,)
     if sample is not None:
         sql, args = sql + ' AND sample = ?', (*args, sample)
-    counts = {'A': 0, 'B': 0, 'C': 0}
+    counts = {t: 0 for t in TIERS}
     for r in rows(db, sql + ' ORDER BY id', args):
         counts[score_lead(db, r['id'], today, commit=False)['tier']] += 1
     db.commit()

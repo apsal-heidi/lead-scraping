@@ -55,7 +55,7 @@ Work runs in two stages, in this order:
 | Exclusions | One list, used everywhere (4.3): metering competitors, cleaning firms, commercial-only managers, closed businesses, and businesses that are not property managers at all (e.g. a fashion showroom filed under real estate). Managers with both apartments and commercial property are kept. Caretakers are kept and flagged, decided case by case. |
 | Research order | Collect and filter first, then research. The Deep pass runs on **every** non-excluded lead, in wave order, not Fit order. The budget is a safety stop only. |
 | Scores | Fit and Access (2.4). Fit order: meters read in person > contract end > billing method > rest. Tender = weakest contract-end signal (2 points). Billing: external 15 > mixed 12 > in-house 10; ERP named +5 (KPI 8b, 3 Dec 2026). Contract "hot" window: 12 months. Association scores once (VDIV 5, other 2); all memberships shown. Fit capped at 100. Tier A needs meters read in person or a contract signal. Access targets the **building manager** for every type, one best contact per type, no size dependence. |
-| Brokers (7 Dec 2026) | No longer excluded. Kept, flagged, checked for an own management arm or a sister management firm, and always tier C (2.4). A sister management firm is its own lead, scored normally; both rows show the relation. |
+| Brokers (7 Dec 2026) | No longer excluded. Kept, flagged, checked for an own management arm or a sister management firm, and always tier D (2.4; was C until 8 Dec 2026). A sister management firm is its own lead, scored normally; both rows show the relation. |
 | KPIs added (7 Dec 2026) | Digitalisation affinity (12), cities active (13), ownership (14), legal history (15). Flags, fields and call notes only: **0 Fit points**. A lead owned by a **VC- or private-equity-funded acquirer** (Buena, Theo, Erste Hausverwaltung/Odevo, COTINGA, …) is always tier C: these owners usually buy metering by tender, which Heidi doesn't want. Research for these KPIs is not limited to the company's own site: news, trade media and business pages count, always cited (2.2). |
 | Call notes | Per lead, in German: only valid, lead-specific points worth knowing before a call, built from evidence. No scripted sentences, no generic points, no fixed order (2.5). |
 
@@ -198,16 +198,18 @@ Notes on Fit:
 
 **Tiers (rule-based):**
 
-**Forced tier C** (7 Dec 2026): brokers (flag B, whatever the relation) and leads owned by a VC- or
-private-equity-funded acquirer (KPI 14 `vc_pe_owned`) are always tier C, even with meter or
-contract signals. Fit is still computed for sorting. A broker's sister management firm is its own
+**Forced tier C** (7 Dec 2026): leads owned by a VC- or private-equity-funded acquirer (KPI 14
+`vc_pe_owned`) are always tier C, even with meter or contract signals. **Tier D** (8 Dec 2026):
+brokers (flag B, whatever the relation) and non-managers, below C; they get the same light Deep
+pass as forced C and are researched last. Fit is still computed for sorting. A broker's sister management firm is its own
 lead and is tiered normally.
 
 | Tier | Rule |
 |---|---|
 | **A** | Not forced C, segment found **and** either meters read in person (`not_remote_readable`) **or** a contract signal (ends in under 12 months, or `switch_intent`) |
 | **B** | Not forced C, segment found, Fit ≥ 15, not A |
-| **C** | Everything else, including segment not found, brokers and VC/PE-owned leads |
+| **C** | Everything else, including segment not found and VC/PE-owned leads |
+| **D** | Brokers, and leads that are not property managers (no management signal in category, name or association list, and no segment found) (8 Dec 2026) |
 
 Expect a small A tier: in Berlin only ~2% had a meter-reading signal and under 1% a contract
 signal. Most leads sit in B or C until sales fills the gaps on calls.
@@ -333,7 +335,7 @@ contact + contact tier → **Personal contact number**, **Role**; metering + 202
 reading setup**, **Billing method**; metering provider → **Provider**; metering contract →
 **End of contract**; VDIV/BBU/BVI flags → **Association**.
 
-Kept and rebuilt: **Fit score, Access score, tiers A–C** (2.4).
+Kept and rebuilt: **Fit score, Access score, tiers A–D** (2.4).
 
 - Fit now follows the sheet KPIs in sales priority order. Segment became a gate instead of +25.
   Tiers are rule-based.
@@ -441,7 +443,7 @@ honest User-Agent.
    (e.g. "XY Immobilien" that only sells, or only manages offices) are caught by the website
    check in the Qualify pass (5.1 step 5).
 
-   **Brokers (Makler) are kept** (7 Dec 2026), flagged `broker`, and always tier C (2.4). The
+   **Brokers (Makler) are kept** (7 Dec 2026), flagged `broker`, and always tier D (2.4, 8 Dec 2026). The
    Qualify pass checks for an own management arm or a sister management firm (5.1 step 6b).
 
    **Caretaker firms (Hausmeisterservice) are kept, flagged `caretaker_check`.** Some also manage
@@ -606,7 +608,7 @@ scores, and sales decides whom to filter.
      - **Caps per step** (`search.STEP_CAPS`, `LS_CAP_<STEP>`): gpt-5.4-mini runs one search more than
        the cap (measured 7 Dec 2026: cap 1 → 2 searches, 2 → 3, 3 → 4); gpt-6-luna keeps to it. Each
        search costs $0.01 plus its content tokens, so the caps are set from the 33-lead test.
-     - **Forced tier C leads** (brokers, VC/PE-owned, 2.4) get a lighter gap call: only the broker
+     - **Forced tier C and tier D leads** (VC/PE-owned, brokers, non-managers, 2.4) get a lighter gap call: only the broker
        relation, ownership and the metering KPIs, with a lower cap. No lead is skipped.
    - **7c. LinkedIn profiles** (moved into the deep pass 3 Dec 2026; changed 7 Dec 2026):
      - **Public links first, for every named contact, no API cost:** linkedin.com/in/ links on the

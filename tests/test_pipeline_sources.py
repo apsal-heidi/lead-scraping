@@ -109,3 +109,125 @@ def test_forced_c_broker_gets_one_light_round(tmp_path, monkeypatch):
     r = pipeline.deep_lead(lead)
     assert r['forced_c'] == 'broker'
     assert asked == [(1, [5, 8, 14, 16])]
+
+
+# ---------------------------------------------------------------- priority deep run (8 Dec 2026)
+def _prio_db(tmp_path):
+    from lead_scraper import core, score
+    from test_score import Fx
+    f = Fx(tmp_path / 'p.sqlite')
+    # id, name, status, segment, broker, fit-giving meter
+    spec = [('d1', 'Schmidt Elektro', 'qualify_done', False, None),     # D non-manager
+            ('c1', 'Alpha Verwaltung', 'qualify_done', False, None),    # C
+            ('c2', 'Beta Verwaltung', 'deep_done', False, None),        # C
+            ('b1', 'Gamma Verwaltung', 'qualify_done', True, None),     # B (segment, fit 15 via billing)
+            ('a1', 'Delta Verwaltung', 'deep_done', True, None),        # A
+            ('a2', 'Eta Verwaltung', 'qualify_done', True, None),       # A, fit higher than a1
+            ('k1', 'Zeta Makler', 'qualify_done', True, 'name'),        # broker D
+            ('n1', 'Neu Verwaltung', 'not_started', False, None),
+            ('x1', 'Theta Verwaltung', 'qualify_done', False, None)]
+    for lid, name, st, seg, br in spec:
+        f.lead(lid, name=name, research_status=st, broker=br, batch='hamburg')
+        if seg:
+            f.seg(lead=lid)
+    f.fact(5, {'setup': 'not_remote_readable'}, lead='a1')
+    f.fact(5, {'setup': 'not_remote_readable'}, lead='a2')
+    f.billing('external_provider', lead='a2')
+    f.billing('external_provider', lead='b1')
+    f.db.execute("UPDATE leads SET excluded='duplicate' WHERE id='x1'")
+    f.db.commit()
+    return f
+
+
+def test_deep_pool_default_and_rerun(tmp_path):
+    from lead_scraper import pipeline
+    f = _prio_db(tmp_path)
+    ids = lambda **k: [l['id'] for l in pipeline.deep_pool(f.db, 'hamburg', **k)]
+    assert ids() == ['a2', 'b1', 'c1', 'd1', 'k1']                                     # id order, unchanged behaviour
+    assert sorted(ids(rerun=True)) == ['a1', 'a2', 'b1', 'c1', 'c2', 'd1', 'k1']   # not not_started / excluded
+
+
+def test_deep_pool_priority_order(tmp_path):
+    from lead_scraper import pipeline, score
+    f = _prio_db(tmp_path)
+    out = [l['id'] for l in pipeline.deep_pool(f.db, 'hamburg', order='priority', rerun=True)]
+    tiers = [score.analyse(f.db, i)['tier'] for i in out]
+    assert tiers == sorted(tiers)                                    # A.., B.., C.., D..
+    assert out[:2] == ['a2', 'a1']                                    # same tier: higher fit first
+    assert out[2] == 'b1' and set(out[3:5]) == {'c1', 'c2'} and set(out[5:]) == {'d1', 'k1'}
+    assert out[3:5] == ['c1', 'c2']                                   # equal fit/access: id order
+    assert [l['id'] for l in pipeline.deep_pool(f.db, 'hamburg', order='priority')] == ['a2', 'b1', 'c1', 'd1', 'k1']
+    assert len(pipeline.deep_pool(f.db, 'hamburg', order='priority', rerun=True, limit=3)) == 3
+    # no scores row written by the ordering
+    assert f.db.execute('SELECT count(*) FROM scores').fetchone()[0] == 0
+
+
+def test_deep_pool_uses_stored_scores_and_estimate(tmp_path):
+    from lead_scraper import core, pipeline
+    f = _prio_db(tmp_path)
+    f.db.execute("INSERT INTO scores(lead_id, tier, fit, access) VALUES('d1','A',99,0)")
+    f.db.commit()
+    assert pipeline.deep_pool(f.db, 'hamburg', order='priority')[0]['id'] == 'd1'
+    est = pipeline.estimate_cost(f.db, 'hamburg', 'deep', order='priority', rerun=True)
+    assert est['leads'] == 7 and est['estimate_usd'] == round(7 * core.DEEP_USD, 2)
+
+
+def test_step_deep_priority_rerun_runs_in_order(tmp_path, monkeypatch):
+    from lead_scraper import pipeline
+    f = _prio_db(tmp_path)
+    seen = []
+    monkeypatch.setattr(pipeline, 'deep_lead', lambda lead: seen.append(lead['id']) or {'id': lead['id']})
+    r = pipeline.step_deep(f.db, 'hamburg', limit=4, workers=2, order='priority', rerun=True)
+    assert r['deep_done'] == 4 and sorted(seen) == sorted(['a2', 'a1', 'b1', 'c1'])
+
+
+def test_deep_lead_rerun_is_idempotent(tmp_path, monkeypatch):
+    """A second deep_lead on a deep_done lead must not duplicate pages, facts, contacts or channels."""
+    import json
+    from lead_scraper import core, crawl, extract, linkedin, pipeline, search
+    dbp = tmp_path / 'r.sqlite'
+    db = core.connect(dbp)
+    db.execute("INSERT INTO leads(id,name,website,research_status) VALUES('L1','Muster Verwaltung','https://muster.de','qualify_done')")
+    db.commit()
+    connect = core.connect
+    monkeypatch.setattr(core, 'connect', lambda *a, **k: connect(dbp))
+    url = 'https://muster.de/team'
+    blocks = [{'id': 'b0', 'text': 'Anna Schulz, Objektbetreuerin, Durchwahl 040 1234567-22'}]
+    pid = core.ident('L1', url)
+
+    def topic(db, lead):
+        db.execute('INSERT OR REPLACE INTO pages(id,lead_id,url,kind,blocks_json) VALUES(?,?,?,?,?)',
+                   (pid, 'L1', url, 'team', json.dumps(blocks)))
+        db.commit()
+        return {'page_ids': [pid]}
+    monkeypatch.setattr(crawl, 'topic_crawl', topic)
+
+    def fake_extract(db, lid, ids):                 # same write pattern as extract_lead: replace by page, deterministic ids
+        db.execute("DELETE FROM facts WHERE lead_id=? AND pass='deep' AND page_id IN (%s)" % ','.join('?' * len(ids)), (lid, *ids))
+        db.execute("DELETE FROM contacts WHERE lead_id=? AND id LIKE 'deep:%'", (lid,))
+        db.execute("INSERT OR REPLACE INTO facts(id,lead_id,kpi,value_json,status,page_id,url,block_id,quote,pass) "
+                   "VALUES(?,?,?,?,?,?,?,?,?,'deep')", (core.ident(lid, 'f', ids[0]), lid, 1, '{"number": 900}', 'found', pid, url, 'b0', 'x'))
+        db.execute("INSERT OR REPLACE INTO contacts(id,lead_id,person,role,page_id,url,status) VALUES(?,?,?,?,?,?,'found')",
+                   ('deep:' + core.ident(lid, 'Anna Schulz'), lid, 'Anna Schulz', 'building_manager', pid, url))
+        db.commit()
+    monkeypatch.setattr(extract, 'extract_lead_deep', fake_extract)
+    monkeypatch.setattr(pipeline, 'missing_kpis', lambda db, lid: [5])
+    monkeypatch.setattr(search, 'gap_urls', lambda *a, **k: [])
+    monkeypatch.setattr(linkedin, 'match_public', lambda db, lead: 0)
+    monkeypatch.setattr(linkedin, 'run', lambda db, pairs: {'found': 0})
+    lead = dict(core.rows(db, "SELECT * FROM leads WHERE id='L1'")[0])
+
+    def snapshot():
+        d = core.connect(dbp)
+        return {t: core.rows(d, f'SELECT * FROM {t} WHERE lead_id=?', ('L1',))
+                for t in ('pages', 'facts', 'contacts', 'channels')}
+    r1 = pipeline.deep_lead(lead)
+    s1 = snapshot()
+    n = lambda s: {t: len(v) for t, v in s.items()}
+    assert 'error' not in r1
+    assert core.rows(db, "SELECT research_status FROM leads WHERE id='L1'")[0]['research_status'] == 'deep_done'
+    lead2 = dict(core.rows(core.connect(dbp), "SELECT * FROM leads WHERE id='L1'")[0])
+    r2 = pipeline.deep_lead(lead2)
+    assert 'error' not in r2
+    assert n(snapshot()) == n(s1)
+    assert core.rows(core.connect(dbp), "SELECT research_status FROM leads WHERE id='L1'")[0]['research_status'] == 'deep_done'

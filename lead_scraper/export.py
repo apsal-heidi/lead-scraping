@@ -34,7 +34,7 @@ SOURCE_KPI_ORDER = (5, 7, 8, 11, 1, 6, 9, 10, 2)
 TYPE_COLS = [(t, TYPE_LABEL[t]) for t in SEGMENTS]
 # context KPIs 12-15 and flags (PLAN 5.3, 7 Dec 2026): fields only, 0 Fit points
 CONTEXT_COLS = ['Telefon Zentrale', 'Telefon Zentrale Quelle', 'E-Mail Zentrale', 'E-Mail Zentrale Quelle',
-                'Forced tier C', 'Broker relation', 'Digital', 'Cities active', 'Owner', 'Legal history',
+                'Forced tier', 'Broker relation', 'Digital', 'Cities active', 'Owner', 'Legal history',
                 'E-Mail (geraten)']
 BASE_COLS = ['lead_id', 'name', 'legal_form', 'street', 'postcode', 'city', 'state', 'website',
              'main_phone', 'general_email', 'source_ids', 'discovery_sources', 'cluster_id', 'wave',
@@ -360,7 +360,7 @@ def context_cells(an: dict) -> list:
             '\n'.join(x for x in [lead.get('general_email') or ''] + [c['value'] for c in off_e] if x),
             first_url([c for c in an.get('channels') or [] if c['kind'] == 'email' and c['label'] == 'office'
                        and c['value'].lower() == (lead.get('general_email') or '').lower()] or off_e),
-            an.get('forced_c') or '', broker,
+            an.get('forced_c') or an.get('tier_d') or '', broker,
             ('yes: ' + ', '.join(dict.fromkeys(f['v'].get('term') or '' for f in dig))) if dig else 'no',
             f"{len(cities)}: {', '.join(cities)}" if cities else '', own, events,
             email_guess_text(best.get('email_guess'))]
@@ -468,7 +468,7 @@ def export_batch(db, batch: str | None = None, out_dir: Path | str | None = None
 
 
 # ---------------------------------------------------------------- sales-test pick (M3b)
-TEST_SHARE = (('A', 0.6), ('B', 0.3), ('C', 0.1))
+TEST_SHARE = (('A', 0.6), ('B', 0.3), ('C', 0.1))   # tier D is never part of the test mix
 
 
 def select_test_leads(db, batch: str | None, n: int = 40, today: date | None = None, lead_ids=None) -> list[str]:
@@ -489,7 +489,8 @@ def select_test_leads(db, batch: str | None, n: int = 40, today: date | None = N
         confirmed = bool(an['segments']) or bool(an['score'].get('building_manager_found'))
         key = (-confirmed, -(named and phone), -personal, -named, -phone, -(an['score']['fit'] or 0),
                -(an['score']['access'] or 0), lead['id'])
-        pools.setdefault(an['score']['tier'], []).append((key, lead['id']))
+        if an['score']['tier'] in pools:
+            pools[an['score']['tier']].append((key, lead['id']))
     for t in pools:
         pools[t] = [lid for _, lid in sorted(pools[t])]
 
