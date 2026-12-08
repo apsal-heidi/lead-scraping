@@ -371,6 +371,7 @@ def classify_scan(db, lead: dict) -> list[dict]:
         o = _rank(occ)[0]
         local = e.split('@', 1)[0]
         owner = email_owner(local, ppl)
+        person = None
         nm = None if (owner or GENERIC_LOCAL.match(local) or role_local(local, lead.get('city'))) \
             else name_in_text(local, o['text'])
         if GENERIC_LOCAL.match(local) or role_local(local, lead.get('city')):
@@ -382,11 +383,66 @@ def classify_scan(db, lead: dict) -> list[dict]:
             who = next((p for p in ppl if p['last'] == _name_parts(full)[1] and p['first'][:1] == _name_parts(full)[0][:1]),
                        None)
             lab, why = 'direct', f'name in the same block: {full}'
+            person = nm
         else:
             lab, who, why = 'unclear', None, 'personal-looking address, no matching contact'
         out.append({'kind': 'email', 'key': e, 'value': e, 'label': lab,
-                    'contact_id': who['id'] if who else None, 'o': o, 'reason': why})
+                    'contact_id': who['id'] if who else None, 'o': o, 'reason': why, 'person': person})
     return out
+
+
+ROLE_WORDS = re.compile(r'leit|manag|head|referent|assist|sachbearbeit|verwalt|gesch[aä]fts|inhaber|vorstand|director|'
+                        r'chief|ceo|cfo|coo|asset|prokur|buchhal|empfang|technik|objekt|bestand|berater|beratung|'
+                        r'abrechnung|kaufm|ingenieur|architekt|projekt|vermiet|verkauf|sekret|praktik|azubi|'
+                        r'auszubild|partner|lead|officer|specialist|expert|analyst|consultant|koordinat|team', re.I)
+NOT_A_PERSON = re.compile(r'grundbesitz|kontakt|personal|bestand|vermiet|verwalt|immobil|gmbh|gruppe|group|wohn|service|team|stadtwerke|projekt|management|'
+                          r'\bhaus|\bag\b|\bkg\b|\bmbh\b|hausverwaltung|büro|buero', re.I)
+_SEP = r'[\s·|–—,;:•/]+'
+
+
+def role_after_name(text: str, first: str, last: str) -> str | None:
+    """Title printed right after the name ('Frank Schauf – Projektleitung · ...'), else None."""
+    t = EMAIL_RX.sub(' ', text)
+    m = re.search(re.escape(first) + _SEP + re.escape(last), t) or re.search(re.escape(last), t)
+    if not m:
+        return None
+    rest = re.sub(r'^' + _SEP, '', t[m.end():])
+    seg = re.split(r'\s[·|–—•]\s|\n|,\s|\s-\s|[:;]', rest, maxsplit=1)[0].strip(' .')
+    if not seg or len(seg) > 45 or re.search(r'\d|@|www|http', seg) or not seg[0].isupper():
+        return None
+    if not ROLE_WORDS.search(seg):                  # a name or company printed next to the name is not a role
+        return None
+    return seg
+
+
+def _ensure_contacts(db, lead_id: str, rows_: list[dict]) -> None:
+    """A direct/mobile channel with a person's name but no contacts row gets one (role 'staff'), or is linked
+    to the row with the same normalised name. Idempotent: the id is a hash of lead and name."""
+    for r in rows_:
+        if r['label'] not in ('direct', 'mobile') or r['contact_id'] or not r.get('person'):
+            continue
+        first, last = r['person']
+        if NOT_A_PERSON.search(f'{first} {last}'):
+            continue                                # "Hausverwaltung Hermes" is a company, not a staff member
+        key = ' '.join(_name_parts(f'{first} {last}')[2])
+        known = {' '.join(_name_parts(c['person'])[2]): c['id'] for c in core.rows(
+            db, "SELECT id, person FROM contacts WHERE lead_id=? AND person IS NOT NULL AND person!='' ORDER BY id",
+            (lead_id,))}
+        if key in known:
+            r['contact_id'] = known[key]
+            continue
+        cid = 'channels:' + core.digest(f'{lead_id}|{key}')[:16]
+        o = r['o']
+        phone = r['kind'] == 'phone'
+        with core.write_lock:
+            db.execute("INSERT OR IGNORE INTO contacts(id,lead_id,person,role,role_text,phone,phone_type,email,page_id,"
+                       "url,block_id,quote,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'found',?)",
+                       (cid, lead_id, f'{first} {last}', 'staff', role_after_name(o['text'], first, last),
+                        r['value'] if phone else None,
+                        ('mobile' if r['label'] == 'mobile' else 'direct_dial') if phone else None,
+                        None if phone else r['value'], o['page_id'], o['url'], o['block_id'], o['quote'], core.now()))
+            db.commit()
+        r['contact_id'] = cid
 
 
 def _store(db, lead_id: str, rows_: list[dict], source: str) -> None:
@@ -451,6 +507,7 @@ def scan_lead(db, lead_id: str, source: str = 'rule') -> dict:
     if not lead:
         return {'phones': 0, 'emails': 0, 'labels': {}}
     rows_ = classify_scan(db, lead[0])
+    _ensure_contacts(db, lead_id, rows_)
     with core.write_lock:
         _store(db, lead_id, rows_, source)
         db.commit()

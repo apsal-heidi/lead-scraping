@@ -214,7 +214,7 @@ def test_email_with_name_in_same_block_is_direct_even_without_contact(tmp_path):
     for v, who in (('frank.schauf@paeschke.de', 'Frank Schauf'), ('silke.boeckelmann@paeschke.de', 'Silke Böckelmann'),
                    ('miotte@paeschke.de', 'Milan-Kristoffer Otte')):
         r = em[('email', v)]
-        assert r['label'] == 'direct' and r['contact_id'] is None, v
+        assert r['label'] == 'direct' and r['contact_id'].startswith('channels:'), v
         assert who.split()[-1] in r['reason'], v
     assert em[('email', 'xyz.abc@paeschke.de')]['label'] == 'unclear'
 
@@ -248,3 +248,31 @@ def test_phone_glued_to_email_is_stripped(tmp_path):
     em = _ch(db, 'email')
     assert list(em) == [('email', 'office@terhuerne-properties.com')]
     assert em[('email', 'office@terhuerne-properties.com')]['label'] == 'office'
+
+
+def test_direct_email_without_contact_creates_staff_contact_idempotent(tmp_path):
+    db = _db(tmp_path, website='https://paeschke.de')
+    _page(db, 'team', ['Frank Schauf – Projektleitung · frank.schauf@paeschke.de',
+                       'Milan-Kristoffer · Otte · Head of Asset Management · MiOtte@paeschke.de'],
+          url='https://paeschke.de/team/')
+    channels.scan_lead(db, 'L')
+    channels.scan_lead(db, 'L', 'deep_rule')
+    cs = {r['person']: r for r in core.rows(db, 'select * from contacts')}
+    assert len(cs) == 2
+    f = cs['Frank Schauf']
+    assert f['id'].startswith('channels:') and f['role'] == 'staff' and f['role_text'] == 'Projektleitung'
+    assert f['email'] == 'frank.schauf@paeschke.de' and f['status'] == 'found' and f['url'] == 'https://paeschke.de/team/'
+    assert cs['Milan-Kristoffer Otte']['role_text'] == 'Head of Asset Management'
+    ch = _ch(db, 'email')[('email', 'frank.schauf@paeschke.de')]
+    assert ch['contact_id'] == f['id'] and ch['label'] == 'direct'
+
+
+def test_created_contact_does_not_break_export(tmp_path):
+    from lead_scraper import export
+    db = _db(tmp_path, website='https://paeschke.de')
+    db.execute("UPDATE leads SET research_status='qualify_done'")
+    _page(db, 'team', ['Frank Schauf – Projektleitung · frank.schauf@paeschke.de'], url='https://paeschke.de/team/')
+    channels.scan_lead(db, 'L')
+    sales = export.sales_rows(db, 'k')
+    leads, contacts, _ = export.full_rows(db, 'k')
+    assert any(r[2] == 'Frank Schauf' and r[-1].startswith('frank.schauf@') for r in contacts[1:])
