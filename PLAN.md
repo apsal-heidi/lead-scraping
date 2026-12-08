@@ -525,6 +525,17 @@ scores, and sales decides whom to filter.
      around it (2.2); that slice, not the model's text, is stored as evidence.
    - This removes the quote mismatches and repair calls that made up 15 of 35 calls in the Berlin
      pilot.
+   - **Model and input (8 Dec 2026):** gpt-6-luna (`LS_QUALIFY_MODEL`), not the whole pages but a
+     cleaned, relevant selection: menus, cookie and generic DSGVO text, social/copyright lines and
+     footers repeated across pages are dropped (blocks with a phone, e-mail, address, unit count,
+     role or KPI word are never dropped); per page the head, the KPI/contact/topic sections and
+     their neighbours go in, contact pages whole; block ids are kept so quotes still verify.
+     A/B on 40 leads: KPI facts 83 vs 80 (mini), cost $0.0015 vs $0.0155 per lead; luna returns
+     fewer contacts with phone or e-mail (70 vs 143), which Deep round 2 recovers.
+     `page_reads` records which blocks each pass sent.
+   - **Batch API for every extraction** (8 Dec 2026) when a run has 20+ leads: one batch per stage,
+     cancel after `LS_BATCH_WAIT_MIN` and run the rest synchronously, resumable via `batch_jobs`.
+     Web search stays synchronous (no batch discount on search fees).
 4. **Check in code (no model reviewer):**
    - The quote must be on the page.
    - Numbers, phones and e-mails must be inside the quote.
@@ -547,6 +558,12 @@ scores, and sales decides whom to filter.
 6c. **Code-only signals from the crawled pages** (no model call): digitalisation wording and tools
    (KPI 12), parent or owner wording in the Impressum (KPI 14, matched against the acquirer list,
    4.2), branch addresses (KPI 13).
+6d. **Phones and e-mails by pattern** (8 Dec 2026, `channels`): every number and address on the
+   stored pages, labelled office / direct / mobile / unclear / third_party (emergency and
+   service-provider lists, other firms), with page, block and quote. Stored as **pending**: nothing
+   reaches the lead, contacts or sheet until Deep confirms it. A value other than the company's
+   main number or general e-mail is only useful with a person **and** designation in a relevant
+   role; otherwise it stays pending.
 
 **Deep pass**
 
@@ -576,6 +593,16 @@ scores, and sales decides whom to filter.
         prompt lists the pages already read, so the search looks elsewhere. Up to 6 URLs.
      3. **Round 3 (gpt-5.4-mini):** the same, if anything is still missing **and round 2 brought
         new pages** (7 Dec 2026: round 3 added 2 of 104 lead-KPI pairs, none for KPI 5 or billing).
+        **Off by default since 8 Dec 2026** (`LS_GAP_ROUNDS=2`).
+     **Extraction per round (8 Dec 2026):** round 1 reads with gpt-6-luna the new pages, the blocks
+     of the qualify pages that qualify did **not** send, and up to 4 relevant own-site links the
+     crawler saw but did not fetch (`site_links`). Round 2 reads with gpt-5.4-mini **all pages in
+     full** (cleaned, not cut; split into budget groups), so details luna missed are caught. Deep
+     facts merge; a later round never deletes an earlier valid fact. Deep runs in stages across all
+     leads (topic crawl, round 1, round 2), one extraction batch per stage. Unclear phones/e-mails
+     and pending personal ones without a known person are a search gap (KPI 17): the search looks
+     for the person and their designation behind the value. Tier D gets no Deep. Test on 30 leads:
+     $0.039 per lead, facts 127 vs 66 in the old Deep.
      A round runs only if something is missing. Why rounds: the same single search found KPI 5 for
      7 leads in one run and 4 in the next (8 leads across 4 runs), so one search finds about half of
      what is findable.
@@ -591,7 +618,8 @@ scores, and sales decides whom to filter.
        own budget. Found 7 Dec 2026: a team page came back with a trailing slash and was read again.
      - **Deep-pass contacts: relevant roles only** (7 Dec 2026): building manager, billing staff,
        head of department, CEO/owner. Other staff (HR, cleaning, reception, trainees, caretakers) are
-       not extracted again; qualify keeps them once as the 15-point Access fallback. The deep call is
+       not extracted again. Since 8 Dec 2026 staff contacts stay in the database only: not on the
+       sheet and not counted for Access. The deep call is
        given the contacts already stored (name, role, phone and e-mail yes/no) and returns only new
        people or new details for known ones. In the pilot, staff were 48% of contact rows, and one
        team page of 85 people filled the 12,000-token output limit.
