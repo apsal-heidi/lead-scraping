@@ -20,7 +20,7 @@ EXPORTS = DATA / 'exports'
 
 SALES_HEADER = [
     'Tier', 'Firma', 'Bezirk/PLZ', 'Website', 'Segment', 'Wohnungen', 'Ansprechpartner', 'Rolle',
-    'Zuständigkeit', 'Telefon direkt', 'Telefon Zentrale', 'E-Mail', 'Weitere Kontakte', 'Gesprächsnotizen', 'Fragen',
+    'Zuständigkeit', 'Telefon direkt', 'Telefon Zentrale', 'E-Mail Zentrale', 'Weitere Kontakte', 'Gesprächsnotizen', 'Fragen', 'Unklare Kontaktwege',
     'Fit', 'Access', 'Quellen',
     # feedback, filled in by sales
     'Angerufen am', 'Richtige Person erreicht? (ja/nein)', 'Lead wie beschrieben? (ja/nein)',
@@ -32,7 +32,8 @@ SOURCE_KPI_ORDER = (5, 7, 8, 11, 1, 6, 9, 10, 2)
 
 TYPE_COLS = [(t, TYPE_LABEL[t]) for t in SEGMENTS]
 # context KPIs 12-15 and flags (PLAN 5.3, 7 Dec 2026): fields only, 0 Fit points
-CONTEXT_COLS = ['Forced tier C', 'Broker relation', 'Digital', 'Cities active', 'Owner', 'Legal history',
+CONTEXT_COLS = ['Telefon Zentrale', 'Telefon Zentrale Quelle', 'E-Mail Zentrale', 'E-Mail Zentrale Quelle',
+                'Unklare Kontaktwege', 'Forced tier C', 'Broker relation', 'Digital', 'Cities active', 'Owner', 'Legal history',
                 'E-Mail (geraten)']
 BASE_COLS = ['lead_id', 'name', 'legal_form', 'street', 'postcode', 'city', 'state', 'website',
              'main_phone', 'general_email', 'source_ids', 'discovery_sources', 'cluster_id', 'wave',
@@ -47,7 +48,8 @@ FULL_HEADER = (
     + [h for k in range(1, 12) for h in (f'{k} {KPI_NAMES[k]}', f'{k} status', f'{k} evidence')]
 )
 CONTACTS_HEADER = ['lead_id', 'management type', 'person', 'role', 'role text', 'responsibility',
-                   'personal number', 'phone type', 'Access', 'E-Mail (geraten)', 'LinkedIn', 'evidence link']
+                   'personal number', 'phone type', 'Access', 'E-Mail (geraten)', 'LinkedIn', 'evidence link',
+                   'E-Mail direkt']
 EVIDENCE_HEADER = ['lead_id', 'KPI', 'value', 'status', 'quote', 'url', 'date read', 'historical']
 
 
@@ -73,6 +75,7 @@ def _view(db, lead_id: str, today: date | None) -> dict:
         sc = rows(db, 'SELECT * FROM scores WHERE lead_id = ?', (lead_id,))
     an = analyse(db, lead_id, today)
     an['score'] = sc[0]
+    an['channels'] = rows(db, 'SELECT * FROM channels WHERE lead_id=? ORDER BY url, id', (lead_id,))
     return an
 
 
@@ -108,6 +111,25 @@ def _office_phones(lead: dict, c: dict | None) -> str:
         extra = f"{norm(c['phone'])} (bei {norm(c.get('person'))} angegeben)"
         return f'{main}\n{extra}' if main else extra
     return main
+
+
+def office_values(an: dict, kind: str, main: str = '') -> list[dict]:
+    """Office channels of a kind, the lead's main value first, then the others (no duplicates)."""
+    out, seen = [], {phone_key(main) if kind == 'phone' else (main or '').lower()}
+    seen.discard('')
+    for c in an.get('channels') or []:
+        if c['kind'] == kind and c['label'] == 'office':
+            k = phone_key(c['value']) if kind == 'phone' else c['value'].lower()
+            if k not in seen:
+                seen.add(k)
+                out.append(c)
+    return out
+
+
+def unclear_text(an: dict) -> str:
+    """'Telefon 040 123 (Impressum-Zeile ...)' per value that code and model could not label."""
+    return '\n'.join(f"{'Telefon' if c['kind'] == 'phone' else 'E-Mail'}: {c['value']}"
+                     for c in an.get('channels') or [] if c['label'] == 'unclear')
 
 
 MAX_OTHER_CONTACTS = 3
@@ -168,11 +190,14 @@ def sales_row(an: dict) -> list:
         _role_text(c) if c else '',
         zust,
         norm(c.get('phone')) if c and _personal_phone(c, lead) else '',
-        _office_phones(lead, c),
-        lead.get('general_email') or '',          # personal e-mail is not in the sheet (PLAN 3)
+        '\n'.join([_office_phones(lead, c)] * bool(_office_phones(lead, c))
+                  + [x['value'] for x in office_values(an, 'phone', lead.get('main_phone') or '')]),
+        '\n'.join([x for x in [lead.get('general_email') or ''] if x]
+                  + [x['value'] for x in office_values(an, 'email', lead.get('general_email') or '')]),   # personal e-mail is not in the sheet (PLAN 3)
         other_contacts(an),
         '\n'.join(l for l in (s.get('call_notes') or '').splitlines() if not l.lstrip('• ').startswith('Fragen:')),
         gaps,
+        unclear_text(an),
         s['fit'], s['access'],
         '\n'.join(_source_urls(an)),
     ] + [''] * FEEDBACK_COLS
@@ -304,7 +329,18 @@ def context_cells(an: dict) -> list:
                        for f in (cx.get('events') or [])[:3])
     cities = cx.get('cities') or []
     best = an.get('best_contact') or {}
-    return [an.get('forced_c') or '', broker,
+    lead = an['lead']
+    off_p = office_values(an, 'phone', lead.get('main_phone') or '')
+    off_e = office_values(an, 'email', lead.get('general_email') or '')
+    first_url = lambda xs: (xs[0]['url'] if xs else '')
+    return ['\n'.join(x for x in [lead.get('main_phone') or ''] + [c['value'] for c in off_p] if x),
+            first_url([c for c in an.get('channels') or [] if c['kind'] == 'phone' and c['label'] == 'office'
+                       and phone_key(c['value']) == phone_key(lead.get('main_phone'))] or off_p),
+            '\n'.join(x for x in [lead.get('general_email') or ''] + [c['value'] for c in off_e] if x),
+            first_url([c for c in an.get('channels') or [] if c['kind'] == 'email' and c['label'] == 'office'
+                       and c['value'].lower() == (lead.get('general_email') or '').lower()] or off_e),
+            unclear_text(an),
+            an.get('forced_c') or '', broker,
             ('yes: ' + ', '.join(dict.fromkeys(f['v'].get('term') or '' for f in dig))) if dig else 'no',
             f"{len(cities)}: {', '.join(cities)}" if cities else '', own, events,
             email_guess_text(best.get('email_guess'))]
@@ -369,7 +405,10 @@ def full_rows(db, batch: str | None = None, today: date | None = None, lead_ids=
                              norm(c.get('phone')) if personal else '',
                              (c.get('phone_type') or '') if personal else '',
                              an['contact_access'].get(c['id'], ''), email_guess_text(c.get('email_guess')),
-                             c.get('linkedin') or '', c.get('url') or ''])
+                             c.get('linkedin') or '', c.get('url') or '',
+                             '; '.join(f"{x['value']} (direkt)" for x in an.get('channels') or []
+                                       if x['kind'] == 'email' and x['label'] == 'direct'
+                                       and x['contact_id'] in {c['id']})])
         for f in an['facts']:
             if f['status'] == 'rejected':          # kept in the DB, removed from the sheet (PLAN 2.2)
                 continue

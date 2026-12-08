@@ -418,6 +418,17 @@ def step_qualify(db, batch, limit=None, workers=8, only=None, guard=None, retry_
     brokers = [l['id'] for l in todo if l['id'] not in held
                and core.rows(db, 'SELECT broker FROM leads WHERE id=?', (l['id'],))[0]['broker']]
     brk = broker.run(db, brokers)
+    # step 6d: company phones / e-mails from the stored pages (pattern matching, no API cost)
+    from lead_scraper import channels
+    chan = {'scanned': 0, 'main_phone_filled': 0, 'general_email_filled': 0, 'errors': 0}
+    for i in ids:
+        try:
+            r = channels.scan_lead(db, i, 'rule')
+            chan['scanned'] += 1
+            chan['main_phone_filled'] += r['main_phone']
+            chan['general_email_filled'] += r['general_email']
+        except Exception:  # noqa: BLE001 - a channel scan must not fail the lead's qualify
+            chan['errors'] += 1
     # no page at all: nothing to read on the web yet; the Deep pass still searches for these
     have_ids = set(ids)
     none = [l['id'] for l in todo if l['id'] not in have_ids and l['id'] not in held]
@@ -426,7 +437,7 @@ def step_qualify(db, batch, limit=None, workers=8, only=None, guard=None, retry_
     core.clear_failures(db, none, 'qualify')
     db.commit()
     out = {'qualify_candidates': len(todo), 'extracted': len(ids), 'dead_sites': len(dead),
-           'dead_site_replaced': replaced, 'no_pages': len(none), 'context': ctx, 'overture_offices': ov, 'brokers': brk,
+           'dead_site_replaced': replaced, 'no_pages': len(none), 'context': ctx, 'overture_offices': ov, 'brokers': brk, 'channels': chan,
            'gave_up': gave_up,
            'failed': len(core.failed_ids(db, 'qualify') & {l['id'] for l in todo})}
     if guard is not None:
@@ -483,13 +494,14 @@ def forced_c(db, lead) -> str | None:
 
 def deep_lead(lead):
     """Deep pass for one lead, on its own connection (safe in a worker thread)."""
-    from lead_scraper import crawl, extract, linkedin, search
+    from lead_scraper import channels, crawl, extract, linkedin, search
     db = core.connect()
     try:
         # 7a. topic crawl of the own site (job ads, news, tenant notices, magazines, portfolio pages)
         topic = crawl.topic_crawl(db, lead)
         if topic['page_ids']:
             extract.extract_lead_deep(db, lead['id'], topic['page_ids'])
+        channels.scan_lead(db, lead['id'], 'deep_rule')       # topic pages may already settle unclear values
         # 7b. web search in rounds: broad first, then only what is still missing (PLAN 5.1 step 7b)
         miss, new, rounds = missing_kpis(db, lead['id']), [], 0
         deep_read, last_got = set(topic['page_ids']), []
@@ -498,7 +510,10 @@ def deep_lead(lead):
             todo = missing_kpis(db, lead['id'])
             if forced:
                 todo = [k for k in todo if k in FORCED_C_KPIS]
-            if not todo:
+            chan = '' if forced else channels.gap_hint(db, lead['id'])   # unclear phone/e-mail: may trigger round 1
+            if rd['round'] > 1 and not last_got:
+                chan = ''                                 # rounds 2-3 only when the round before brought pages
+            if not todo and not chan:
                 break
             if rd['round'] == 3 and not last_got:   # round 3 only when round 2 brought new pages
                 break
@@ -506,8 +521,9 @@ def deep_lead(lead):
                 break
             ctx_k = context_missing(db, lead, rd['round'])        # extras ride along, never trigger
             todo = todo + ([k for k in ctx_k if k in (14, 16)] if forced else ctx_k)
-            urls = search.gap_urls(db, lead, todo, max_urls=rd['max_urls'], round_=rd['round'],
-                                   model=rd['model'], step=rd['step'])
+            urls = search.gap_urls(db, lead, todo + ([search.CHANNEL_KPI] if chan else []), max_urls=rd['max_urls'],
+                                   round_=rd['round'], model=rd['model'], step=rd['step'],
+                                   channel_hint=chan or None)
             urls = [u['url'] if isinstance(u, dict) else u for u in urls]
             rounds += 1
             # A page the lead already has (any spelling: trailing slash, www., index page) is not fetched
@@ -532,18 +548,20 @@ def deep_lead(lead):
                 extract.extract_lead_deep(db, lead['id'], got)     # every KPI read from every new page
                 new += got
                 deep_read.update(got)
+                channels.scan_lead(db, lead['id'], 'deep_rule')    # new pages may settle unclear values
         # 7c. LinkedIn: public links (own pages, search traces) for every contact, then explicit search
         # for senior people (CEO/owner/Vorstand/head of department) still without one
         pub = linkedin.match_public(db, lead)
         li = linkedin.run(db, [(lead, c) for c in linkedin.senior_contacts(db, lead['id'])])
         from lead_scraper import broker, context
         context.run_lead(db, lead['id'], commit=False)    # 6c again: topic and search pages are new
-        broker.run_lead(db, lead['id'], commit=False)     # 6b again: a sister firm may come from search
+        # 6d again after the last pages (search rounds re-run it too): unclear values that stay unclear stay
+        channels.scan_lead(db, lead['id'], 'deep_rule')
         db.execute("UPDATE leads SET research_status='deep_done' WHERE id=?", (lead['id'],))
         db.commit()
         return {'id': lead['id'], 'missing': miss, 'forced_c': forced, 'topic_pages': len(topic['page_ids']), 'new_pages': len(new),
                 'search_rounds': rounds,
-                'linkedin_found': li['found'], 'linkedin_public': pub}
+                'linkedin_found': li['found'], 'linkedin_public': pub, 'unclear_channels': len(core.rows(db, "SELECT 1 FROM channels WHERE lead_id=? AND label='unclear'", (lead['id'],)))}
     except Exception as e:  # noqa: BLE001 - one lead must not stop the batch; it stays qualify_done
         return {'id': lead['id'], 'error': f'{type(e).__name__}: {e}'}
     finally:
@@ -691,6 +709,12 @@ def top_tier_leads(db, batch, ids, tiers, n):
     return out
 
 
+def step_channels(db, batch, dry_run=False):
+    """Company/personal phones and e-mails from stored pages (rules only, no API cost)."""
+    from lead_scraper import channels
+    return channels.run(db, _leads(db, batch), dry_run=dry_run)
+
+
 def step_export(db, batch, n=40, tiers=None):
     """CSVs: sales view = the sales-test leads only (sales columns), full view = every lead.
     `tiers` (e.g. ['A', 'B']): sales view holds only those tiers, best first, instead of the A/B/C test mix."""
@@ -737,7 +761,7 @@ def _guard(a):
 def main(argv=None):
     p = argparse.ArgumentParser(prog='lead_scraper.pipeline')
     p.add_argument('step', choices=['discover', 'osm', 'directories', 'fill', 'classify', 'sample', 'sample_m4b', 'qualify', 'deep', 'context', 'score',
-                                    'reviews', 'linkedin', 'export', 'report', 'cache'])
+                                    'reviews', 'linkedin', 'channels', 'export', 'report', 'cache'])
     p.add_argument('city', nargs='?')
     p.add_argument('--batch', default='hamburg')
     p.add_argument('--sample', help='research sample tag (leads.sample)')
@@ -792,6 +816,8 @@ def main(argv=None):
         r = _each(lambda b: step_score(db, b), a.batch)
     elif a.step == 'reviews':
         r = _each(lambda b: step_reviews(db, b, a.max_requests, a.dry_run), a.batch)
+    elif a.step == 'channels':
+        r = step_channels(db, a.batch, a.dry_run)
     elif a.step == 'linkedin':
         r = step_linkedin(db, a.batch, a.tiers.split(',') if a.tiers else None, a.n or a.test_leads)
     elif a.step == 'export':

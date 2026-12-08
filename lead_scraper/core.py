@@ -136,6 +136,19 @@ CREATE TABLE IF NOT EXISTS feedback (
   lead_id TEXT, called_on TEXT, right_person TEXT, fit_as_described TEXT,
   demo_booked TEXT, opening_point TEXT, wrong_facts TEXT, notes TEXT
 );
+CREATE TABLE IF NOT EXISTS channels (   -- company/personal phones and e-mails found by pattern matching (8 Dec 2026)
+  id TEXT PRIMARY KEY,             -- ident(lead_id, kind, key)
+  lead_id TEXT NOT NULL,
+  kind TEXT NOT NULL,              -- phone | email
+  value TEXT NOT NULL,             -- normalised as printed (e-mail lower case)
+  label TEXT NOT NULL,             -- office | direct | mobile | unclear
+  contact_id TEXT,                 -- person it belongs to (direct / mobile)
+  page_id TEXT, url TEXT, block_id TEXT, quote TEXT,
+  source TEXT,                     -- rule | deep_rule | llm
+  reason TEXT,
+  created_at TEXT
+);
+CREATE INDEX IF NOT EXISTS channels_lead ON channels(lead_id);
 CREATE INDEX IF NOT EXISTS facts_lead ON facts(lead_id);
 CREATE INDEX IF NOT EXISTS pages_lead ON pages(lead_id);
 CREATE INDEX IF NOT EXISTS contacts_lead ON contacts(lead_id);

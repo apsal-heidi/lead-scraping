@@ -351,7 +351,9 @@ KPI_HINTS = {   # every researched KPI (9 = Google reviews has its own step); PL
     12: 'digital tools and processes it uses (owner/tenant portal or app such as casavi or facilioo, '
         'online owners\' meetings, digital invoices), e.g. a software vendor\'s customer story',
     16: 'a sister or partner company that does the property management (Hausverwaltung) for this broker',
+    17: 'whose contact channel an unclear phone number or e-mail address is (person or main line)',   # text replaced by channel_hint
 }
+CHANNEL_KPI = 17     # pseudo-KPI: unclear phone/e-mail values of the lead; may trigger round 1 on its own
 EXTRA_KPIS = (12, 13, 14, 15, 16)      # context extras: asked after the priority KPIs, never a trigger
 GAP_FMT = _schema('gap_search', {
     'url': {'type': 'string'},
@@ -374,12 +376,13 @@ ONE_SEARCH = ' Use the web search tool exactly once, with several queries in tha
 
 
 def gap_prompt(lead: dict, missing: list[int], max_urls: int, round_: int = 1,
-               tried: list[str] | None = None) -> str:
+               tried: list[str] | None = None, channel_hint: str | None = None) -> str:
     site = core.domain(lead.get('website'))
     main = [k for k in missing if k not in EXTRA_KPIS]
     extra = [k for k in missing if k in EXTRA_KPIS]
     # missing scoring KPIs are the priority; context extras only ride along (7 Dec 2026)
-    wanted = 'PRIORITY (most important first):\n' + '\n'.join(f'- KPI {k}: {KPI_HINTS[k]}' for k in main)
+    hint = lambda k: (f'{channel_hint}' if k == CHANNEL_KPI and channel_hint else KPI_HINTS[k])
+    wanted = 'PRIORITY (most important first):\n' + '\n'.join(f'- KPI {k}: {hint(k)}' for k in main)
     if extra:
         wanted += ('\nALSO USEFUL, lower priority (only after the priority pages, or when a page also covers '
                    'a priority point):\n' + '\n'.join(f'- KPI {k}: {KPI_HINTS[k]}' for k in extra))
@@ -408,7 +411,8 @@ def gap_prompt(lead: dict, missing: list[int], max_urls: int, round_: int = 1,
 
 
 def gap_urls(db, lead, missing_kpis, *, max_urls: int = 6, client=None, refresh: bool = False,
-             round_: int = 1, model: str | None = None, step: str = 'search.gap') -> list[dict]:
+             round_: int = 1, model: str | None = None, step: str = 'search.gap',
+             channel_hint: str | None = None) -> list[dict]:
     """One web-search call for a lead's missing priority KPIs and building-manager contacts.
 
     missing_kpis: KPI numbers (1, 2, 3, 5, 6, 7, 8, 10, 11 = ERP, and 4 for building-manager contacts).
@@ -424,7 +428,7 @@ def gap_urls(db, lead, missing_kpis, *, max_urls: int = 6, client=None, refresh:
     if lead.get('id'):
         have = {clean_url(r['url']) for r in core.rows(db, 'SELECT url FROM pages WHERE lead_id=?', (lead['id'],))}
     tried = sorted(u for u in have if u) if round_ > 1 else None
-    rec = run_search(db, step, lead.get('id'), gap_prompt(lead, missing, max_urls, round_, tried), GAP_FMT,
+    rec = run_search(db, step, lead.get('id'), gap_prompt(lead, missing, max_urls, round_, tried, channel_hint), GAP_FMT,
                      city=lead.get('city'), client=client, refresh=refresh, model=model)
     seen = _seen(rec)
     out, done = [], set()

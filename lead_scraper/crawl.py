@@ -821,11 +821,34 @@ def _drop(el) -> None:
     parent.remove(el)
 
 
+def decode_cfemail(hexstr: str | None) -> str | None:
+    """Cloudflare e-mail protection: first byte is the XOR key, the rest the address (None if invalid)."""
+    h = (hexstr or '').strip()
+    try:
+        raw = bytes.fromhex(h)
+        if len(raw) < 4:
+            return None
+        addr = bytes(b ^ raw[0] for b in raw[1:]).decode('utf-8')
+    except (ValueError, UnicodeDecodeError):
+        return None
+    return addr if '@' in addr and ' ' not in addr else None
+
+
+def _cf_href(el) -> str | None:
+    href = (el.get('href') or '').strip()
+    if '/cdn-cgi/l/email-protection#' in href:
+        return decode_cfemail(href.split('#', 1)[1])
+    return None
+
+
 def _contact_target(a) -> str | None:
     """'tel:' / 'mailto:' target to append when the link text does not already show it."""
     href = (a.get('href') or '').strip()
     low = href.lower()
     text = a.text_content()
+    cf = _cf_href(a)
+    if cf:
+        return None if cf.lower() in text.lower() else cf
     if low.startswith('tel:') or low.startswith('callto:'):
         num = unquote(href.split(':', 1)[1]).strip()
         if not num:
@@ -884,6 +907,10 @@ class _Blocker:
             tgt = _contact_target(el)
             if tgt:
                 out.append(f' ({tgt})')
+        elif el.get('data-cfemail') and not any(_tag(x) == 'a' and _cf_href(x) for x in el.iterancestors()):
+            addr = decode_cfemail(el.get('data-cfemail'))
+            if addr:
+                out.append(f' ({addr})')
         if t in BLOCK_TAGS or t in ('td', 'th'):
             out.append(SOFT)
 

@@ -7,7 +7,7 @@ from lead_scraper import export, score
 from test_score import TODAY, Fx
 
 SALES_COLS = ['Tier', 'Firma', 'Bezirk/PLZ', 'Website', 'Segment', 'Wohnungen', 'Ansprechpartner', 'Rolle',
-              'Zuständigkeit', 'Telefon direkt', 'Telefon Zentrale', 'E-Mail', 'Weitere Kontakte', 'Gesprächsnotizen', 'Fragen',
+              'Zuständigkeit', 'Telefon direkt', 'Telefon Zentrale', 'E-Mail Zentrale', 'Weitere Kontakte', 'Gesprächsnotizen', 'Fragen', 'Unklare Kontaktwege',
               'Fit', 'Access', 'Quellen', 'Angerufen am', 'Richtige Person erreicht? (ja/nein)',
               'Lead wie beschrieben? (ja/nein)', 'Demo gebucht? (ja/nein)',
               'Notizen']
@@ -62,13 +62,13 @@ def test_sales_row_content(fx):
     assert row['Ansprechpartner'] == 'Anna Schulz' and row['Rolle'] == 'Objektbetreuerin'
     assert row['Zuständigkeit'] == 'WEG: Altona'
     assert row['Telefon direkt'] == '040 1234567-22' and row['Telefon Zentrale'] == '040 1234567'
-    assert row['E-Mail'] == 'info@muster-hv.de'
+    assert row['E-Mail Zentrale'] == 'info@muster-hv.de'
     assert row['Gesprächsnotizen'].startswith('• Zähler werden vor Ort abgelesen')
     assert row['Fragen'] == 'Vertragsende'
     assert row['Fit'] == 35 + 15 + 10 + 5 and row['Access'] == 100
     srcs = row['Quellen'].split('\n')
     assert len(srcs) == 3 and srcs[0] == 'https://a.de/aushang' and 'https://a.de/x' not in srcs
-    assert all(row[c] == '' for c in SALES_COLS[18:])
+    assert all(row[c] == '' for c in SALES_COLS[19:])
 
 
 def test_sales_unknown_size_and_no_contact(fx):

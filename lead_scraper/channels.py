@@ -1,0 +1,507 @@
+"""Company and personal contact channels (phones, e-mails) read from the stored pages by pattern matching.
+
+Every value is labelled (8 Dec 2026):
+  office   company line / shared mailbox (Zentrale, Impressum, info@ ...)
+  direct   tied to a named person or an extension of the company number
+  mobile   mobile number (015x/016x/017x); linked to a person when one is named next to it
+  unclear  cannot be told from the page text; the Deep pass searches for pages that settle it
+
+The label is decided by code from the page text. Values that stay unclear become a gap in the Deep web search
+(search.gap_urls, pseudo-KPI 17); after the new pages are read the rules run again (scan_lead 'deep_rule').
+Results live in the `channels` table (one row per lead + kind + value); leads.main_phone / general_email and
+contacts.phone / phone_type / email are filled only when empty.
+
+    python -m lead_scraper.pipeline channels --batch hamburg [--sample TAG] [--dry-run]
+"""
+from __future__ import annotations
+
+import json
+import re
+import unicodedata
+
+from lead_scraper import core
+from lead_scraper.emailguess import FREEMAIL, GENERIC_LOCAL
+
+LABELS = ('office', 'direct', 'mobile', 'unclear')
+OFFICE_KINDS = ('impressum', 'kontakt')          # preferred sources of the company values
+PERSON_PAGE_KINDS = ('impressum', 'kontakt', 'ansprechpartner')
+LEGAL_WORDS = {'gmbh', 'mbh', 'kg', 'ug', 'ag', 'ohg', 'gbr', 'co', 'und', 'haftungsbeschraenkt', 'eg', 'e.v', 'ev'}
+TITLE_WORDS = {'dr', 'prof', 'dipl', 'ing', 'frau', 'herr', 'mag', 'med', 'jur', 'rer', 'nat', 'bsc', 'msc',
+               'ba', 'ma', 'rechtsanwalt', 'rechtsanwaeltin', 'ra', 'von', 'van', 'de', 'zu', 'vom'}
+
+# a block that is about somebody else: authority, web agency, photo credit, insurer
+THIRD_PARTY_BLOCK = re.compile(
+    r'aufsichtsbeh|datenschutzbeauftragte|landesbeauftragte|bundesbeauftragte|schlichtungsstelle|'
+    r'verbraucherschlichtung|streitbeilegung|webdesign|web-design|realisierung|programmierung|umsetzung:|'
+    r'gestaltung:|design by|hosting|bildnachweis|fotos?:|foto-?credit|haftpflichtversicherung|'
+    r'berufsaufsicht|rechtsanwaltskammer|industrie- und handelskammer|\bihk\b|betriebsstätte|'
+    r'zuständige aufsicht|aufsichtsbehörde', re.I)
+THIRD_PARTY_DOMAIN = re.compile(r'(?:^|\.)(?:bund\.de|bfdi\.bund\.de|datenschutz[\w-]*\.\w+|ldi\.nrw\.de|'
+                                r'hmbbfdi\.de|lda\.bayern\.de|ihk\.de|ec\.europa\.eu|example\.\w+|'
+                                r'sentry\.io|wixpress\.com|domain\.\w+|mustermann\.\w+|muster\.\w+)$', re.I)
+
+# --- phones
+_LAB = (r'(?P<lab>Telefax|Tele-?fax|Fax|Telefon(?:nummer)?|Tel\.?(?:-?Nr\.?)?|Fon|Phone|Mobil(?:telefon|funk)?|Mobile|'
+        r'Handy|Zentrale|Durchwahl|Direktwahl|Direkt|Rufnummer|Cell|[TFM](?=\s*[:.]))')
+PHONE_RX = re.compile(
+    r'(?<![\w@./-])' + _LAB + r'(?![A-Za-zäöüÄÖÜß])\s*(?:/\s*(?:Tele)?fax\b\.?)?\s*[:.\-–]?\s*'
+    r'(?P<open>\(\s*)?(?P<num>(?:\+|00)?\s*\(?\d[\d\s()/.\-–]*\d)', re.I)
+TARGET_RX = re.compile(r'\(\s*(\+?\d[\d\s/.\-–]{6,}\d)\s*\)')       # tel: target appended by the crawler
+MOBILE_RX = re.compile(r'^01[567]\d')
+MAIN_PHONE_NOISE = re.compile(r'^(?:0{4,}|1{6,})')
+
+
+def clean_phone(raw: str) -> str:
+    """Printed number without outer parentheses and the '(0)' of '+49 (0) 221'."""
+    s = re.sub(r'\(\s*0\s*\)', ' ', raw)
+    s = s.strip().strip('()').strip()
+    s = re.sub(r'\s+', ' ', s)
+    return s.strip(' -–/.')
+
+
+def pkey(raw: str) -> str:
+    return core.phone_key(clean_phone(raw))
+
+
+def _valid_key(k: str) -> bool:
+    return 6 <= len(k) <= 13 and k.startswith('0') and not MAIN_PHONE_NOISE.match(k)
+
+
+# --- e-mails
+_AT = r'\s*[\(\[\{]\s*(?:at|ät|a)\s*[\)\]\}]\s*'
+_DOT = r'\s*[\(\[\{]\s*(?:dot|punkt)\s*[\)\]\}]\s*'
+EMAIL_RX = re.compile(r'[A-Za-z0-9][A-Za-z0-9._%+\-]*@[A-Za-z0-9][A-Za-z0-9.\-]*\.[A-Za-z]{2,}')
+_BARE_AT = re.compile(r'(?<![\w.\-])([\w.\-+]+)\s+at\s+((?:[\w\-]+\.)+[a-z]{2,})\b', re.I)
+_BARE_AT_STOP = {'mail', 'email', 'e-mail', 'kontakt', 'uns', 'contact', 'us', 'you', 'ihnen', 'available',
+                 'located', 'meet', 'look', 'arrive', 'working', 'work', 'live', 'based', 'here', 'home'}
+
+
+def deobfuscate(text: str) -> str:
+    t = re.sub(_AT, '@', text, flags=re.I)
+    t = re.sub(_DOT, '.', t, flags=re.I)
+
+    def bare(m):
+        return m.group(0) if m.group(1).lower() in _BARE_AT_STOP else f'{m.group(1)}@{m.group(2)}'
+    return _BARE_AT.sub(bare, t)
+
+
+def fold(s: str | None) -> str:
+    s = (s or '').lower().replace('ä', 'ae').replace('ö', 'oe').replace('ü', 'ue').replace('ß', 'ss')
+    return unicodedata.normalize('NFKD', s).encode('ascii', 'ignore').decode()
+
+
+def reg_domain(host: str) -> str:
+    parts = [p for p in (host or '').lower().split('.') if p]
+    if len(parts) >= 3 and parts[-1] in ('uk', 'at', 'ch') and parts[-2] in ('co', 'com', 'org', 'ac'):
+        return '.'.join(parts[-3:])
+    return '.'.join(parts[-2:])
+
+
+def find_emails(text: str) -> list[str]:
+    seen, out = set(), []
+    for m in EMAIL_RX.findall(deobfuscate(text)):
+        e = m.rstrip('.-_').lower()
+        # "+49 211 91309730office@x.com": the tail of a phone number glued to the local part
+        g = re.match(r'^(?:\d{5,}|0\d)([a-z][^@]{2,})@(.*)$', e)
+        if g:
+            e = f'{g.group(1)}@{g.group(2)}'
+        if e not in seen:
+            seen.add(e)
+            out.append(e)
+    return out
+
+
+# role / function mailboxes and branch names: company addresses (8 Dec 2026)
+ROLE_LOCAL = re.compile(r'^(?:datenschutz|dsb|privacy|office|buero|zentrale|service|empfang|mail|post|team|hv|iv|'
+                        r'bewerbung|bewerbungen|karriere|jobs|presse|marketing|buchhaltung|rechnung|rechnungen|'
+                        r'invoice|support|vertrieb|verkauf|mieterservice|kundenservice|kundenportal|zentrale|'
+                        r'geschaeftsstelle|sekretariat|vorstand|geschaeftsfuehrung|anfragen|kundenbetreuung)\d*$')
+PLACES = {'berlin', 'hamburg', 'muenchen', 'koeln', 'duesseldorf', 'frankfurt', 'stuttgart', 'dortmund', 'essen',
+          'leipzig', 'bremen', 'dresden', 'hannover', 'nuernberg', 'duisburg', 'bochum', 'wuppertal', 'bielefeld',
+          'bonn', 'muenster', 'mannheim', 'karlsruhe', 'wiesbaden', 'augsburg', 'aachen', 'kiel', 'luebeck',
+          'rostock', 'mainz', 'kassel', 'potsdam', 'hilden', 'langenfeld', 'leverkusen', 'neuss', 'rheinmain',
+          'rheinland', 'ruhrgebiet', 'rheinruhr', 'norddeutschland', 'suddeutschland', 'sued', 'nord', 'west', 'ost',
+          'nrw', 'bayern', 'hessen', 'sachsen'}
+
+
+def role_local(local: str, city: str | None = None) -> bool:
+    f = fold(local)
+    flat = re.sub(r'[^a-z0-9]', '', f)
+    return bool(ROLE_LOCAL.match(flat) or 'niederlassung' in flat or flat in PLACES
+                or (city and flat == re.sub(r'[^a-z0-9]', '', fold(city))))
+
+
+_CAP = re.compile(r"[A-ZÄÖÜ][A-Za-zÄÖÜäöüß\-]+")
+
+
+def name_in_text(local: str, text: str) -> tuple[str, str] | None:
+    """(first, last) as printed when two neighbouring capitalised words in the text explain the local part:
+    first.last, flast, MiOtte (first-name prefix + surname), milan.otte, otte, mkotte (initials of a double name)."""
+    loc = re.sub(r'[^a-z]', '', fold(local))
+    if len(loc) < 3:
+        return None
+    words = _CAP.findall(EMAIL_RX.sub(' ', text))
+    hits = set()
+    for i, first in enumerate(words):
+        for last in words[i + 1:i + 3]:
+            f = re.sub(r'[^a-z]', '', fold(first))
+            l = re.sub(r'[^a-z]', '', fold(last))
+            if len(l) < 3 or len(f) < 2:
+                continue
+            ini = ''.join(re.sub(r'[^a-z]', '', fold(x))[:1] for x in first.split('-'))
+            combos = {l, f + l, l + f, ini + l, l + ini}
+            combos |= {f[:k] + l for k in range(1, len(f) + 1)} | {l + f[:k] for k in range(1, len(f) + 1)}
+            if loc in combos and (loc != l or i + 1 < len(words)):
+                hits.add((first, last))
+    return next(iter(hits)) if len(hits) == 1 else None
+
+
+# --- people
+def _name_parts(person: str) -> tuple[str, str, list[str]]:
+    toks = [fold(t) for t in re.split(r'[\s,]+', person or '') if t.strip('.')]
+    toks = [re.sub(r'[^a-z\-]', '', t) for t in toks]
+    toks = [t for t in toks if t and t not in TITLE_WORDS]
+    if not toks:
+        return '', '', []
+    return toks[0], toks[-1], toks
+
+
+def people(db, lead_id: str) -> list[dict]:
+    """Named contacts of the lead, one entry per distinct person (several rows per mgmt type merge)."""
+    seen: dict[str, dict] = {}
+    for c in core.rows(db, "SELECT id, person, phone, phone_type, email FROM contacts WHERE lead_id=? "
+                           "AND status='found' AND person IS NOT NULL AND person!='' ORDER BY id", (lead_id,)):
+        first, last, toks = _name_parts(c['person'])
+        if not last or len(last) < 3:
+            continue
+        key = ' '.join(toks)
+        if key not in seen:
+            seen[key] = {'id': c['id'], 'ids': [c['id']], 'person': c['person'], 'first': first, 'last': last}
+        else:
+            seen[key]['ids'].append(c['id'])
+    return list(seen.values())
+
+
+def persons_in(text: str, ppl: list[dict]) -> tuple[list[dict], bool]:
+    """People named in the text. Full name beats surname; two people sharing a surname with no full name
+    shown make the match ambiguous (-> second value True)."""
+    f = ' ' + re.sub(r'[^a-z\- ]', ' ', fold(text)) + ' '
+    word = lambda w: f' {w} ' in f or f' {w}-' in f or f'-{w} ' in f
+    full = [p for p in ppl if word(p['last']) and p['first'] and p['first'] != p['last'] and word(p['first'])]
+    if full:
+        return full, False
+    sur = [p for p in ppl if word(p['last'])]
+    return sur, len(sur) > 1
+
+
+def email_owner(local: str, ppl: list[dict]) -> dict | None:
+    """Person an address belongs to: first.last, f.last, flast, last (unique surname), last.first ..."""
+    loc = re.sub(r'[^a-z]', '', fold(local))
+    if not loc:
+        return None
+    hits = []
+    for p in ppl:
+        f, l = p['first'].replace('-', ''), p['last'].replace('-', '')
+        combos = {f + l, f[:1] + l, l + f, l + f[:1]}
+        if sum(q['last'] == p['last'] for q in ppl) == 1:
+            combos.add(l)
+        if sum(q['first'] == p['first'] for q in ppl) == 1 and len(f) >= 4:
+            combos.add(f)
+        if loc in combos and len(loc) >= 3:
+            hits.append(p)
+    return hits[0] if len(hits) == 1 else None
+
+
+# --- lead context
+def _company_tokens(lead: dict) -> str:
+    toks = [t for t in re.split(r'\s+', fold(lead.get('name'))) if t]
+    toks = [re.sub(r'[^a-z0-9&\-]', '', t) for t in toks]
+    toks = [t for t in toks if t and t not in LEGAL_WORDS]
+    return ' '.join(toks)
+
+
+def is_company_text(text: str, lead: dict, name_key: str) -> bool:
+    f = ' '.join(re.sub(r'[^a-z0-9&\- ]', ' ', fold(text)).split())
+    if name_key and len(name_key) >= 6 and name_key in f:
+        return True
+    plz = (lead.get('postcode') or '').strip()
+    return bool(plz and re.search(rf'\b{re.escape(plz)}\b', text))
+
+
+def _pages(db, lead: dict) -> list[dict]:
+    site = reg_domain(core.domain(lead.get('website')))
+    out = []
+    order = {'impressum': 0, 'kontakt': 1, 'ansprechpartner': 2, 'team': 3}
+    for p in core.rows(db, 'SELECT id, kind, url, blocks_json FROM pages WHERE lead_id=? AND blocks_json IS NOT NULL ORDER BY url',
+                       (lead['id'],)):
+        host = reg_domain(core.domain(p['url']))
+        if site and host != site:
+            continue                            # search hits, directories, third-party pages
+        if not site and p['kind'] == 'search':
+            continue
+        try:
+            p['blocks'] = json.loads(p['blocks_json'])
+        except ValueError:
+            continue
+        out.append(p)
+    out.sort(key=lambda p: (order.get(p['kind'], 9), p['url']))
+    return out
+
+
+# --- scanning
+def _occurrences(db, lead: dict, ppl: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Every phone / e-mail printed on the lead's own pages, with the people and company evidence next to it."""
+    site = reg_domain(core.domain(lead.get('website')))
+    name_key = _company_tokens(lead)
+    phones, mails = [], []
+    for p in _pages(db, lead):
+        blocks = p['blocks']
+        for i, b in enumerate(blocks):
+            text = b.get('text') or ''
+            if not text or THIRD_PARTY_BLOCK.search(text):
+                continue
+            prev = blocks[i - 1]['text'] if i and len(blocks[i - 1].get('text') or '') <= 120 else ''
+            if prev and THIRD_PARTY_BLOCK.search(prev):
+                prev = ''
+            ppl_here, amb = persons_in(text, ppl)
+            ppl_prev, amb_prev = persons_in(prev, ppl) if prev and not ppl_here else ([], False)
+            persons, ambiguous = (ppl_here, amb) if ppl_here else (ppl_prev, amb_prev)
+            company = is_company_text(text, lead, name_key) or (not ppl_here and bool(prev)
+                                                                and is_company_text(prev, lead, name_key))
+            base = {'page_id': p['id'], 'url': p['url'], 'kind': p['kind'], 'block_id': b.get('id'),
+                    'quote': text[:300], 'text': text, 'persons': persons, 'ambiguous': ambiguous, 'company': company,
+                    'block_i': i}
+            fax_keys, phone_hits = set(), []
+            for m in PHONE_RX.finditer(text):
+                k = pkey(m.group('num'))
+                if not _valid_key(k):
+                    continue
+                lab = m.group('lab').lower()
+                if 'fax' in lab or lab in ('f',):
+                    fax_keys.add(k)
+                else:
+                    phone_hits.append((k, clean_phone(m.group('num')), lab))
+            have = {k for k, _, _ in phone_hits}
+            for m in TARGET_RX.finditer(text):          # (tel: target) appended to a link text
+                k = pkey(m.group(1))
+                if _valid_key(k) and k not in have and k not in fax_keys:
+                    phone_hits.append((k, clean_phone(m.group(1)), 'tel'))
+                    have.add(k)
+            for k, val, lab in phone_hits:
+                phones.append({**base, 'key': k, 'value': val, 'lab': lab})
+            for e in find_emails(text):
+                dom = reg_domain(e.split('@', 1)[1])
+                if THIRD_PARTY_DOMAIN.search(e.split('@', 1)[1]):
+                    continue
+                own = bool(site) and dom == site
+                if not own and not (p['kind'] in PERSON_PAGE_KINDS and company):
+                    continue                            # other domain: only the company's own header block
+                mails.append({**base, 'key': e, 'value': e, 'own': own})
+    return phones, mails
+
+
+def _rank(rows_: list[dict]) -> list[dict]:
+    return sorted(rows_, key=lambda r: (0 if r['kind'] in OFFICE_KINDS else 1, r['url'], r['block_i']))
+
+
+def classify_scan(db, lead: dict) -> list[dict]:
+    """Labelled channel rows for the lead (not yet stored)."""
+    ppl = people(db, lead['id'])
+    phones, mails = _occurrences(db, lead, ppl)
+    main_key = core.phone_key(lead.get('main_phone'))
+    out: list[dict] = []
+
+    # --- phones: pass 1 office candidates, pass 2 extensions, pass 3 persons
+    by_key: dict[str, list[dict]] = {}
+    for o in phones:
+        by_key.setdefault(o['key'], []).append(o)
+    persons_of = {k: {p['last'] + p['first'] for o in occ for p in o['persons']} for k, occ in by_key.items()}
+    office_keys = {main_key} if main_key else set()
+    res: dict[str, tuple[str, dict | None, dict, str]] = {}
+
+    def best(occ):
+        return _rank(occ)[0]
+    for k, occ in by_key.items():
+        for o in _rank(occ):
+            o_dir = o['lab'] in ('durchwahl', 'direktwahl', 'direkt')
+            if k == main_key:
+                res[k] = ('office', None, o, 'same number as the main phone')
+            elif not MOBILE_RX.match(k) and not o_dir and (o['company'] or not o['persons']):
+                res[k] = ('office', None, o, 'company name/address or no person next to the number')
+            if k in res:
+                break
+        if res.get(k, ('',))[0] == 'office':
+            office_keys.add(k)
+    for k, occ in by_key.items():
+        if k in res:
+            continue
+        o = best(occ)
+        persons = {p['last'] + p['first']: p for oo in occ for p in oo['persons']}
+        raw = o['value']
+        ext = None
+        m = re.match(r'^(.*\d)\s*[\-–/ ]\s*(\d{1,4})$', raw)
+        if m:
+            base_k = core.phone_key(m.group(1))
+            if base_k in office_keys and base_k != k:
+                ext = base_k
+        mobile = bool(MOBILE_RX.match(k))
+        if len(persons_of[k]) >= 2 and not mobile:
+            res[k] = ('office', None, o, 'same number next to several people')
+        elif ext and not mobile:
+            who = next(iter(persons.values())) if len(persons) == 1 and not o['ambiguous'] else None
+            res[k] = ('direct', who, o, 'extension of the company number')
+        elif mobile:
+            who = next(iter(persons.values())) if len(persons) == 1 and not o['ambiguous'] else None
+            res[k] = ('mobile', who, o, 'mobile prefix') if who else ('unclear', None, o, 'mobile number, no person named')
+        elif len(persons) == 1 and not o['ambiguous']:
+            res[k] = ('direct', next(iter(persons.values())), o, 'person named next to the number')
+        else:
+            res[k] = ('unclear', None, o, 'several or ambiguous people next to the number' if persons
+                      else 'labelled direct dial, no person named')
+    for k, (lab, who, o, why) in res.items():
+        val = next((x['value'] for x in by_key[k] if x is o), o['value'])
+        out.append({'kind': 'phone', 'key': k, 'value': val, 'label': lab,
+                    'contact_id': who['id'] if who else None, 'o': o, 'reason': why})
+
+    # --- e-mails
+    by_mail: dict[str, list[dict]] = {}
+    for o in mails:
+        by_mail.setdefault(o['key'], []).append(o)
+    for e, occ in by_mail.items():
+        o = _rank(occ)[0]
+        local = e.split('@', 1)[0]
+        owner = email_owner(local, ppl)
+        nm = None if (owner or GENERIC_LOCAL.match(local) or role_local(local, lead.get('city'))) \
+            else name_in_text(local, o['text'])
+        if GENERIC_LOCAL.match(local) or role_local(local, lead.get('city')):
+            lab, who, why = 'office', None, 'shared role address'
+        elif owner:
+            lab, who, why = 'direct', owner, 'address matches the name of a contact'
+        elif nm:
+            full = f'{nm[0]} {nm[1]}'
+            who = next((p for p in ppl if p['last'] == _name_parts(full)[1] and p['first'][:1] == _name_parts(full)[0][:1]),
+                       None)
+            lab, why = 'direct', f'name in the same block: {full}'
+        else:
+            lab, who, why = 'unclear', None, 'personal-looking address, no matching contact'
+        out.append({'kind': 'email', 'key': e, 'value': e, 'label': lab,
+                    'contact_id': who['id'] if who else None, 'o': o, 'reason': why})
+    return out
+
+
+def _store(db, lead_id: str, rows_: list[dict], source: str) -> None:
+    ts = core.now()
+    for r in rows_:
+        cid = core.ident(lead_id, r['kind'], r['key'])
+        old = core.rows(db, 'SELECT source FROM channels WHERE id=?', (cid,))
+        o = r['o']
+        vals = (r['value'], r['label'], r['contact_id'], o['page_id'], o['url'], o['block_id'], o['quote'],
+                source, r['reason'])
+        if old and old[0]['source'] == 'llm':
+            continue                                    # a resolved label is never downgraded by a rule re-run
+        if old:
+            db.execute('UPDATE channels SET value=?, label=?, contact_id=?, page_id=?, url=?, block_id=?, quote=?, '
+                       'source=?, reason=? WHERE id=?', vals + (cid,))
+        else:
+            db.execute('INSERT INTO channels(id,lead_id,kind,value,label,contact_id,page_id,url,block_id,quote,'
+                       'source,reason,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                       (cid, lead_id, r['kind']) + vals[:-2] + (source, r['reason'], ts))
+
+
+def apply_fills(db, lead_id: str) -> dict:
+    """leads.main_phone / general_email and contacts.phone / phone_type / email, only where empty."""
+    lead = core.rows(db, 'SELECT main_phone, general_email FROM leads WHERE id=?', (lead_id,))
+    done = {'main_phone': False, 'general_email': False, 'contact_fields': 0}
+    if not lead:
+        return done
+    chans = core.rows(db, 'SELECT * FROM channels WHERE lead_id=? ORDER BY url, id', (lead_id,))
+    pages = {r['id']: r['kind'] for r in core.rows(db, 'SELECT id, kind FROM pages WHERE lead_id=?', (lead_id,))}
+    chans.sort(key=lambda r: 0 if pages.get(r['page_id']) in OFFICE_KINDS else 1)
+    with core.write_lock:
+        if not (lead[0]['main_phone'] or '').strip():
+            ph = next((c for c in chans if c['kind'] == 'phone' and c['label'] == 'office'), None)
+            if ph:
+                db.execute('UPDATE leads SET main_phone=?, updated_at=? WHERE id=?', (ph['value'], core.now(), lead_id))
+                done['main_phone'] = True
+        if not (lead[0]['general_email'] or '').strip():
+            em = next((c for c in chans if c['kind'] == 'email' and c['label'] == 'office'), None)
+            if em:
+                db.execute('UPDATE leads SET general_email=?, updated_at=? WHERE id=?', (em['value'], core.now(), lead_id))
+                done['general_email'] = True
+        for c in chans:
+            if c['label'] not in ('direct', 'mobile') or not c['contact_id']:
+                continue
+            ctc = core.rows(db, 'SELECT phone, email FROM contacts WHERE id=?', (c['contact_id'],))
+            if not ctc:
+                continue
+            if c['kind'] == 'phone' and not (ctc[0]['phone'] or '').strip():
+                db.execute('UPDATE contacts SET phone=?, phone_type=? WHERE id=?',
+                           (c['value'], 'mobile' if c['label'] == 'mobile' else 'direct_dial', c['contact_id']))
+                done['contact_fields'] += 1
+            elif c['kind'] == 'email' and c['label'] == 'direct' and not (ctc[0]['email'] or '').strip():
+                db.execute('UPDATE contacts SET email=? WHERE id=?', (c['value'], c['contact_id']))
+                done['contact_fields'] += 1
+        db.commit()
+    return done
+
+
+def scan_lead(db, lead_id: str, source: str = 'rule') -> dict:
+    """Pattern-match all stored pages of the lead into `channels`, then fill the empty lead/contact fields."""
+    lead = core.rows(db, 'SELECT * FROM leads WHERE id=?', (lead_id,))
+    if not lead:
+        return {'phones': 0, 'emails': 0, 'labels': {}}
+    rows_ = classify_scan(db, lead[0])
+    with core.write_lock:
+        _store(db, lead_id, rows_, source)
+        db.commit()
+    fills = apply_fills(db, lead_id)
+    labels: dict[str, int] = {}
+    for r in rows_:
+        labels[r['label']] = labels.get(r['label'], 0) + 1
+    return {'phones': sum(r['kind'] == 'phone' for r in rows_), 'emails': sum(r['kind'] == 'email' for r in rows_),
+            'labels': labels, **fills}
+
+
+# --- Deep pass: what stays unclear becomes a gap of the web-search step
+def gap_hint(db, lead_id: str, limit: int = 5) -> str:
+    """Search hint for the unclear values of a lead ('' when none): find pages that show whom they belong to."""
+    todo = core.rows(db, "SELECT kind, value FROM channels WHERE lead_id=? AND label='unclear' ORDER BY id LIMIT ?",
+                     (lead_id, limit))
+    if not todo:
+        return ''
+    vals = '; '.join(f'{"phone" if c["kind"] == "phone" else "e-mail"} "{c["value"]}"' for c in todo)
+    return (f'whose contact channel this is: {vals}. Search each exact value in quotes together with the company '
+            'name, and look at team / Ansprechpartner / Kontakt / Impressum pages and staff lists that name '
+            'the person or say it is the main line')
+
+
+# --- batch run for the CLI
+def run(db, leads: list[dict], dry_run: bool = False) -> dict:
+    ids = [l['id'] for l in leads]
+    with_pages = [i for i in ids if core.rows(db, 'SELECT 1 FROM pages WHERE lead_id=? LIMIT 1', (i,))]
+    if dry_run:
+        unclear = core.rows(db, "SELECT COUNT(DISTINCT lead_id) n FROM channels WHERE label='unclear' AND lead_id IN (%s)"
+                            % ','.join('?' * len(ids)), ids)[0]['n'] if ids else 0
+        return {'leads': len(ids), 'with_pages': len(with_pages), 'leads_with_unclear_stored': unclear}
+    before = {r['id']: r for r in core.rows(db, 'SELECT id, main_phone, general_email FROM leads WHERE id IN (%s)'
+                                            % ','.join('?' * len(ids)), ids)} if ids else {}
+    phone_filled = email_filled = contact_fields = 0
+    for i in with_pages:
+        r = scan_lead(db, i, 'rule')
+        phone_filled += r['main_phone']
+        email_filled += r['general_email']
+        contact_fields += r['contact_fields']
+    counts: dict[str, dict[str, int]] = {'phone': {}, 'email': {}}
+    if ids:
+        for r in core.rows(db, 'SELECT kind, label, COUNT(*) n FROM channels WHERE lead_id IN (%s) GROUP BY kind, label'
+                           % ','.join('?' * len(ids)), ids):
+            counts[r['kind']][r['label']] = r['n']
+    still_no_phone = sum(1 for i in ids if not (core.rows(db, 'SELECT main_phone FROM leads WHERE id=?', (i,))[0]['main_phone'] or '').strip())
+    still_no_email = sum(1 for i in ids if not (core.rows(db, 'SELECT general_email FROM leads WHERE id=?', (i,))[0]['general_email'] or '').strip())
+    out = {'leads': len(ids), 'scanned': len(with_pages), 'channels': counts,
+           'main_phone_filled': phone_filled, 'general_email_filled': email_filled,
+           'contact_fields_filled': contact_fields,
+           'leads_without_main_phone_now': still_no_phone, 'leads_without_general_email_now': still_no_email,
+           'had_main_phone_before': sum(1 for r in before.values() if (r['main_phone'] or '').strip()),
+           'had_general_email_before': sum(1 for r in before.values() if (r['general_email'] or '').strip())}
+    return out
