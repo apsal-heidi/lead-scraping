@@ -495,111 +495,248 @@ def forced_c(db, lead) -> str | None:
     return None
 
 
+def _deep_begin(db, lead) -> dict:
+    """7a: topic crawl of the own site. Returns the lead's deep state; the caller reads st['topic'] pages."""
+    from lead_scraper import crawl
+    qual_ids = [r['page_id'] for r in core.rows(
+        db, "SELECT page_id FROM page_reads WHERE pass='qualify' AND page_id IN "
+            "(SELECT id FROM pages WHERE lead_id=?)", (lead['id'],))]
+    topic = crawl.topic_crawl(db, lead)
+    return {'qual_ids': qual_ids, 'topic': list(topic['page_ids']), 'miss': [],
+            'new': [], 'rounds': 0, 'deep_read': set(topic['page_ids']), 'last_got': [],
+            'forced': None}
+
+
+def _topic_args(st) -> tuple[list[str], dict] | None:
+    from lead_scraper import extract
+    return (st['topic'], {'deep_mode': 'unsent', 'model': extract.DEEP_MODELS[1]}) if st['topic'] else None
+
+
+def _deep_after_topic(db, lead, st) -> None:
+    from lead_scraper import channels
+    channels.scan_lead(db, lead['id'], 'deep_rule')       # topic pages may already show who a value belongs to
+    st['miss'] = missing_kpis(db, lead['id'])
+    st['forced'] = forced_c(db, lead)     # brokers (tier D), VC/PE-owned (tier C): not worth a full search, so one light round
+
+
+def _deep_round(db, lead, rd, st):
+    """7b: one search round (web search is always synchronous): search, fetch pages and unfetched own-site
+    links. Returns None when the rounds are over, else (ids, kwargs) for the extraction of this round
+    (ids may be empty). Round 1 = luna over new pages + unsent qualify blocks; later rounds = mini over the
+    qualify pages in full plus all new pages (budget-split)."""
+    from lead_scraper import channels, crawl, extract, search
+    todo = missing_kpis(db, lead['id'])
+    forced = st['forced']
+    if forced:
+        todo = [k for k in todo if k in FORCED_C_KPIS]
+    chan = '' if forced else channels.gap_hint(db, lead['id'])   # unclear phone/e-mail: may trigger round 1
+    if rd['round'] > 1 and not st['last_got']:
+        chan = ''                                 # rounds 2-3 only when the round before brought pages
+    if not todo and not chan:
+        return None
+    if rd['round'] == 3 and not st['last_got']:   # round 3 only when round 2 brought new pages
+        return None
+    if forced and rd['round'] > 1:
+        return None
+    ctx_k = context_missing(db, lead, rd['round'])        # extras ride along, never trigger
+    todo = todo + ([k for k in ctx_k if k in (14, 16)] if forced else ctx_k)
+    urls = search.gap_urls(db, lead, todo + ([search.CHANNEL_KPI] if chan else []), max_urls=rd['max_urls'],
+                           round_=rd['round'], model=rd['model'], step=rd['step'],
+                           channel_hint=chan or None)
+    urls = [u['url'] if isinstance(u, dict) else u for u in urls]
+    st['rounds'] += 1
+    # A page the lead already has (any spelling: trailing slash, www., index page) is not fetched
+    # again. Read in this deep pass already -> skipped; read only in qualify (shared budget, maybe
+    # cut) -> re-read here on its own budget. 7 Dec 2026: a team page came back with a slash.
+    have = {crawl._url_key(crawl.normalize_url(r['url'])): r['id']
+            for r in core.rows(db, 'SELECT id, url FROM pages WHERE lead_id=?', (lead['id'],))}
+    fresh, reuse = [], []
+    for u in filter(None, urls):
+        pid = have.get(crawl._url_key(crawl.normalize_url(crawl._with_scheme(u))))
+        if pid is None:
+            fresh.append(u)
+        elif pid not in st['deep_read'] and pid not in reuse:
+            reuse.append(pid)
+    got = st['last_got'] = list(reuse)
+    if rd['round'] == 1 and not forced:
+        # own-site links the qualify crawl saw but did not fetch (page limit): the best few
+        added = 0
+        for l in crawl.unfetched_links(db, lead['id']):
+            if added >= DEEP_LINKS:
+                break
+            if crawl.topic_score(l['url'], l['anchor'] or '')[0] > 0 and l['url'] not in fresh:
+                fresh.append(l['url'])
+                added += 1
+                db.execute('UPDATE site_links SET fetched=1 WHERE lead_id=? AND url=?', (lead['id'], l['url']))
+        db.commit()
+    if fresh:
+        before = set(have.values())
+        crawl.fetch_urls(db, lead, fresh, kind='search')
+        got += [r['id'] for r in core.rows(db, 'SELECT id FROM pages WHERE lead_id=?', (lead['id'],))
+                if r['id'] not in before]
+    st['got'] = got
+    if rd['round'] == 1:
+        # luna: new pages + the parts of the qualify pages qualify did not send
+        ids = got + [i for i in st['qual_ids'] if i not in got]
+        return ids, {'deep_mode': 'unsent', 'model': extract.DEEP_MODELS[1]}
+    # mini: qualify pages in full (cleaned), topic pages, earlier rounds' pages and the new ones
+    ids = list(dict.fromkeys(got + st['new'] + st['topic'] + st['qual_ids']))
+    return ids, {'deep_mode': 'full', 'model': extract.DEEP_MODELS.get(rd['round'], extract.DEEP_MODELS[2]),
+                 'budget_split': True}
+
+
+def _deep_round_done(db, lead, st, ids) -> None:
+    from lead_scraper import channels
+    if st['got']:
+        st['new'] += st['got']
+        st['deep_read'].update(st['got'])
+    if ids:
+        channels.scan_lead(db, lead['id'], 'deep_rule')    # new pages may show who a value belongs to
+
+
+def _deep_finish(db, lead, st) -> dict:
+    """7c + 6c/6d: LinkedIn, context signals, channel confirmation, status deep_done."""
+    from lead_scraper import channels, linkedin
+    # 7c. LinkedIn: public links (own pages, search traces) for every contact, then explicit search
+    # for senior people (CEO/owner/Vorstand/head of department) still without one
+    pub = linkedin.match_public(db, lead)
+    li = linkedin.run(db, [(lead, c) for c in linkedin.senior_contacts(db, lead['id'])])
+    from lead_scraper import broker, context
+    context.run_lead(db, lead['id'], commit=False)    # 6c again: topic and search pages are new
+    # 6d final: over all pages, now channels whose owner is established are confirmed (office = company,
+    # direct/mobile = a contact); only here do lead/contact fields get filled and staff contacts created
+    channels.scan_lead(db, lead['id'], 'deep_rule', confirm=True)
+    db.execute("UPDATE leads SET research_status='deep_done' WHERE id=?", (lead['id'],))
+    db.commit()
+    return {'id': lead['id'], 'missing': st['miss'], 'forced_c': st['forced'], 'topic_pages': len(st['topic']),
+            'new_pages': len(st['new']), 'search_rounds': st['rounds'],
+            'linkedin_found': li['found'], 'linkedin_public': pub,
+            'channels_confirmed': len(core.rows(db, "SELECT 1 FROM channels WHERE lead_id=? AND status='confirmed'", (lead['id'],))),
+            'channels_unresolved': len(core.rows(db, "SELECT 1 FROM channels WHERE lead_id=? AND status='pending'", (lead['id'],)))}
+
+
 def deep_lead(lead):
-    """Deep pass for one lead, on its own connection (safe in a worker thread)."""
-    from lead_scraper import channels, crawl, extract, linkedin, search
+    """Deep pass for one lead, on its own connection (safe in a worker thread). Synchronous: every
+    extraction is a direct call (deep_staged does the same steps for many leads through the Batch API)."""
+    from lead_scraper import extract, search
     db = core.connect()
     try:
-        # 7a. topic crawl of the own site (job ads, news, tenant notices, magazines, portfolio pages)
-        qual_ids = [r['page_id'] for r in core.rows(
-            db, "SELECT page_id FROM page_reads WHERE pass='qualify' AND page_id IN "
-                "(SELECT id FROM pages WHERE lead_id=?)", (lead['id'],))]
-        topic = crawl.topic_crawl(db, lead)
-        if topic['page_ids']:
-            extract.extract_lead_deep(db, lead['id'], topic['page_ids'], deep_mode='unsent',
-                                      model=extract.DEEP_MODELS[1])
-        channels.scan_lead(db, lead['id'], 'deep_rule')       # topic pages may already show who a value belongs to
-        # 7b. web search in rounds: broad first, then only what is still missing (PLAN 5.1 step 7b)
-        miss, new, rounds = missing_kpis(db, lead['id']), [], 0
-        deep_read, last_got = set(topic['page_ids']), []
-        forced = forced_c(db, lead)           # brokers (tier D), VC/PE-owned (tier C): not worth a full search, so one light round
+        st = _deep_begin(db, lead)
+        args = _topic_args(st)
+        if args:
+            extract.extract_lead_deep(db, lead['id'], args[0], **args[1])
+        _deep_after_topic(db, lead, st)
         for rd in search.GAP_ROUNDS:
-            todo = missing_kpis(db, lead['id'])
-            if forced:
-                todo = [k for k in todo if k in FORCED_C_KPIS]
-            chan = '' if forced else channels.gap_hint(db, lead['id'])   # unclear phone/e-mail: may trigger round 1
-            if rd['round'] > 1 and not last_got:
-                chan = ''                                 # rounds 2-3 only when the round before brought pages
-            if not todo and not chan:
+            res = _deep_round(db, lead, rd, st)
+            if res is None:
                 break
-            if rd['round'] == 3 and not last_got:   # round 3 only when round 2 brought new pages
-                break
-            if forced and rd['round'] > 1:
-                break
-            ctx_k = context_missing(db, lead, rd['round'])        # extras ride along, never trigger
-            todo = todo + ([k for k in ctx_k if k in (14, 16)] if forced else ctx_k)
-            urls = search.gap_urls(db, lead, todo + ([search.CHANNEL_KPI] if chan else []), max_urls=rd['max_urls'],
-                                   round_=rd['round'], model=rd['model'], step=rd['step'],
-                                   channel_hint=chan or None)
-            urls = [u['url'] if isinstance(u, dict) else u for u in urls]
-            rounds += 1
-            ids = []
-            # A page the lead already has (any spelling: trailing slash, www., index page) is not fetched
-            # again. Read in this deep pass already -> skipped; read only in qualify (shared budget, maybe
-            # cut) -> re-read here on its own budget. 7 Dec 2026: a team page came back with a slash.
-            have = {crawl._url_key(crawl.normalize_url(r['url'])): r['id']
-                    for r in core.rows(db, 'SELECT id, url FROM pages WHERE lead_id=?', (lead['id'],))}
-            fresh, reuse = [], []
-            for u in filter(None, urls):
-                pid = have.get(crawl._url_key(crawl.normalize_url(crawl._with_scheme(u))))
-                if pid is None:
-                    fresh.append(u)
-                elif pid not in deep_read and pid not in reuse:
-                    reuse.append(pid)
-            got = last_got = list(reuse)
-            if rd['round'] == 1 and not forced:
-                # own-site links the qualify crawl saw but did not fetch (page limit): the best few
-                added = 0
-                for l in crawl.unfetched_links(db, lead['id']):
-                    if added >= DEEP_LINKS:
-                        break
-                    if crawl.topic_score(l['url'], l['anchor'] or '')[0] > 0 and l['url'] not in fresh:
-                        fresh.append(l['url'])
-                        added += 1
-                        db.execute('UPDATE site_links SET fetched=1 WHERE lead_id=? AND url=?', (lead['id'], l['url']))
-                db.commit()
-            if fresh:
-                before = set(have.values())
-                crawl.fetch_urls(db, lead, fresh, kind='search')
-                got += [r['id'] for r in core.rows(db, 'SELECT id FROM pages WHERE lead_id=?', (lead['id'],))
-                        if r['id'] not in before]
-            if rd['round'] == 1:
-                # luna: new pages + the parts of the qualify pages qualify did not send
-                ids = got + [i for i in qual_ids if i not in got]
-                if ids:
-                    extract.extract_lead_deep(db, lead['id'], ids, deep_mode='unsent',
-                                              model=extract.DEEP_MODELS[1])
-            else:
-                # mini: qualify pages in full (cleaned), topic pages, earlier rounds' pages and the new ones
-                ids = list(dict.fromkeys(got + new + list(topic['page_ids']) + qual_ids))
-                if ids:
-                    extract.extract_lead_deep(db, lead['id'], ids, deep_mode='full',
-                                              model=extract.DEEP_MODELS.get(rd['round'], extract.DEEP_MODELS[2]),
-                                              budget_split=True)
-            if got:
-                new += got
-                deep_read.update(got)
+            ids, kw = res
             if ids:
-                channels.scan_lead(db, lead['id'], 'deep_rule')    # new pages may show who a value belongs to
-        # 7c. LinkedIn: public links (own pages, search traces) for every contact, then explicit search
-        # for senior people (CEO/owner/Vorstand/head of department) still without one
-        pub = linkedin.match_public(db, lead)
-        li = linkedin.run(db, [(lead, c) for c in linkedin.senior_contacts(db, lead['id'])])
-        from lead_scraper import broker, context
-        context.run_lead(db, lead['id'], commit=False)    # 6c again: topic and search pages are new
-        # 6d final: over all pages, now channels whose owner is established are confirmed (office = company,
-        # direct/mobile = a contact); only here do lead/contact fields get filled and staff contacts created
-        channels.scan_lead(db, lead['id'], 'deep_rule', confirm=True)
-        db.execute("UPDATE leads SET research_status='deep_done' WHERE id=?", (lead['id'],))
-        db.commit()
-        return {'id': lead['id'], 'missing': miss, 'forced_c': forced, 'topic_pages': len(topic['page_ids']), 'new_pages': len(new),
-                'search_rounds': rounds,
-                'linkedin_found': li['found'], 'linkedin_public': pub, 'channels_confirmed': len(core.rows(db, "SELECT 1 FROM channels WHERE lead_id=? AND status='confirmed'", (lead['id'],))),
-                'channels_unresolved': len(core.rows(db, "SELECT 1 FROM channels WHERE lead_id=? AND status='pending'", (lead['id'],)))}
+                extract.extract_lead_deep(db, lead['id'], ids, **kw)
+            _deep_round_done(db, lead, st, ids)
+        return _deep_finish(db, lead, st)
     except Exception as e:  # noqa: BLE001 - one lead must not stop the batch; it stays qualify_done
         return {'id': lead['id'], 'error': f'{type(e).__name__}: {e}'}
     finally:
         db.close()
+
+
+def _deep_parallel(db, leads, fn, workers):
+    """fn(conn, lead) per lead in threads, each with its own connection. [(lead, result | Exception)]."""
+    from lead_scraper import batchrun
+    return batchrun._sync_pool(db, leads, fn, workers)
+
+
+def deep_staged(db, todo, workers=8, guard=None, client=None, batch_kw=None, today=None) -> tuple[list[dict], dict]:
+    """Deep pass for many leads in stages, every extraction through the Batch API (web search stays
+    synchronous): topic crawl (all leads) -> batch -> round 1 search + fetch -> batch -> round 2 -> batch ->
+    per-lead LinkedIn / context / channels / status. Same steps as deep_lead, in the same order per lead.
+    The guard is checked before every stage; leads not reached are skipped (they stay qualify_done).
+    Returns (results like deep_lead, {stage: seconds})."""
+    import hashlib
+    import time
+    from lead_scraper import batchrun, search
+    batch_kw = batch_kw or {}
+    key = hashlib.sha1(','.join(sorted(l['id'] for l in todo)).encode()).hexdigest()[:12]
+    results: dict[str, dict] = {}
+    secs: dict[str, float] = {}
+    alive = list(todo)
+    st: dict[str, dict] = {}
+
+    def drop(lead, err):
+        results[lead['id']] = {'id': lead['id'], 'error': err}
+        if guard is not None:
+            guard.record(False)
+
+    def keep(pairs):
+        ok = []
+        for lead, r in pairs:
+            if isinstance(r, Exception):
+                drop(lead, f'{type(r).__name__}: {r}')
+                if lead in alive:
+                    alive.remove(lead)
+            else:
+                ok.append((lead, r))
+        return ok
+
+    def stopped():
+        if guard is not None and not guard.can_start():
+            for l in alive:
+                results.setdefault(l['id'], {'id': l['id'], 'skipped': guard.reason})
+            alive.clear()
+            return True
+        return False
+
+    def extract_jobs(stage, jobs):
+        if not jobs:
+            return
+        t = time.monotonic()
+        r = batchrun.extract_stage(db, jobs, stage, key, client=client, workers=max(1, workers // 2),
+                                   today=today, **batch_kw)
+        secs[stage] = round(time.monotonic() - t, 1)
+        secs[f'{stage}_requests'] = r['requests']
+        secs[f'{stage}_sync_fallback'] = r['sync']
+        for lid, err in r['errors'].items():
+            lead = next((l for l in alive if l['id'] == lid), None)
+            if lead:
+                alive.remove(lead)
+                drop(lead, f'extract {stage}: {err}')
+
+    if not stopped():
+        t = time.monotonic()
+        for lead, r in keep(_deep_parallel(db, alive, _deep_begin, workers)):
+            st[lead['id']] = r
+        secs['topic_crawl'] = round(time.monotonic() - t, 1)
+        extract_jobs('topic', [{'lead_id': l['id'], 'ids': a[0], 'kw': a[1]} for l in alive
+                               if (a := _topic_args(st[l['id']]))])
+        for lead, _ in keep(_deep_parallel(db, alive, lambda c, l: _deep_after_topic(c, l, st[l['id']]), workers)):
+            pass
+    searching = list(alive)
+    for rd in search.GAP_ROUNDS:
+        if not searching or stopped():
+            break
+        t = time.monotonic()
+        step = f"round{rd['round']}"
+        outs = keep(_deep_parallel(db, searching, lambda c, l, rd=rd: _deep_round(c, l, rd, st[l['id']]), workers))
+        secs[f'{step}_search'] = round(time.monotonic() - t, 1)
+        searching = [l for l, r in outs if r is not None]
+        args = {l['id']: r for l, r in outs if r is not None}
+        extract_jobs(step, [{'lead_id': l['id'], 'ids': args[l['id']][0], 'kw': args[l['id']][1]}
+                            for l in searching if l in alive and args[l['id']][0]])
+        searching = [l for l in searching if l in alive]
+        for lead, _ in keep(_deep_parallel(db, searching, lambda c, l: _deep_round_done(c, l, st[l['id']], args[l['id']][0]),
+                                           workers)):
+            pass
+        searching = [l for l in searching if l in alive]
+    if alive and not stopped():
+        t = time.monotonic()
+        for lead, r in keep(_deep_parallel(db, alive, lambda c, l: _deep_finish(c, l, st[l['id']]),
+                                          max(1, workers // 2))):       # same width as the sync path: SQLite writers
+            results[lead['id']] = r
+            if guard is not None:
+                guard.record(True)
+        secs['finish'] = round(time.monotonic() - t, 1)
+    return [results.get(l['id'], {'id': l['id'], 'skipped': 'not reached'}) for l in todo], secs
 
 
 def _deep_guarded(lead, guard):
@@ -653,8 +790,13 @@ def step_deep(db, batch, limit=None, workers=8, guard=None, retry_failed=False, 
     if retry_failed:
         failed = core.failed_ids(db, 'deep')
         todo = [l for l in todo if l['id'] in failed][:limit or None]
-    with ThreadPoolExecutor(max(1, workers // 2)) as ex:
-        res = list(ex.map(lambda l: _deep_guarded(l, guard), todo))
+    from lead_scraper import batchrun
+    stages = None
+    if batchrun.use_batch(len(todo)):          # every extraction through the Batch API (8 Dec 2026)
+        res, stages = deep_staged(db, todo, workers=workers, guard=guard)
+    else:
+        with ThreadPoolExecutor(max(1, workers // 2)) as ex:
+            res = list(ex.map(lambda l: _deep_guarded(l, guard), todo))
     errors = [r for r in res if 'error' in r]
     for r in errors:
         core.record_failure(db, r['id'], 'deep', r['error'])
@@ -663,6 +805,8 @@ def step_deep(db, batch, limit=None, workers=8, guard=None, retry_failed=False, 
     out = {'deep_done': len(done), 'failed': len(errors), 'gave_up': gave_up, 'errors': errors[:10],
            'with_topic_pages': sum(1 for r in res if r.get('topic_pages')),
            'with_new_pages': sum(1 for r in res if r.get('new_pages'))}
+    if stages is not None:
+        out['stages_seconds'] = stages
     if guard is not None:
         out['guard'] = guard.report()
     return out
@@ -672,7 +816,10 @@ def estimate_cost(db, batch, step, limit=None, retry_failed=False, order=None, r
     """Dry run for qualify / deep: leads x measured average cost per lead (constants in core)."""
     if step == 'deep':
         n = len(deep_pool(db, batch, limit=limit, order=order, rerun=rerun))
-        return {'step': step, 'leads': n, 'usd_per_lead': core.DEEP_USD, 'estimate_usd': round(n * core.DEEP_USD, 2)}
+        from lead_scraper import batchrun
+        per = core.DEEP_USD - (core.DEEP_EXTRACT_USD * (1 - core.BATCH_FACTOR) if batchrun.use_batch(n) else 0)
+        return {'step': step, 'leads': n, 'usd_per_lead': round(per, 4), 'estimate_usd': round(n * per, 2),
+                'batch': batchrun.use_batch(n)}
     todo = _leads(db, batch, status='not_started', limit=limit)
     if retry_failed:
         todo = [l for l in todo if l['id'] in core.failed_ids(db, 'qualify')]

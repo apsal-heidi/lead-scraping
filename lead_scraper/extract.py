@@ -93,14 +93,15 @@ def load_pages(db, lead_id: str, page_ids=None) -> list[dict]:
     return sorted(pages, key=_prio)
 
 
-def _allocate(pages: list[dict], budget: int, sizes: list[int] | None = None) -> list[int]:
+def _allocate(pages: list[dict], budget: int, sizes: list[int] | None = None,
+              caps: dict | None = None) -> list[int]:
     """Chars per page: priority kinds first (capped), then leftovers in priority order."""
     if sizes is None:
         sizes = [sum(len(norm(b['text'])) + len(b['id']) + 8 for b in _blocks(p)) for p in pages]
     give = [0] * len(pages)
     left = budget
     for i, p in enumerate(pages):
-        g = min(sizes[i], FIRST_CAP.get(p.get('kind'), OTHER_CAP), left)
+        g = min(sizes[i], (caps or FIRST_CAP).get(p.get('kind'), OTHER_CAP), left)
         give[i], left = g, left - g
     # leftovers shared evenly, so one long page cannot take everything (it used to go first-come)
     while left > 0:
@@ -285,6 +286,8 @@ def clean_blocks(pages: list[dict]) -> dict[str, list[dict]]:
 
 
 CONTACT_KINDS = ('impressum', 'ansprechpartner', 'team', 'kontakt')
+CONTACT_PAGE_CAP = int(os.environ.get('LS_CONTACT_PAGE_CHARS', 40000))
+QUALIFY_BIG_TOKENS = int(os.environ.get('LS_QUALIFY_BIG_TOKENS', 30000))   # total when such a page exists
 REL_HEAD_CHARS = 800
 
 
@@ -341,7 +344,13 @@ def build_input(lead: dict, pages: list[dict], refs: list[str] | None = None,
             lines = [lines[j] for j in keep]
         page_lines.append(lines)
     sizes = [sum(len(x) + 1 for _, x in ln) for ln in page_lines] if use_clean else None
-    give = _allocate(pages, max(budget, 2000), sizes)
+    caps = None
+    if select and any(p.get('kind') in CONTACT_KINDS and sizes[i] > FIRST_CAP.get(p.get('kind'), OTHER_CAP)
+                      for i, p in enumerate(pages)):
+        # large team / contact pages are sent whole (luna is cheap): bigger cap and total budget (8 Dec 2026)
+        caps = {**FIRST_CAP, **{k: CONTACT_PAGE_CAP for k in CONTACT_KINDS}}
+        budget = int(QUALIFY_BIG_TOKENS * CHARS_PER_TOKEN) - len(FIELD_GUIDE) - 400
+    give = _allocate(pages, max(budget, 2000), sizes, caps)
     out = [f"Firma: {lead.get('name')} | Website: {lead.get('website') or '-'} | "
            f"Zentrale: {lead.get('main_phone') or '-'} | Ort: {lead.get('city') or '-'}"]
     for i, p in enumerate(pages):

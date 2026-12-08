@@ -719,3 +719,97 @@ def test_batch_resume_does_not_resubmit(db, monkeypatch, tmp_path):
     batchrun.extract_batch(db, ids, client=type('C', (), {'files': c2, 'batches': c2, 'responses': FakeClient(EMPTY)})(),
                            poll_s=0, sleep=lambda s: None, today=TODAY)
     assert c2.created == [] and len(c2.uploads) == len(c.uploads)          # nothing submitted again
+
+
+# ------------------------------------------------------------------ staged Deep through the Batch API
+def _staged_setup(tmp_path, monkeypatch, n=2):
+    from lead_scraper import crawl, linkedin, pipeline, search
+    dbp = tmp_path / 's.sqlite'
+    d = core.connect(dbp)
+    monkeypatch.setattr(extract, 'BATCH_DIR', tmp_path / 'b')
+    blocks = lambda t: json.dumps([{'id': 'b0', 'text': t}])
+    for i in range(n):
+        lid = f'S{i}'
+        d.execute("INSERT INTO leads(id,name,website,research_status) VALUES(?,?,?,'qualify_done')",
+                  (lid, f'Muster {i}', f'https://muster{i}.de'))
+        q = core.ident(lid, f'https://muster{i}.de/team')
+        d.execute('INSERT INTO pages(id,lead_id,url,kind,blocks_json) VALUES(?,?,?,?,?)',
+                  (q, lid, f'https://muster{i}.de/team', 'team', blocks('Anna Schulz, Objektbetreuerin, Tel 040 1234567-22')))
+        d.execute("INSERT INTO page_reads(page_id,pass,block_ids) VALUES(?,'qualify','[]')", (q,))
+    d.commit()
+    connect = core.connect
+    monkeypatch.setattr(core, 'connect', lambda *a, **k: connect(dbp))
+
+    def topic(db, lead):
+        u = lead['website'] + '/aktuelles'
+        pid = core.ident(lead['id'], u)
+        db.execute('INSERT OR REPLACE INTO pages(id,lead_id,url,kind,blocks_json) VALUES(?,?,?,?,?)',
+                   (pid, lead['id'], u, 'news', blocks('Die Heizkostenabrechnung erstellt Techem.')))
+        db.commit()
+        return {'page_ids': [pid]}
+    monkeypatch.setattr(crawl, 'topic_crawl', topic)
+    monkeypatch.setattr(pipeline, 'missing_kpis', lambda db, lid: [5])
+    seq = {1: 'a', 2: 'b', 3: 'c'}
+    monkeypatch.setattr(search, 'gap_urls', lambda db, lead, todo, **k: [f"https://other.de/{lead['id']}{seq[k['round_']]}"])
+
+    def fake_fetch(db, lead, us, kind='search'):
+        for u in us:
+            db.execute('INSERT INTO pages(id,lead_id,url,kind,blocks_json) VALUES(?,?,?,?,?)',
+                       (core.ident(lead['id'], u), lead['id'], u, kind, blocks('Wir verwalten 500 Wohnungen.')))
+        db.commit()
+    monkeypatch.setattr(crawl, 'fetch_urls', fake_fetch)
+    monkeypatch.setattr(linkedin, 'match_public', lambda db, lead: 0)
+    monkeypatch.setattr(linkedin, 'run', lambda db, pairs: {'found': 0})
+    leads = [dict(r) for r in d.execute('SELECT * FROM leads ORDER BY id')]
+    return pipeline, d, leads, dbp
+
+
+def _wrap(batch, sync):
+    return type('C', (), {'files': batch, 'batches': batch, 'responses': sync})()
+
+
+def test_staged_deep_two_rounds_through_batch(tmp_path, monkeypatch):
+    pipeline, d, leads, dbp = _staged_setup(tmp_path, monkeypatch)
+    c = FakeBatchClient(EMPTY, statuses=('completed',))
+    res, secs = pipeline.deep_staged(d, leads, workers=2, client=_wrap(c, FakeClient(EMPTY)),
+                                     batch_kw={'poll_s': 0, 'sleep': lambda s: None})
+    assert [r.get('error') for r in res] == [None, None] and all(r['search_rounds'] == 2 for r in res)
+    assert len(c.uploads) == 3                                  # topic, round 1, round 2: one batch each (no round 3)
+    d2 = core.connect(dbp)
+    assert {r['research_status'] for r in core.rows(d2, 'SELECT research_status FROM leads')} == {'deep_done'}
+    u = core.rows(d2, "SELECT model FROM usage WHERE step='extract_deep_batch' ORDER BY id")
+    assert [x['model'] for x in u].count('gpt-6-luna') == 4 and [x['model'] for x in u].count('gpt-5.4-mini') == 2
+    assert [r['status'] for r in core.rows(d2, 'SELECT status FROM batch_jobs')] == ['ingested']      # one id in the fake
+    assert 'topic_crawl' in secs and 'round2_search' in secs
+
+
+def test_staged_deep_straggler_runs_sync_and_guard_stops(tmp_path, monkeypatch):
+    pipeline, d, leads, dbp = _staged_setup(tmp_path, monkeypatch)
+    c = FakeBatchClient(EMPTY, stall={'S1'}, statuses=('in_progress',) * 200)
+    sync = FakeClient(EMPTY)
+    clock = iter(range(0, 10_000_000, 400))
+    res, secs = pipeline.deep_staged(d, leads, workers=1, client=_wrap(c, sync),
+                                     batch_kw={'poll_s': 0, 'sleep': lambda s: None, 'wait_min': 15,
+                                               'clock': lambda: next(clock)})
+    assert all('error' not in r for r in res) and c.cancelled
+    assert len(sync.calls) >= 3 and secs['topic_sync_fallback'] == 1      # S1's stalled request, per stage
+
+
+
+def test_staged_deep_guard_stops_before_next_stage(tmp_path, monkeypatch):
+    class Stop:
+        reason = 'budget'
+        def can_start(self): return False
+        def record(self, ok): pass
+    pipeline, d, leads, _ = _staged_setup(tmp_path, monkeypatch)
+    c = FakeBatchClient(EMPTY)
+    res, _ = pipeline.deep_staged(d, leads, client=_wrap(c, FakeClient(EMPTY)), guard=Stop())
+    assert all(r.get('skipped') == 'budget' for r in res) and not c.uploads
+
+
+def test_large_team_page_sent_whole_with_bigger_budget():
+    lines = [f'Mitarbeiter {i}, Objektbetreuer, Tel 040 123456-{i:03d}, ' + 'x' * 150 for i in range(300)]
+    team = _page('t', 'team', lines)                       # ~55k chars: over the normal 12k cap
+    lead = {'name': 'M', 'website': 'x', 'main_phone': '1', 'city': 'H'}
+    text, _ = extract.build_input(lead, [team], select=True)
+    assert 'Mitarbeiter 299,' in text and len(text) > 30000      # the whole page, past the 20k-token budget

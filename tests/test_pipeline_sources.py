@@ -288,3 +288,17 @@ def test_deep_rounds_models_unfetched_links_and_stop_after_round_2(tmp_path, mon
     assert kw2['deep_mode'] == 'full' and kw2['model'] == 'gpt-5.4-mini' and kw2['budget_split']
     assert {qid, a, b, link} <= set(ids2)                              # qualify page in full + all new pages
     assert core.rows(connect(dbp), "SELECT fetched FROM site_links")[0]['fetched'] == 1
+
+
+def test_step_deep_uses_staged_batch_when_enabled(tmp_path, monkeypatch):
+    from lead_scraper import batchrun, pipeline
+    f = _prio_db(tmp_path)
+    monkeypatch.setattr(batchrun, 'USE_BATCH', '1')
+    got = {}
+    monkeypatch.setattr(pipeline, 'deep_staged', lambda db, todo, **kw: (got.update(ids=[l['id'] for l in todo]) or
+                        [{'id': l['id']} for l in todo], {'topic_crawl': 1.0}))
+    monkeypatch.setattr(pipeline, 'deep_lead', lambda lead: (_ for _ in ()).throw(AssertionError('sync path')))
+    r = pipeline.step_deep(f.db, 'hamburg', limit=3, workers=2, order='priority', rerun=True)
+    assert r['deep_done'] == 3 and r['stages_seconds'] == {'topic_crawl': 1.0} and len(got['ids']) == 3
+    est = pipeline.estimate_cost(f.db, 'hamburg', 'deep', order='priority', rerun=True)
+    assert est['batch'] and est['usd_per_lead'] < core.DEEP_USD

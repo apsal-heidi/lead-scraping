@@ -317,6 +317,7 @@ PRICES = {'gpt-5.4-mini': (0.75, 4.50), 'gpt-5.4-nano': (0.20, 1.25), 'gpt-6-lun
 SEARCH_CALL_USD = 0.01     # one web_search tool call (OpenAI list price, $10 per 1k)
 QUALIFY_EXTRACT_USD = 0.0015   # measured 8 Dec 2026: A/B on 40 leads, gpt-6-luna with cleanup + relevance selection, sync price (batch: half). Was 0.0098 on mini
 FIND_WEBSITE_USD = 0.054       # measured: usage log search.find_website, 183 calls (~4 searches each)
+DEEP_EXTRACT_USD = 0.0135      # of DEEP_USD: extraction tokens at sync price (halved in a batch)
 DEEP_USD = 0.049               # measured 8 Dec 2026: 10 leads, luna round 1 + mini round 2 extraction, sync (searches ~$0.03). Was 0.103
 
 
