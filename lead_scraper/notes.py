@@ -4,6 +4,9 @@ Built by code from fixed German phrases per point type, filled with the lead's v
 `found`, direct, current evidence (never indirect or rejected facts). At most 5 points; the "Fragen"
 line from the research gaps is the last one and counts within the 5.
 
+Cities, group owner, events and the VDIV membership are not note points: they have their own sales
+columns (Städte, Eigentümer / Gruppe, Ereignisse, Verband). The VC/PE owner stays (explains tier C).
+
 Historical facts (page older than 5 years) of the metering and billing KPIs appear only when the KPI
 has no current fact, marked "Historisch (source), bitte prüfen" so sales verifies them on the call.
 """
@@ -42,16 +45,12 @@ PHRASES = {
     'provider_in_house': 'Messdienst in Eigenregie ({src})',
     'portfolio': '{units} Wohnungen ({src})',
     'portfolio_key': '{units} Wohnungen ({src}): Key Account',
-    'vdiv': 'VDIV-Mitglied ({src}): Heidi ist Kooperationspartner',
     'owner_is_manager': 'Inhaber ist zugleich Verwalter ({src})',
     'type_contact': '{person} ({role}) zuständig für {type}{resp} ({src})',
     'questions': 'Fragen: {gaps}',
     'vc_owner': 'Gehört zu {owner}{since} ({src}): Ausschreibung wahrscheinlich',
-    'group_owner': 'Teil der {owner} ({src})',
-    'event': '{event}{when} ({src})',
     'digital_tool': 'Digital: {term} ({src})',
     'digital_wording': 'Digital-affin: „{term}“ ({src})',
-    'cities': 'Aktiv in {n} Städten: {cities}',
     'broker_sister': 'Makler; Schwesterfirma {name} ({src})',
     'broker_arm': 'Makler mit eigener Verwaltung ({src})',
     'broker_only': 'Makler, keine eigene Verwaltung gefunden',
@@ -77,10 +76,6 @@ HIST_KPIS = (5, 7, 8, 6, 11)            # priority order; one point per KPI at m
 KPI_SHORT_DE = {1: 'Wohnungen', 2: 'Segment', 5: 'Ablesung', 6: 'Messdienst', 7: 'Vertrag', 8: 'Abrechnung',
                 10: 'Verband', 11: 'Software', 12: 'Digital', 13: 'Standorte', 14: 'Eigentümer', 15: 'Rechtliches'}
 STALE_MARK = 'older than 5 years): verify'
-
-EVENT_DE = {'takeover': 'Übernahme', 'merger': 'Fusion', 'shareholder_change': 'Gesellschafterwechsel',
-            'new_managing_director': 'Neuer Geschäftsführer', 'renaming': 'Umfirmierung',
-            'seat_change': 'Sitzverlegung', 'other': 'Rechtliche Änderung'}
 
 THEME_DE = {'late_bill': 'verspätete Heizkostenabrechnung', 'estimated_reading': 'geschätzte Ablesung',
             'back_payment': 'hohe Nachzahlung', 'wrong_bill': 'fehlerhafte Abrechnung',
@@ -204,11 +199,6 @@ def build_notes(an: dict) -> str:
         elif prov.lower() != billing_provider.lower():
             points.append((4, _p('provider', provider=prov, src=source_label(f))))
 
-    # 4. VDIV member (KPI 10)
-    f = _best(valid.get(10, []), [lambda f: 'VDIV' in str(f['v'].get('association') or '').upper()])
-    if f:
-        points.append((4, _p('vdiv', src=source_label(f))))
-
     # 5. Contact specifics (KPI 4; not a Fit KPI, so last), only what the contact columns do not show already
     best = an['best_contact']
     if best and best.get('same_as_owner'):
@@ -242,8 +232,6 @@ def build_notes(an: dict) -> str:
         since = fmt_month(f['v'].get('since') or f['v'].get('date'))
         points.append((0.5, _p('vc_owner', owner=f['v']['owner'], since=f' seit {since}' if since else '',
                                src=context_source(f))))
-    elif f:
-        points.append((4.6, _p('group_owner', owner=f['v']['owner'], src=context_source(f))))
     link = cx.get('broker_link') or {}
     if cx.get('broker'):
         rel = cx.get('broker_relation')
@@ -260,12 +248,6 @@ def build_notes(an: dict) -> str:
         b = link['broker_of']
         points.append((4.6, _p('sister_of_broker', name=b['name'],
                                src='Website' if b.get('url') else b.get('evidence') or 'Abgleich')))
-    for f in (cx.get('events') or [])[:1]:
-        when = fmt_month(f['v'].get('date'))
-        points.append((4.6, _p('event', event=EVENT_DE.get(f['v'].get('event'), 'Rechtliche Änderung'),
-                               when=f' {when}' if when else '', src=context_source(f))))
-    if len(cx.get('cities') or []) >= 2:
-        points.append((4.7, _p('cities', n=len(cx['cities']), cities=', '.join(cx['cities']))))
     f = cx.get('digital')
     if f:
         kind = 'digital_tool' if f['v'].get('kind') in ('tool', 'process') else 'digital_wording'

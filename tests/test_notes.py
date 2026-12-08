@@ -53,14 +53,15 @@ def test_five_points_without_questions(fx):
     fx.contract('end_date', '2027-06-30', 'Techem')
     fx.billing('mixed')
     fx.units(300, qualifier='at_least')
-    fx.assoc('VDIV Nord')
+    fx.assoc('VDIV Nord')                                        # no note point any more
+    fx.fact(9, {'reviews_read': 5, 'metering_reviews': 3, 'themes': ['late_bill'], 'latest': '2026-04-01'}, page=None)
     fx.contact('Eva Klein', 'building_manager', phone='040 777', phone_type='direct_dial')
     ls = lines(notes.call_notes(fx.db, 'L1', TODAY))
     assert len(ls) == 5 and not any('Fragen' in l for l in ls)
     assert '• Vertrag mit Techem endet 06/2027 (Website)' in ls
     assert '• Abrechnung teils intern, teils extern (Website)' in ls
     assert '• mind. 300 Wohnungen (Website)' in ls
-    assert '• VDIV-Mitglied (Website): Heidi ist Kooperationspartner' in ls
+    assert not any('VDIV' in l for l in ls)                      # own sales column (Verband)
 
 
 def test_no_indirect_historical_rejected_facts(fx):
@@ -213,10 +214,9 @@ def test_cities_digital_event_group(fx):
                  'publisher': 'handelsregister.de'}, page=None)
     fx.fact(14, {'ownership': 'group', 'owner': 'meravis Immobiliengruppe', 'source_type': 'own_site'}, page='P1', block='b5')
     text = notes.call_notes(fx.db, 'L1', TODAY)
-    assert '• Aktiv in 3 Städten: Köln, Bonn, Düsseldorf' in text
+    assert 'Aktiv in' not in text and 'Städten' not in text         # own sales column (Städte)
     assert '• Digital: casavi (Über uns, 01/2026)' in text
-    assert '• Neuer Geschäftsführer 03/2025 (Quelle: handelsregister.de, 03/2025)' in text
-    assert '• Teil der meravis Immobiliengruppe (Über uns, 01/2026)' in text
+    assert 'Neuer Geschäftsführer' not in text and 'Teil der' not in text   # own sales columns
 
 
 def test_old_static_page_point(fx):

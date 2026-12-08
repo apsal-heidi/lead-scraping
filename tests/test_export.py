@@ -6,9 +6,10 @@ import pytest
 from lead_scraper import export, score
 from test_score import TODAY, Fx
 
-SALES_COLS = ['Tier', 'Firma', 'Bezirk/PLZ', 'Website', 'Segment', 'Wohnungen', 'Ansprechpartner', 'Rolle',
-              'Zuständigkeit', 'Telefon direkt', 'Telefon Zentrale', 'E-Mail Zentrale', 'Weitere Kontakte', 'Gesprächsnotizen', 'Fragen',
-              'Fit', 'Access', 'Quellen', 'Angerufen am', 'Richtige Person erreicht? (ja/nein)',
+SALES_COLS = ['Tier', 'Firma', 'Bezirk/PLZ', 'Städte', 'Website', 'Segment', 'Wohnungen', 'Ansprechpartner', 'Rolle',
+              'Verwaltungsart', 'Zuständigkeit', 'Telefon direkt', 'E-Mail direkt', 'LinkedIn', 'Telefon Zentrale',
+              'E-Mail Zentrale', 'E-Mail (geraten)', 'Weitere Kontakte', 'Gesprächsnotizen', 'Fragen',
+              'Eigentümer / Gruppe', 'Ereignisse', 'Verband', 'Fit', 'Access', 'Quellen', 'Angerufen am', 'Richtige Person erreicht? (ja/nein)',
               'Lead wie beschrieben? (ja/nein)', 'Demo gebucht? (ja/nein)',
               'Notizen']
 
@@ -60,15 +61,16 @@ def test_sales_row_content(fx):
     assert row['Tier'] == 'A' and row['Segment'] == 'WEG' and row['Wohnungen'] == 'ca. 2.400'
     assert row['Bezirk/PLZ'] == '22765 Hamburg'
     assert row['Ansprechpartner'] == 'Anna Schulz' and row['Rolle'] == 'Objektbetreuerin'
-    assert row['Zuständigkeit'] == 'WEG: Altona'
+    assert row['Verwaltungsart'] == 'WEG' and row['Zuständigkeit'] == 'Altona'
     assert row['Telefon direkt'] == '040 1234567-22' and row['Telefon Zentrale'] == '040 1234567'
     assert row['E-Mail Zentrale'] == 'info@muster-hv.de'
+    assert row['Verband'] == 'VDIV' and row['Städte'] == '' and row['E-Mail (geraten)'] == ''
     assert row['Gesprächsnotizen'].startswith('• Zähler werden vor Ort abgelesen')
     assert row['Fragen'] == 'Vertragsende'
     assert row['Fit'] == 35 + 15 + 10 + 5 and row['Access'] == 100
     srcs = row['Quellen'].split('\n')
     assert len(srcs) == 3 and srcs[0] == 'https://a.de/aushang' and 'https://a.de/x' not in srcs
-    assert all(row[c] == '' for c in SALES_COLS[18:])
+    assert all(row[c] == '' for c in SALES_COLS[SALES_COLS.index('Angerufen am'):])
 
 
 def test_sales_unknown_size_and_no_contact(fx):
@@ -94,7 +96,7 @@ def test_export_files(fx, tmp_path):
     with open(out / 'sales-b1.csv', encoding='utf-8') as fh:
         back = list(csv.reader(fh))
     assert back[0] == SALES_COLS and back[1][1] == 'Alster Verwaltung'
-    assert back[1][13].count('\n') >= 1                       # multi-line cell survives CSV
+    assert back[1][SALES_COLS.index('Gesprächsnotizen')].count('\n') >= 1                       # multi-line cell survives CSV
 
 
 def test_full_view(fx):
@@ -202,3 +204,56 @@ def test_full_view_context_columns(fx):
     assert any(e[1] == '14 ownership' and e[2] == 'vc_pe_owned: Buena [news, KPMG Law]' for e in evidence)
     gi = contacts[0].index('E-Mail (geraten)')
     assert any(c[0] == 'L1' and c[gi].startswith('max.m@hv.de (geraten') for c in contacts[1:])
+
+
+def _cell(an, col):
+    return dict(zip(SALES_COLS, export.sales_row(an)))[col]
+
+
+def _an(fx, **context):
+    an = export._view(fx.db, 'L1', TODAY)
+    an['context'] = {**(an.get('context') or {}), **context}
+    return an
+
+
+def test_sales_cities_only_when_multiple(fx):
+    assert _cell(_an(fx, cities=['Hamburg']), 'Städte') == ''
+    assert _cell(_an(fx, cities=[]), 'Städte') == ''
+    assert _cell(_an(fx, cities=['Hamburg', 'Lübeck', 'Hamburg', 'Elmshorn']), 'Städte') == '3: Hamburg, Lübeck, Elmshorn'
+
+
+def test_sales_owner_and_events(fx):
+    own = {'v': {'ownership': 'vc_pe_owned', 'owner': 'Cotinga', 'source_type': 'own_site'}, 'url': 'https://x.de'}
+    cell = _cell(_an(fx, owner=own), 'Eigentümer / Gruppe')
+    assert cell.startswith('VC/PE-Eigentümer: Cotinga (') and 'https://' not in cell
+    grp = {'v': {'ownership': 'group', 'owner': 'meravis', 'source_type': 'own_site'}, 'url': 'https://x.de'}
+    assert _cell(_an(fx, owner=grp), 'Eigentümer / Gruppe').startswith('Gruppe: meravis (')
+    assert _cell(_an(fx, owner=None), 'Eigentümer / Gruppe') == ''
+    ev = lambda e, d: {'v': {'event': e, 'date': d, 'source_type': 'register', 'publisher': 'handelsregister.de'},
+                       'url': 'https://h.de'}
+    cell = _cell(_an(fx, events=[ev('merger', '2025-03'), ev('new_managing_director', '2024-08')]), 'Ereignisse')
+    assert cell.split('\n') == ['Fusion 03/2025 (Quelle: handelsregister.de, 03/2025)',
+                                 'Neuer GF 08/2024 (Quelle: handelsregister.de, 08/2024)']
+    assert _cell(_an(fx, events=[]), 'Ereignisse') == ''
+
+
+def test_sales_verband_join(fx):
+    fx.fact(10, {'association': 'BFW'}, lead='L1', url='https://a.de/bfw')
+    fx.fact(10, {'association': 'VDIV'}, lead='L1', url='https://a.de/v2')
+    fx.fact(10, {'association': 'GdW'}, lead='L1', status='rejected')
+    assert _cell(_an(fx), 'Verband') == 'VDIV; BFW'
+
+
+def test_sales_contact_columns(fx):
+    an = _an(fx)
+    c = an['best_contact']
+    c['email_guess'] = '{"address": "a.schulz@muster-hv.de", "confidence": "high", "pattern": "first.last"}'
+    c['linkedin'] = 'https://linkedin.com/in/anna'
+    an['channels'] = [{'kind': 'email', 'label': 'direct', 'value': 'anna@muster-hv.de', 'contact_id': c['id']},
+                      {'kind': 'email', 'label': 'direct', 'value': 'other@muster-hv.de', 'contact_id': 'X'}]
+    assert _cell(an, 'E-Mail (geraten)') == 'a.schulz@muster-hv.de (geraten, hoch; Muster: first.last)'
+    assert _cell(an, 'E-Mail direkt') == 'anna@muster-hv.de (direkt)'
+    assert _cell(an, 'LinkedIn') == 'https://linkedin.com/in/anna'
+    assert _cell(an, 'Verwaltungsart') == 'WEG' and _cell(an, 'Zuständigkeit') == 'Altona'
+    an['best_contact'] = {**c, 'mgmt_type': None, 'responsibility': None}
+    assert _cell(an, 'Verwaltungsart') == 'alle' and _cell(an, 'Zuständigkeit') == ''

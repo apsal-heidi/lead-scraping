@@ -15,19 +15,25 @@ from pathlib import Path
 
 from .core import DATA, KPI_NAMES, SEGMENTS, domain, norm, phone_key, rows
 from .score import (ROLE_LABEL, TIER_ORDER, TYPE_LABEL, _personal_phone, analyse, context_source, fact_date,
-                    fmt_int, score_lead, units_text)
+                    fmt_int, fmt_month, score_lead, units_text)
 
 EXPORTS = DATA / 'exports'
 
 SALES_HEADER = [
-    'Tier', 'Firma', 'Bezirk/PLZ', 'Website', 'Segment', 'Wohnungen', 'Ansprechpartner', 'Rolle',
-    'Zuständigkeit', 'Telefon direkt', 'Telefon Zentrale', 'E-Mail Zentrale', 'Weitere Kontakte', 'Gesprächsnotizen', 'Fragen',
+    'Tier', 'Firma', 'Bezirk/PLZ', 'Städte', 'Website', 'Segment', 'Wohnungen', 'Ansprechpartner', 'Rolle',
+    'Verwaltungsart', 'Zuständigkeit', 'Telefon direkt', 'E-Mail direkt', 'LinkedIn', 'Telefon Zentrale',
+    'E-Mail Zentrale', 'E-Mail (geraten)', 'Weitere Kontakte',
+    'Gesprächsnotizen', 'Fragen', 'Eigentümer / Gruppe', 'Ereignisse', 'Verband',
     'Fit', 'Access', 'Quellen',
     # feedback, filled in by sales
     'Angerufen am', 'Richtige Person erreicht? (ja/nein)', 'Lead wie beschrieben? (ja/nein)',
     'Demo gebucht? (ja/nein)', 'Notizen',
 ]
 FEEDBACK_COLS = 5
+OWNERSHIP_DE = {'independent': 'Unabhängig', 'group': 'Gruppe', 'vc_pe_owned': 'VC/PE-Eigentümer'}
+EVENT_DE = {'takeover': 'Übernahme', 'merger': 'Fusion', 'shareholder_change': 'Gesellschafterwechsel',
+            'new_managing_director': 'Neuer GF', 'renaming': 'Umfirmierung', 'seat_change': 'Sitzverlegung',
+            'other': 'Rechtliche Änderung'}
 SEGMENT_DE = {'WEG': 'WEG', 'rental': 'Miete', 'own_stock': 'Eigenbestand'}
 SOURCE_KPI_ORDER = (5, 7, 8, 11, 1, 6, 9, 10, 2)
 
@@ -196,29 +202,65 @@ def _zentrale_lines(lead: dict, c: dict | None, an: dict) -> list[str]:
     return (base + others)[:MAX_OFFICE_PHONES]
 
 
+def _direct_email(an: dict, c: dict) -> str:
+    """Published personal e-mail(s) of a contact ('a@b.de (direkt)'), never a guess. Shared by Contacts CSV and sales view."""
+    return '; '.join(f"{x['value']} (direkt)" for x in an.get('channels') or []
+                     if x['kind'] == 'email' and x['label'] == 'direct' and x['contact_id'] == c['id'])
+
+
+def _cities_text(an: dict) -> str:
+    cities = list(dict.fromkeys((an.get('context') or {}).get('cities') or []))
+    return f"{len(cities)}: {', '.join(cities)}" if len(cities) > 1 else ''
+
+
+def _owner_text(an: dict) -> str:
+    f = (an.get('context') or {}).get('owner')
+    if not f:
+        return ''
+    v = f['v']
+    label = OWNERSHIP_DE.get(v.get('ownership'), v.get('ownership') or '')
+    return f"{label}: {v.get('owner') or ''} ({context_source(f)})"
+
+
+def _events_text(an: dict) -> str:
+    out = []
+    for f in ((an.get('context') or {}).get('events') or [])[:3]:
+        v = f['v']
+        label = EVENT_DE.get(v.get('event'), 'Rechtliche Änderung')
+        out.append(f"{label} {fmt_month(v.get('date'))} ({context_source(f)})".replace('  ', ' '))
+    return '\n'.join(out)
+
+
+def _association_text(an: dict) -> str:
+    return '; '.join(dict.fromkeys(norm(f['v'].get('association')) for f in an['valid'].get(10, [])
+                                   if norm(f['v'].get('association'))))
+
+
 def sales_row(an: dict) -> list:
     lead, s, c = an['lead'], an['score'], an['best_contact']
-    zust = ''
-    if c:
-        t = c.get('mgmt_type')
-        resp = norm(c.get('responsibility'))
-        zust = (TYPE_LABEL.get(t, t) if t else 'alle') + (f': {resp}' if resp else '')
+    t = c.get('mgmt_type') if c else None
+    vart = (TYPE_LABEL.get(t, t) if t else 'alle') if c else ''
+    zust = norm(c.get('responsibility')) if c else ''
     gaps = (s.get('research_gaps') or '').removeprefix('Fragen: ')
     return [
         s['tier'], lead['name'], ' '.join(x for x in (norm(lead.get('postcode')), norm(lead.get('city'))) if x),
+        _cities_text(an),
         lead.get('website') or '',
         ', '.join(SEGMENT_DE[x] for x in an['segments']),
         units_text(an['portfolio']['v']) if an['portfolio'] else '',
         norm(c.get('person')) if c else '',
         _role_text(c) if c else '',
-        zust,
+        vart, zust,
         norm(c.get('phone')) if c and _personal_phone(c, lead) else '',
+        _direct_email(an, c) if c else '',                        # published personal e-mail only, never a guess
+        (c.get('linkedin') or '') if c else '',
         '\n'.join(_zentrale_lines(lead, c, an)),
         '\n'.join([x for x in [lead.get('general_email') or ''] if x]
-                  + [x['value'] for x in office_values(an, 'email', lead.get('general_email') or '')]),   # personal e-mail is not in the sheet (PLAN 3)
+                  + [x['value'] for x in office_values(an, 'email', lead.get('general_email') or '')]),
+        email_guess_text(c.get('email_guess')) if c else '',      # best contact's guessed e-mail, always labelled as a guess
         other_contacts(an),
         '\n'.join(l for l in (s.get('call_notes') or '').splitlines() if not l.lstrip('• ').startswith('Fragen:')),
-        gaps,
+        gaps, _owner_text(an), _events_text(an), _association_text(an),
         s['fit'], s['access'],
         '\n'.join(_source_urls(an)),
     ] + [''] * FEEDBACK_COLS
@@ -426,9 +468,7 @@ def full_rows(db, batch: str | None = None, today: date | None = None, lead_ids=
                              (c.get('phone_type') or '') if personal else '',
                              an['contact_access'].get(c['id'], ''), email_guess_text(c.get('email_guess')),
                              c.get('linkedin') or '', c.get('url') or '',
-                             '; '.join(f"{x['value']} (direkt)" for x in an.get('channels') or []
-                                       if x['kind'] == 'email' and x['label'] == 'direct'
-                                       and x['contact_id'] in {c['id']})])
+                             _direct_email(an, c)])
         for f in an['facts']:
             if f['status'] == 'rejected':          # kept in the DB, removed from the sheet (PLAN 2.2)
                 continue

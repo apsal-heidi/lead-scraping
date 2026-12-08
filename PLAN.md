@@ -316,15 +316,15 @@ German.
 | Billing setup | KPI 8 / 6 | "Abrechnung durch ista" / "Heizkostenabrechnung in Eigenregie" / "teils intern, teils extern" |
 | ERP | KPI 8b | "Verwaltungssoftware: Domus (Stellenanzeige, 10/2026)" |
 | Portfolio size | KPI 1 | "ca. 2.400 Wohnungen (Über uns): Key Account" |
-| VDIV member | KPI 10 | "VDIV-Mitglied: Heidi ist Kooperationspartner" |
 | Digitalisation | KPI 12 | "Digitalisierung der Rechnungsverarbeitung (News auf der Website, 09/2026)" / "Eigentümerportal casavi" |
-| Cities active | KPI 13 | "Aktiv in 4 Städten: Hamburg, Kiel, Lübeck, Bremen" |
-| Parent group | KPI 14 `group` | "Teil der Bruhn-Gruppe (Impressum)" |
 | VC/PE owner | KPI 14 `vc_pe_owned` | "Gehört zu Buena seit 02/2026 (Quelle: KPMG Law, 03/2026): Ausschreibung wahrscheinlich" |
-| Legal event | KPI 15 | "Neuer Geschäftsführer seit 03/2026 (Handelsregister)" / "Umfirmierung 2025 (Quelle: Immobilien Zeitung)" |
 | Broker relation | flag B | On the broker: "Makler; Schwesterfirma X Hausverwaltung GmbH (Lead, Impressum)". On the sister firm: "Schwesterfirma des Maklers Y (Impressum)" |
 | Contact specifics | KPI 4 | "Frau X betreut die WEGs in Altona/Ottensen" / "Inhaber ist zugleich Verwalter" (only when it adds to the contact columns) |
 | Fragen (open questions) | research gaps (2.2) | "Fragen: Ablesung, Vertragsende" |
+
+VDIV/association, cities active, parent group and legal events are no call-note points any more
+(8 Dec 2026): they have their own Sales columns (Verband, Städte, Eigentümer / Gruppe, Ereignisse), so
+the 5 points go to the rest.
 
 ---
 
@@ -355,7 +355,7 @@ Not carried over, because they are not in the sheet or were assumptions:
 | LinkedIn contact search | Moved (8.6), partly back as step 7c | Most expensive step in Berlin ($0.05/lead, 60% of model spend) when used to find contacts. Now only profile links for senior contacts already found on the website, for up to 3 senior people per lead in the deep pass (5.1 step 7c). Phones never come from LinkedIn. |
 | Dedicated tender search | Moved (8.9) | Low priority. Tenders found by chance still score 2 (2.4). |
 | Berlin office, service area and property facts; districts | Dropped | Berlin-specific. Location becomes plain base data (city, state). |
-| Personal e-mail, e-mail pattern guessing | Back as a **guessed e-mail** field (7 Dec 2026, 5.1 step 8b) | Only for the second round of contact, never for cold outreach, never counted as a real address, never scored. |
+| Personal e-mail, e-mail pattern guessing | Back as a **guessed e-mail** field (7 Dec 2026, 5.1 step 8b). **Sales view (8 Dec 2026):** the best contact's published e-mail ("E-Mail direkt") and the guess ("E-Mail (geraten)") are both shown | The guess is only for the second round of contact, never for cold outreach, never counted as a real address, never scored; always labelled "geraten". |
 | Rental listings enrichment, ALKIS/GIS joins, OpenRegister documents | Dropped | Low yield in case-study trials. |
 | Dashboard, Excel workbook | Dropped | Replaced by the Google Sheet. |
 
@@ -725,6 +725,7 @@ scores, and sales decides whom to filter.
 | Tab | Content |
 |---|---|
 | **Leads** | **All non-excluded leads**, with filters, so sales selects by Tier, Fit, Access and flags. One row per lead, sorted Tier → Fit → Access → Portfolio size. Columns: Tier, Fit, Fit breakdown ("meters read in person +35; VDIV +5"), Access (highest across types), best contact + Access label per type (WEG, rental, own stock), Building manager found, Call notes, Research gaps, Research status, Checked, `caretaker_check` flag, Broker relation (flag + sister firm or broker: name, website, city, link), Digital flag, Cities active (count + list), Owner (independent / group / VC-PE owner, with source), Legal history (latest events, with source), E-Mail (geraten) of the best contact (step 8b, always labelled as a guess), base fields, then for each KPI: value, status (2.2), evidence link. KPI 3 and 4 cells show the overall best contact. |
+| **Sales** (8 Dec 2026) | The sheet the sales team works from, one row per company. Tier, Firma, Bezirk/PLZ, Städte (only when active in 2+ cities), Website, Segment, Wohnungen; best contact: Ansprechpartner, Rolle, Verwaltungsart, Zuständigkeit, Telefon direkt, E-Mail direkt, LinkedIn; Telefon Zentrale, E-Mail Zentrale, E-Mail (geraten); Weitere Kontakte (3 most relevant) + Alle Kontakte (link to the lead's rows in Contacts); Gesprächsnotizen, Fragen, Eigentümer / Gruppe, Ereignisse, Verband, Fit, Access, Quellen; then the sales feedback columns. Website and LinkedIn are links. |
 | **Contacts** | One row per named contact: lead ID, management type (or "all"), role, role text, responsibility (buildings, addresses, districts), personal number, e-mail (published), **E-Mail (geraten)** (step 8b: address, confidence, pattern source; labelled as a guess), Access, LinkedIn (senior contacts, step 7c), evidence link |
 | **Evidence** | One row per fact: lead ID, KPI, value, status, quote, URL, source type, publisher, publication date, date read, historical flag |
 | **Excluded** | Non-targets (the 4.3 list) with the reason and, when found by the website check, the quote |
