@@ -18,6 +18,10 @@ TYPE_LABEL = {'WEG': 'WEG', 'rental': 'Miete', 'own_stock': 'Eigenbestand', 'unb
 ROLE_POINTS = {'building_manager': 70, 'billing_staff': 60, 'head_of_department': 50,
                'CEO_owner': 40, 'staff': 15}
 OTHER_STAFF_POINTS = 15
+CARETAKER_POINTS = 15
+# Caretakers are not property managers (Objektbetreuer/Hausverwalter/Hausbewirtschafter do not match).
+CARETAKER_RE = re.compile(r'hauswart|hausmeister|hausbetreu(?:er|ung)|haustechnik(?:er)?|platzwart|concierge'
+                          r'|technische[rn]?\s+hausbetreuung', re.I)
 ROLE_LABEL = {'building_manager': 'Objektbetreuer', 'billing_staff': 'Abrechnung',
               'head_of_department': 'Abteilungsleiter', 'CEO_owner': 'Inhaber/GF',
               'staff': 'Mitarbeiter'}
@@ -334,9 +338,16 @@ def _fit(an: dict) -> None:
 
 
 # ---------------------------------------------------------------- access
+def is_caretaker(c: dict) -> bool:
+    """Hauswart/Hausmeister/Haustechniker etc. by designation, whatever role the extraction gave."""
+    return c.get('role') != 'CEO_owner' and bool(CARETAKER_RE.search(c.get('role_text') or ''))
+
+
 def _closeness(c: dict) -> int:
     if not norm(c.get('person')):
         return 0
+    if is_caretaker(c):
+        return CARETAKER_POINTS
     if c.get('same_as_owner'):
         return 70
     return ROLE_POINTS.get(c.get('role') or '', OTHER_STAFF_POINTS)
@@ -350,6 +361,8 @@ def _personal_phone(c: dict, lead: dict) -> bool:
 
 
 def _role_label(c: dict) -> str:
+    if is_caretaker(c):
+        return 'Hauswart/Hausmeister'
     lab = ROLE_LABEL.get(c.get('role') or '', 'Mitarbeiter')
     if c.get('same_as_owner') and c.get('role') != 'building_manager':
         lab = 'Inhaber/GF (zugleich Verwalter)' if c.get('role') in (None, '', 'CEO_owner') else f'{lab} (zugleich Verwalter)'

@@ -14,7 +14,7 @@ from datetime import date
 from pathlib import Path
 
 from .core import DATA, KPI_NAMES, SEGMENTS, domain, norm, phone_key, rows
-from .score import (ROLE_LABEL, TIER_ORDER, TYPE_LABEL, _personal_phone, analyse, context_source, fact_date,
+from .score import (ROLE_LABEL, _closeness, TIER_ORDER, TYPE_LABEL, _personal_phone, analyse, context_source, fact_date,
                     fmt_int, fmt_month, score_lead, units_text)
 
 EXPORTS = DATA / 'exports'
@@ -159,12 +159,12 @@ MAX_OTHER_CONTACTS = 3
 
 
 def other_contacts_list(an: dict, k: int = MAX_OTHER_CONTACTS) -> list[dict]:
-    """The contacts shown in Weitere Kontakte: up to k named people after the best one, best Access first."""
+    """The contacts shown in Weitere Kontakte: up to k named people after the best one, best closeness first, then Access."""
     best = an.get('best_contact') or {}
     seen = {norm(best.get('person')).lower()}
     acc = an.get('contact_access') or {}
     cands = sorted((c for c in an.get('contacts') or [] if norm(c.get('person'))),
-                   key=lambda c: (-acc.get(c['id'], 0), bool(c.get('historical')), c['id']))
+                   key=lambda c: (-_closeness(c), -acc.get(c['id'], 0), bool(c.get('historical')), c['id']))
     out = []
     for c in cands:
         if norm(c['person']).lower() in seen:
@@ -223,9 +223,15 @@ def _owner_text(an: dict) -> str:
 
 
 def _events_text(an: dict) -> str:
-    out = []
-    for f in ((an.get('context') or {}).get('events') or [])[:3]:
+    out, seen = [], set()
+    for f in (an.get('context') or {}).get('events') or []:
         v = f['v']
+        key = (v.get('event'), norm(v.get('date'))[:4])     # same type in the same year is one event
+        if key in seen:
+            continue
+        seen.add(key)
+        if len(out) >= 3:
+            break
         label = EVENT_DE.get(v.get('event'), 'Rechtliche Änderung')
         out.append(f"{label} {fmt_month(v.get('date'))} ({context_source(f)})".replace('  ', ' '))
     return '\n'.join(out)

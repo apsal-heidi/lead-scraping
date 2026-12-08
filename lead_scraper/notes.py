@@ -17,7 +17,7 @@ import re
 from datetime import date
 
 from .core import norm
-from .score import (ROLE_LABEL, TYPE_LABEL, analyse, context_source, fact_date, fmt_month, is_in_house,
+from .score import (TYPE_LABEL, _role_label, analyse, context_source, fact_date, fmt_month, is_in_house,
                     source_label, units_text)
 
 MAX_POINTS = 5
@@ -212,7 +212,7 @@ def build_notes(an: dict) -> str:
         resp = norm(c.get('responsibility'))
         points.append((5, _p('type_contact', person=norm(c['person']),
                              role='Inhaber/GF, zugleich Verwalter' if c.get('same_as_owner')
-                             else ROLE_LABEL.get(c.get('role') or '', 'Mitarbeiter'),
+                             else _role_label(c),
                              type=TYPE_LABEL[t], resp=f': {resp}' if resp else '', src=source_label(c))))
 
     # Historical facts (older than 5 years) for KPIs without a current point; sales verifies them.

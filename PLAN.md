@@ -245,6 +245,7 @@ not depend on company size.**
 | **Billing staff** (they meet meter data in the bill) | Abrechnung, Hausgeld | Betriebs-/Nebenkostenabrechnung | Betriebskosten, Heizkostenabrechnung | 60 |
 | **Head of department** (can route to building managers) | Leiter WEG-Verwaltung | Leiter Mietverwaltung | Leiter Bestandsmanagement, Technik, Betriebskosten | 50 |
 | **Owner / CEO / Vorstand** | | | | 40, or **70** if the same person is also the building manager (typical small firm) |
+| **Caretaker** (Hauswart, Hausmeister, Hausbetreuer, Haustechniker; 8 Dec 2026) | | | | 15, whatever role the extraction gave. A property manager and the CEO always rank above a caretaker. |
 | **Other staff** | | | | 15 |
 | No named person | | | | 0 |
 

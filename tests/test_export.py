@@ -257,3 +257,22 @@ def test_sales_contact_columns(fx):
     assert _cell(an, 'Verwaltungsart') == 'WEG' and _cell(an, 'Zuständigkeit') == 'Altona'
     an['best_contact'] = {**c, 'mgmt_type': None, 'responsibility': None}
     assert _cell(an, 'Verwaltungsart') == 'alle' and _cell(an, 'Zuständigkeit') == ''
+
+
+def test_events_dedup_same_type_same_year(fx):
+    ev = lambda e, d: {'v': {'event': e, 'date': d, 'source_type': 'register', 'publisher': 'h.de'}, 'url': 'https://h.de'}
+    cell = _cell(_an(fx, events=[ev('merger', '2024-08'), ev('merger', '2024-06'), ev('merger', '2024'),
+                                 ev('merger', '2023-05'), ev('new_managing_director', '2024-08')]), 'Ereignisse')
+    assert cell.split('\n') == ['Fusion 08/2024 (Quelle: h.de, 08/2024)', 'Fusion 05/2023 (Quelle: h.de, 05/2023)',
+                                'Neuer GF 08/2024 (Quelle: h.de, 08/2024)']
+    assert _cell(_an(fx, events=[ev('merger', None), ev('merger', None)]), 'Ereignisse').count('\n') == 0
+
+
+def test_other_contacts_ceo_before_caretaker():
+    an = {'lead': {'main_phone': '040 1'}, 'best_contact': {'person': 'Best'},
+          'contact_access': {'c1': 45, 'c2': 100},
+          'contacts': [
+              {'id': 'c1', 'person': 'Chef Egon', 'role': 'CEO_owner', 'role_text': 'Geschäftsführer'},
+              {'id': 'c2', 'person': 'Hans Wart', 'role': 'building_manager', 'role_text': 'Hauswart',
+               'phone': '0171 1', 'phone_type': 'mobile'}]}
+    assert [c['person'] for c in export.other_contacts_list(an)] == ['Chef Egon', 'Hans Wart']

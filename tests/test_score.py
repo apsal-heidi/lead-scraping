@@ -574,3 +574,39 @@ def test_group_owner_not_forced(fx):
     fx.fact(14, {'ownership': 'vc_pe_owned', 'owner': 'Buena'}, status='rejected')
     a = fx.an()
     assert a['tier'] == 'A' and a['forced_c'] is None
+
+
+def _best(db):
+    return score.analyse(db, 'L1', TODAY)['best_contact']['person']
+
+
+@pytest.mark.parametrize('rt,exp', [('Hauswart', True), ('Hausmeister', True), ('Hausbetreuer', True),
+                                    ('Haustechniker', True), ('Platzwart', True), ('Concierge', True),
+                                    ('Technische Hausbetreuung', True), ('Objektbetreuer', False),
+                                    ('Objektverwaltung', False), ('Hausverwalter', False),
+                                    ('Hausverwaltung', False), ('Hausbewirtschafter', False), (None, False)])
+def test_caretaker_detection(rt, exp):
+    assert score.is_caretaker({'role': 'building_manager', 'role_text': rt}) is exp
+    assert score.is_caretaker({'role': 'CEO_owner', 'role_text': rt}) is False
+
+
+def test_caretaker_label_and_points():
+    c = {'person': 'Hans', 'role': 'building_manager', 'role_text': 'Hauswart'}
+    assert score._closeness(c) == score.CARETAKER_POINTS == 15
+    assert score._role_label(c) == 'Hauswart/Hausmeister'
+    assert score._role_label({**c, 'role_text': 'Objektbetreuer'}) == 'Objektbetreuer'
+
+
+def test_caretaker_never_best_contact(tmp_path):
+    fx = Fx(tmp_path / 'a.db'); fx.lead()
+    fx.contact('Hans Wart', 'building_manager', role_text='Hauswart', phone='0171 1', phone_type='mobile')
+    fx.contact('Petra Verwalter', 'building_manager', role_text='Objektbetreuerin')
+    assert _best(fx.db) == 'Petra Verwalter'
+    fx = Fx(tmp_path / 'b.db'); fx.lead()
+    fx.contact('Hans Wart', 'building_manager', role_text='Hausmeister', phone='0171 1', phone_type='mobile')
+    fx.contact('Carla Chef', 'CEO_owner', role_text='Geschäftsführerin')
+    assert _best(fx.db) == 'Carla Chef'
+    fx = Fx(tmp_path / 'c.db'); fx.lead()
+    fx.contact('Hans Wart', 'building_manager', role_text='Hauswart')
+    an = score.analyse(fx.db, 'L1', TODAY)
+    assert an['building_manager_found'] is False
