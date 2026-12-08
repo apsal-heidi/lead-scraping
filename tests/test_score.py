@@ -49,6 +49,10 @@ class Fx:
                          same_as_owner, page, f'https://muster-hv.de/team#{cid}', status))
         return cid
 
+    def chan(self, cid, value='anna.schulz@muster-hv.de', kind='email', label='direct', status='confirmed', lead='L1'):
+        self.db.execute('''INSERT INTO channels(id, lead_id, kind, value, label, contact_id, status)
+                           VALUES(?,?,?,?,?,?,?)''', (f'CH{next(_ids)}', lead, kind, value, label, cid, status))
+
     # shortcuts
     def seg(self, s='WEG', lead='L1'):
         return self.fact(2, {'segment': s}, lead=lead)
@@ -351,7 +355,7 @@ def test_access_building_manager_direct(fx):
     fx.contact('Anna Schulz', 'building_manager', mgmt_type='WEG', phone='040 1234567-22',
                phone_type='direct_dial', responsibility='Altona')
     an = fx.an()
-    assert an['access'] == 100 and an['building_manager_found']
+    assert an['access'] == 85 and an['building_manager_found']
     assert an['access_label'] == 'WEG: Objektbetreuer, zuständig Altona, Durchwahl'
 
 
@@ -359,15 +363,15 @@ def test_access_main_line_is_not_personal(fx):
     fx.seg()
     fx.contact('Anna Schulz', 'building_manager', mgmt_type='WEG', phone='+49 40 1234567')
     an = fx.an()
-    assert an['access'] == 80 and an['access_label'] == 'WEG: Objektbetreuer, Zentrale'
+    assert an['access'] == 55 and an['access_label'] == 'WEG: Objektbetreuer, Zentrale'
 
 
-@pytest.mark.parametrize('role,pts', [('billing_staff', 60), ('head_of_department', 50), ('CEO_owner', 40)])
+@pytest.mark.parametrize('role,pts', [('billing_staff', 30), ('head_of_department', 50), ('CEO_owner', 60)])
 def test_access_closeness_roles(fx, role, pts):
     fx.seg()
     fx.contact('Max Muster', role, phone='0171 5555555', phone_type='mobile')
     an = fx.an()
-    assert an['access'] == pts + 30 and not an['building_manager_found']
+    assert an['access'] == pts + 40 and not an['building_manager_found']
 
 
 @pytest.mark.parametrize('role', ['staff', None])
@@ -390,9 +394,72 @@ def test_access_owner_same_as_manager(fx):
     fx.seg()
     cid = fx.contact('Max Muster', 'CEO_owner', same_as_owner=1)
     an = fx.an()
-    assert an['access'] == 80 and an['building_manager_found']
+    assert an['access'] == 70 and an['building_manager_found']          # owner wins: 60 + office 10
     assert an['best']['contact_id'] == cid
     assert an['access_label'] == 'WEG: Inhaber/GF (zugleich Verwalter), Zentrale'
+
+
+def _acc(fx, role, **kw):
+    fx.seg()
+    fx.contact('Anna Schulz', role, **kw)
+    return fx.an()
+
+
+def test_access_scale_order(tmp_path):
+    def one(role, phone=None, chan=False, **kw):
+        f = Fx(tmp_path / f'{next(_ids)}.sqlite')
+        f.lead()
+        f.seg()
+        cid = f.contact('Anna Schulz', role, phone=phone, phone_type='mobile' if phone else None, **kw)
+        if chan:
+            f.chan(cid)
+        return f.an()['access']
+    ceo, head = one('CEO_owner', '0171 5555555', ), one('head_of_department', '0171 5555555')
+    pm, ceo_office = one('building_manager', '0171 5555555'), one('CEO_owner')
+    billing = one('billing_staff', '0171 5555555')
+    assert (ceo, head, pm, ceo_office, billing) == (100, 90, 85, 70, 70)
+    assert one('building_manager', '0171 5555555', role_text='Hausmeister') == 50
+
+
+def test_access_tie_prefers_personal_channel(fx):
+    fx.seg()
+    fx.contact('Chef Muster', 'CEO_owner')                                       # 60 + office 10
+    bil = fx.contact('Bea Billing', 'billing_staff', phone='0171 5555555', phone_type='mobile')   # 30 + 40
+    an = fx.an()
+    assert an['access'] == 70 and an['best']['contact_id'] == bil               # tie: personal channel wins
+
+
+def test_access_direct_email_only_gives_40(fx):
+    fx.seg()
+    cid = fx.contact('Anna Schulz', 'building_manager')
+    fx.chan(cid)
+    an = fx.an()
+    assert an['access'] == 85 and an['access_label'] == 'WEG: Objektbetreuer, E-Mail direkt'
+
+
+def test_access_pending_or_foreign_or_office_email_gives_no_bonus(fx):
+    fx.seg()
+    cid = fx.contact('Anna Schulz', 'building_manager')
+    fx.chan(cid, status='pending')
+    fx.chan(cid, label='office')
+    fx.chan(cid, kind='phone', value='040 1')
+    assert fx.an()['best']['contact_id'] == cid and fx.an()['access'] == 55
+
+
+def test_access_guessed_email_never_counts(fx):
+    fx.seg()
+    cid = fx.contact('Anna Schulz', 'building_manager')
+    fx.db.execute("UPDATE contacts SET email_guess=? WHERE id=?",
+                  ('{"address": "anna.schulz@muster-hv.de", "confidence": "high"}', cid))
+    assert fx.an()['access'] == 55
+
+
+def test_building_manager_found_by_role(fx):
+    fx.seg()
+    fx.contact('Chef Muster', 'CEO_owner', phone='0171 5555555', phone_type='mobile')
+    assert not fx.an()['building_manager_found']
+    fx.contact('Anna Schulz', 'building_manager')
+    assert fx.an()['building_manager_found'] is False                           # best contact is still the CEO (100)
 
 
 def test_access_per_type_and_null_type(fx):
@@ -403,23 +470,23 @@ def test_access_per_type_and_null_type(fx):
     an = fx.an()
     abt = score.access_by_type_json(an)
     assert set(abt) == {'WEG', 'rental'}
-    assert abt['WEG']['contact_id'] == ceo and abt['WEG']['access'] == 50
-    assert abt['rental']['contact_id'] == bm and abt['rental']['access'] == 100
-    assert an['access'] == 100 and an['best_type'] == 'rental'
+    assert abt['WEG']['contact_id'] == ceo and abt['WEG']['access'] == 70
+    assert abt['rental']['contact_id'] == bm and abt['rental']['access'] == 85
+    assert an['access'] == 85 and an['best_type'] == 'rental'
     assert an['access_label'] == 'Miete: Objektbetreuer, Durchwahl'
 
 
 def test_access_no_segment_generic_type(fx):
     fx.contact('Max Muster', 'CEO_owner')
     an = fx.an()
-    assert an['types'] == ['unbekannt'] and an['access'] == 50
+    assert an['types'] == ['unbekannt'] and an['access'] == 70
     assert an['access_label'].startswith('Allgemein: Inhaber/GF')
 
 
 def test_access_typed_contact_adds_type(fx):
     fx.contact('Eva Klein', 'building_manager', mgmt_type='own_stock')
     an = fx.an()
-    assert an['types'] == ['own_stock'] and an['access'] == 80
+    assert an['types'] == ['own_stock'] and an['access'] == 55
 
 
 def test_access_type_without_contact(fx):
@@ -592,21 +659,30 @@ def test_caretaker_detection(rt, exp):
 
 def test_caretaker_label_and_points():
     c = {'person': 'Hans', 'role': 'building_manager', 'role_text': 'Hauswart'}
-    assert score._closeness(c) == score.CARETAKER_POINTS == 15
+    assert score._closeness(c) == score.CARETAKER_POINTS == 10
     assert score._role_label(c) == 'Hauswart/Hausmeister'
     assert score._role_label({**c, 'role_text': 'Objektbetreuer'}) == 'Objektbetreuer'
 
 
 def test_caretaker_never_best_contact(tmp_path):
     fx = Fx(tmp_path / 'a.db'); fx.lead()
-    fx.contact('Hans Wart', 'building_manager', role_text='Hauswart', phone='0171 1', phone_type='mobile')
+    fx.contact('Hans Wart', 'building_manager', role_text='Hauswart', phone='0171 5555555', phone_type='mobile')
     fx.contact('Petra Verwalter', 'building_manager', role_text='Objektbetreuerin')
     assert _best(fx.db) == 'Petra Verwalter'
     fx = Fx(tmp_path / 'b.db'); fx.lead()
-    fx.contact('Hans Wart', 'building_manager', role_text='Hausmeister', phone='0171 1', phone_type='mobile')
+    fx.contact('Hans Wart', 'building_manager', role_text='Hausmeister', phone='0171 5555555', phone_type='mobile')
     fx.contact('Carla Chef', 'CEO_owner', role_text='Geschäftsführerin')
     assert _best(fx.db) == 'Carla Chef'
     fx = Fx(tmp_path / 'c.db'); fx.lead()
     fx.contact('Hans Wart', 'building_manager', role_text='Hauswart')
     an = score.analyse(fx.db, 'L1', TODAY)
     assert an['building_manager_found'] is False
+
+
+def test_building_manager_found_for_owner_manager_not_caretaker(fx):
+    fx.seg()
+    fx.contact('Chef Muster', 'CEO_owner', same_as_owner=1)
+    assert fx.an()['building_manager_found'] is True
+    fx.db.execute("DELETE FROM contacts")
+    fx.contact('Chef Muster', 'CEO_owner')                              # plain owner: still a gap
+    assert fx.an()['building_manager_found'] is False

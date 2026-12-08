@@ -17,8 +17,8 @@ import re
 from datetime import date
 
 from .core import norm
-from .score import (TYPE_LABEL, _role_label, analyse, context_source, fact_date, fmt_month, is_in_house,
-                    source_label, units_text)
+from .score import (DECISION_ROLES, TYPE_LABEL, _role_label, analyse, context_source, fact_date, fmt_month,
+                    is_caretaker, is_in_house, source_label, units_text)
 
 MAX_POINTS = 5
 BULLET = '• '
@@ -206,7 +206,7 @@ def build_notes(an: dict) -> str:
     seen = {best['id']} if best else set()
     for t, e in an['access_by_type'].items():
         c = e['_contact']
-        if c is None or c['id'] in seen or e['closeness'] < 50:
+        if c is None or c['id'] in seen or is_caretaker(c) or c.get('role') not in DECISION_ROLES:
             continue
         seen.add(c['id'])
         resp = norm(c.get('responsibility'))

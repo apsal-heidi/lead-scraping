@@ -14,16 +14,17 @@ from datetime import date
 from pathlib import Path
 
 from .core import DATA, KPI_NAMES, SEGMENTS, domain, norm, phone_key, rows
-from .score import (ROLE_LABEL, _closeness, TIER_ORDER, TYPE_LABEL, _personal_phone, analyse, context_source, fact_date,
+from .score import (ROLE_LABEL, _closeness, TIER_ORDER, TYPE_LABEL, _personal_phone, is_in_house, analyse, context_source, fact_date,
                     fmt_int, fmt_month, score_lead, units_text)
 
 EXPORTS = DATA / 'exports'
 
 SALES_HEADER = [
-    'Tier', 'Firma', 'Bezirk/PLZ', 'Weitere Städte', 'Website', 'Segment', 'Wohnungen', 'Ansprechpartner', 'Rolle',
+    'Tier', 'Firma', 'Bezirk/PLZ', 'Weitere Städte', 'Website', 'Segment', 'Wohnungen', 'Ablesung', 'Abrechnung',
+    'Messdienst', 'Vertragsende', 'Software', 'Ansprechpartner', 'Rolle',
     'Verwaltungsart', 'Zuständigkeit', 'Telefon direkt', 'E-Mail direkt', 'LinkedIn', 'Telefon Zentrale',
     'E-Mail Zentrale', 'E-Mail (geraten)', 'Weitere Kontakte',
-    'Gesprächsnotizen', 'Fragen', 'Eigentümer / Gruppe', 'Ereignisse', 'Verband',
+    'Gesprächsnotizen', 'Fragen', 'Muttergesellschaft', 'Eigentümer / Gruppe', 'Ereignisse', 'Verband',
     'Fit', 'Access', 'Quellen',
     # feedback, filled in by sales
     'Angerufen am', 'Richtige Person erreicht? (ja/nein)', 'Lead wie beschrieben? (ja/nein)',
@@ -34,6 +35,10 @@ OWNERSHIP_DE = {'independent': 'Unabhängig', 'group': 'Gruppe', 'vc_pe_owned': 
 EVENT_DE = {'takeover': 'Übernahme', 'merger': 'Fusion', 'shareholder_change': 'Gesellschafterwechsel',
             'new_managing_director': 'Neuer GF', 'renaming': 'Umfirmierung', 'seat_change': 'Sitzverlegung',
             'other': 'Rechtliche Änderung'}
+METER_DE = {'not_remote_readable': 'vor Ort', 'remote_readable': 'fernablesbar',
+            'retrofit_planned': 'Umrüstung geplant'}
+METER_RANK = ('not_remote_readable', 'retrofit_planned', 'remote_readable')     # as the Fit points rank them
+BILLING_DE = {'external_provider': 'extern', 'in_house': 'intern', 'mixed': 'gemischt'}
 SEGMENT_DE = {'WEG': 'WEG', 'rental': 'Miete', 'own_stock': 'Eigenbestand'}
 SOURCE_KPI_ORDER = (5, 7, 8, 11, 1, 6, 9, 10, 2)
 
@@ -214,8 +219,8 @@ def _cities_text(an: dict) -> str:
 
 
 def _bezirk_text(an: dict) -> str:
-    src = (an.get('context') or {}).get('hq') or an['lead']
-    return ' '.join(x for x in (norm(src.get('postcode')), norm(src.get('city'))) if x)
+    lead = an['lead']                     # always the discovery address; the Impressum seat only feeds Weitere Städte / Muttergesellschaft
+    return ' '.join(x for x in (norm(lead.get('postcode')), norm(lead.get('city'))) if x)
 
 
 def _owner_text(an: dict) -> str:
@@ -225,6 +230,17 @@ def _owner_text(an: dict) -> str:
     v = f['v']
     label = OWNERSHIP_DE.get(v.get('ownership'), v.get('ownership') or '')
     return f"{label}: {v.get('owner') or ''} ({context_source(f)})"
+
+
+def _parent_text(an: dict) -> str:
+    """Parent company: the other legal entity named in the Impressum, else the group/VC owner from KPI 14."""
+    cx = an.get('context') or {}
+    if cx.get('parent'):
+        return ', '.join(x for x in (norm(cx['parent'].get('name')), norm(cx['parent'].get('city'))) if x)
+    f = cx.get('owner')
+    if f and f['v'].get('ownership') in ('group', 'vc_pe_owned'):
+        return norm(f['v'].get('owner'))
+    return ''
 
 
 def _events_text(an: dict) -> str:
@@ -247,6 +263,33 @@ def _association_text(an: dict) -> str:
                                    if norm(f['v'].get('association'))))
 
 
+def _latest(facts: list[dict]):
+    return max(facts, key=lambda f: (fact_date(f), f['id']), default=None)
+
+
+def kpi_cells(an: dict) -> list[str]:
+    """Filterable KPI columns: one short value each, from valid current facts only (historical -> empty)."""
+    valid = an['valid']
+    setups = {f['v'].get('setup') for f in valid.get(5, [])} & set(METER_RANK)
+    meter = METER_DE[next(x for x in METER_RANK if x in setups)] if setups else ''
+    bills = {f['v'].get('billing') for f in valid.get(8, [])} & set(BILLING_DE)
+    billing = BILLING_DE['mixed' if len(bills) > 1 else next(iter(bills))] if bills else ''
+    ext = [f for f in valid.get(6, []) if norm(f['v'].get('provider')) and not is_in_house(f['v']['provider'])]
+    if not ext:
+        ext = [f for f in valid.get(8, []) if f['v'].get('billing') == 'external_provider'
+               and norm(f['v'].get('provider')) and not is_in_house(f['v']['provider'])]
+    f = _latest(ext)
+    provider = norm(f['v']['provider']) if f else ''
+    best = max(valid.get(7, []), key=lambda f: (f['_contract'][0], fact_date(f)), default=None)
+    end = ''
+    if best:
+        v = best['v']
+        end = ('Wechsel angekündigt' if v.get('signal') == 'switch_intent'
+               else fmt_month(v.get('date')) if v.get('signal') == 'end_date' else 'Ausschreibung')
+    f = _latest([f for f in valid.get(11, []) if norm(f['v'].get('erp'))])
+    return [meter, billing, provider, end, norm(f['v']['erp']) if f else '']
+
+
 def sales_row(an: dict) -> list:
     lead, s, c = an['lead'], an['score'], an['best_contact']
     t = c.get('mgmt_type') if c else None
@@ -259,6 +302,7 @@ def sales_row(an: dict) -> list:
         lead.get('website') or '',
         ', '.join(SEGMENT_DE[x] for x in an['segments']),
         units_text(an['portfolio']['v']) if an['portfolio'] else '',
+        *kpi_cells(an),
         norm(c.get('person')) if c else '',
         _role_text(c) if c else '',
         vart, zust,
@@ -271,7 +315,7 @@ def sales_row(an: dict) -> list:
         email_guess_text(c.get('email_guess')) if c else '',      # best contact's guessed e-mail, always labelled as a guess
         other_contacts(an),
         '\n'.join(l for l in (s.get('call_notes') or '').splitlines() if not l.lstrip('• ').startswith('Fragen:')),
-        gaps, _owner_text(an), _events_text(an), _association_text(an),
+        gaps, _parent_text(an), _owner_text(an), _events_text(an), _association_text(an),
         s['fit'], s['access'],
         '\n'.join(_source_urls(an)),
     ] + [''] * FEEDBACK_COLS

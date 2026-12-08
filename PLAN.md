@@ -54,7 +54,7 @@ Work runs in two stages, in this order:
 | Conversion | **Demo booked** |
 | Exclusions | One list, used everywhere (4.3): metering competitors, cleaning firms, commercial-only managers, closed businesses, and businesses that are not property managers at all (e.g. a fashion showroom filed under real estate). Managers with both apartments and commercial property are kept. Caretakers are kept and flagged, decided case by case. |
 | Research order | Collect and filter first, then research. The Deep pass runs on **every** non-excluded lead, in wave order, not Fit order. The budget is a safety stop only. |
-| Scores | Fit and Access (2.4). Fit order: meters read in person > contract end > billing method > rest. Tender = weakest contract-end signal (2 points). Billing: external 15 > mixed 12 > in-house 10; ERP named +5 (KPI 8b, 3 Dec 2026). Contract "hot" window: 12 months. Association scores once (VDIV 5, other 2); all memberships shown. Fit capped at 100. Tier A needs meters read in person or a contract signal. Access targets the **building manager** for every type, one best contact per type, no size dependence. |
+| Scores | Fit and Access (2.4). Fit order: meters read in person > contract end > billing method > rest. Tender = weakest contract-end signal (2 points). Billing: external 15 > mixed 12 > in-house 10; ERP named +5 (KPI 8b, 3 Dec 2026). Contract "hot" window: 12 months. Association scores once (VDIV 5, other 2); all memberships shown. Fit capped at 100. Tier A needs meters read in person or a contract signal. Access targets the **person with the most decision power we can reach directly** (8 Dec 2026), one best contact per type, no size dependence. |
 | Brokers (7 Dec 2026) | No longer excluded. Kept, flagged, checked for an own management arm or a sister management firm, and always tier D (2.4; was C until 8 Dec 2026). A sister management firm is its own lead, scored normally; both rows show the relation. |
 | KPIs added (7 Dec 2026) | Digitalisation affinity (12), cities active (13), ownership (14), legal history (15). Flags, fields and call notes only: **0 Fit points**. A lead owned by a **VC- or private-equity-funded acquirer** (Buena, Theo, Erste Hausverwaltung/Odevo, COTINGA, …) is always tier C: these owners usually buy metering by tender, which Heidi doesn't want. Research for these KPIs is not limited to the company's own site: news, trade media and business pages count, always cited (2.2). |
 | Call notes | Per lead, in German: only valid, lead-specific points worth knowing before a call, built from evidence. No scripted sentences, no generic points, no fixed order (2.5). |
@@ -214,16 +214,13 @@ lead and is tiered normally.
 Expect a small A tier: in Berlin only ~2% had a meter-reading signal and under 1% a contract
 signal. Most leads sit in B or C until sales fills the gaps on calls.
 
-**Access (0–100) = closeness to the buildings (0–70) + channel (0–30).**
+**Access (0–100) = decision power (0–60) + channel (0–40).** (Changed 8 Dec 2026: the main target is a sale, so the person who decides scores higher; before, the building manager scored highest.)
 
-**Target: the building manager**, the person in charge of specific buildings or apartments. They
-are not necessarily the final decision-maker. They feel the metering pain day to day (reading
-appointments, missing access, estimated readings, tenant complaints, late meter data for the bill).
-They are the first point of contact who can pitch Heidi internally.
-
-This holds for **every type of management, including own stock**. In a housing company the board
-does not see the apartment-by-apartment metering problems; the Objektbetreuer does. **Access does
-not depend on company size.**
+**Target: the decision-maker we can reach directly.** The higher the decision power, the higher the
+score, and a direct contact (personal number or published personal e-mail) counts more than rank: a
+property manager with a direct number beats a CEO reachable only through the office line. The
+building manager still matters as the person who feels the metering pain; the flag below keeps
+showing whether one was found. **Access does not depend on company size.**
 
 **Contacts are kept per type and per building group.**
 
@@ -237,21 +234,20 @@ not depend on company size.**
   cooperatives' contact pages by neighbourhood or address, WEG contact lists, tenant service pages,
   job ads.
 
-**Closeness to the buildings** (the same scale for every type):
+**Decision power** (the same scale for every type):
 
 | Contact role (KPI 4) | WEG | Rental | Own stock | Points |
 |---|---|---|---|---|
-| **Building manager** of that type | WEG-Verwalter, Objektbetreuer WEG | Mietverwalter, Objektbetreuer | Objektbetreuer, Bestandsbetreuer, Kundenbetreuer, Hausbewirtschafter | **70** |
-| **Billing staff** (they meet meter data in the bill) | Abrechnung, Hausgeld | Betriebs-/Nebenkostenabrechnung | Betriebskosten, Heizkostenabrechnung | 60 |
-| **Head of department** (can route to building managers) | Leiter WEG-Verwaltung | Leiter Mietverwaltung | Leiter Bestandsmanagement, Technik, Betriebskosten | 50 |
-| **Owner / CEO / Vorstand** | | | | 40, or **70** if the same person is also the building manager (typical small firm) |
-| **Caretaker** (Hauswart, Hausmeister, Hausbetreuer, Haustechniker; 8 Dec 2026) | | | | 15, whatever role the extraction gave. A property manager and the CEO always rank above a caretaker. |
-| **Other staff** | | | | 15 |
+| **Owner / CEO / Vorstand** (also when the same person is the building manager) | | | | **60** |
+| **Head of department** | Leiter WEG-Verwaltung | Leiter Mietverwaltung | Leiter Bestandsmanagement, Technik, Betriebskosten | 50 |
+| **Building manager** of that type | WEG-Verwalter, Objektbetreuer WEG | Mietverwalter, Objektbetreuer | Objektbetreuer, Bestandsbetreuer, Kundenbetreuer, Hausbewirtschafter | 45 |
+| **Billing staff** | Abrechnung, Hausgeld | Betriebs-/Nebenkostenabrechnung | Betriebskosten, Heizkostenabrechnung | 30 |
+| **Caretaker** (Hauswart, Hausmeister, Hausbetreuer, Haustechniker) and **other staff** | | | | 10, whatever role the extraction gave |
 | No named person | | | | 0 |
 
 | Channel | Points |
 |---|---|
-| Personal number of that person (KPI 3: tied to the person in the same quote, different from the office main line, and mobile or labelled Durchwahl/direkt) | 30 |
+| Direct contact of that person: personal number (KPI 3: tied to the person in the same quote, different from the office main line, and mobile or labelled Durchwahl/direkt) **or** a published personal e-mail (confirmed channel) | 40 |
 | Otherwise, the lead has an office line or a general e-mail | 10 |
 | No channel at all | 0 |
 
@@ -270,7 +266,7 @@ Notes on Access:
 - **Tie-break between equal contacts:** responsibility for named buildings published, then the
   personal number, then the most recent page date.
 - **Label for sales**, e.g. "WEG: building manager, responsible for Altona/Ottensen, personal
-  number". The **Building manager found** flag is `yes` when the best contact's role points are 70.
+  number". The **Building manager found** flag is `yes` when the best contact is a building manager (not a caretaker) or an owner who is also the building manager.
 - The lead's KPI 3 and KPI 4 cells on the Leads tab show the overall best contact. The Contacts
   tab lists all contacts.
 

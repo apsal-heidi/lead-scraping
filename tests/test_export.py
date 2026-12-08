@@ -6,10 +6,11 @@ import pytest
 from lead_scraper import export, score
 from test_score import TODAY, Fx
 
-SALES_COLS = ['Tier', 'Firma', 'Bezirk/PLZ', 'Weitere Städte', 'Website', 'Segment', 'Wohnungen', 'Ansprechpartner', 'Rolle',
+SALES_COLS = ['Tier', 'Firma', 'Bezirk/PLZ', 'Weitere Städte', 'Website', 'Segment', 'Wohnungen', 'Ablesung', 'Abrechnung',
+              'Messdienst', 'Vertragsende', 'Software', 'Ansprechpartner', 'Rolle',
               'Verwaltungsart', 'Zuständigkeit', 'Telefon direkt', 'E-Mail direkt', 'LinkedIn', 'Telefon Zentrale',
               'E-Mail Zentrale', 'E-Mail (geraten)', 'Weitere Kontakte', 'Gesprächsnotizen', 'Fragen',
-              'Eigentümer / Gruppe', 'Ereignisse', 'Verband', 'Fit', 'Access', 'Quellen', 'Angerufen am', 'Richtige Person erreicht? (ja/nein)',
+              'Muttergesellschaft', 'Eigentümer / Gruppe', 'Ereignisse', 'Verband', 'Fit', 'Access', 'Quellen', 'Angerufen am', 'Richtige Person erreicht? (ja/nein)',
               'Lead wie beschrieben? (ja/nein)', 'Demo gebucht? (ja/nein)',
               'Notizen']
 
@@ -67,7 +68,7 @@ def test_sales_row_content(fx):
     assert row['Verband'] == 'VDIV' and row['Weitere Städte'] == '' and row['E-Mail (geraten)'] == ''
     assert row['Gesprächsnotizen'].startswith('• Zähler werden vor Ort abgelesen')
     assert row['Fragen'] == 'Vertragsende'
-    assert row['Fit'] == 35 + 15 + 10 + 5 and row['Access'] == 100
+    assert row['Fit'] == 35 + 15 + 10 + 5 and row['Access'] == 85
     srcs = row['Quellen'].split('\n')
     assert len(srcs) == 3 and srcs[0] == 'https://a.de/aushang' and 'https://a.de/x' not in srcs
     assert all(row[c] == '' for c in SALES_COLS[SALES_COLS.index('Angerufen am'):])
@@ -178,9 +179,9 @@ def test_other_contacts_column():
               {'id': 'c5', 'person': 'Eva Mai', 'role': 'head_of_department', 'role_text': 'Leiterin Mietverwaltung'},
           ]}
     lines = export.other_contacts(an).split('\n')
-    assert lines == ['Ben Ott – WEG-Verwalter – Barmbek – 0171 222',
-                     'Cem Kaya – Betriebskostenabrechnung – 040 123456-9 (bei Name angegeben)',   # unconfirmed: marked
-                     'Eva Mai – Leiterin Mietverwaltung']
+    assert lines == ['Eva Mai – Leiterin Mietverwaltung',                                # decision power first
+                     'Ben Ott – WEG-Verwalter – Barmbek – 0171 222',
+                     'Cem Kaya – Betriebskostenabrechnung – 040 123456-9 (bei Name angegeben)']   # unconfirmed: marked
 
 
 def test_full_view_context_columns(fx):
@@ -221,8 +222,8 @@ def test_sales_weitere_staedte_excludes_hq_city(fx):
     assert _cell(_an(fx, other_cities=[]), W) == ''
     assert _cell(_an(fx, other_cities=['Lübeck', 'Elmshorn']), W) == '2: Lübeck, Elmshorn'
     hq = {'postcode': '50667', 'city': 'Köln', 'url': 'https://x.de/impressum', 'quote': 'q'}
-    assert _cell(_an(fx, hq=hq, other_cities=['Hamburg']), 'Bezirk/PLZ') == '50667 Köln'
-    assert _cell(_an(fx, hq=hq, other_cities=['Hamburg']), W) == '1: Hamburg'
+    assert _cell(_an(fx, hq=hq, other_cities=['Hamburg']), 'Bezirk/PLZ') == '22765 Hamburg'     # always the discovery address
+    assert _cell(_an(fx, hq=hq, other_cities=['Köln']), W) == '1: Köln'
     assert _cell(_an(fx, hq=None, other_cities=[]), 'Bezirk/PLZ') == ' '.join(
         x for x in (fx_lead(fx, 'postcode'), fx_lead(fx, 'city')) if x)
 
@@ -285,3 +286,100 @@ def test_other_contacts_ceo_before_caretaker():
               {'id': 'c2', 'person': 'Hans Wart', 'role': 'building_manager', 'role_text': 'Hauswart',
                'phone': '0171 1', 'phone_type': 'mobile'}]}
     assert [c['person'] for c in export.other_contacts_list(an)] == ['Chef Egon', 'Hans Wart']
+
+
+def test_muttergesellschaft_column(fx):
+    P = 'Muttergesellschaft'
+    parent = {'name': 'MVGM Holding Deutschland GmbH', 'city': 'Frankfurt am Main', 'postcode': '60313', 'url': 'u'}
+    assert _cell(_an(fx, parent=parent), P) == 'MVGM Holding Deutschland GmbH, Frankfurt am Main'
+    grp = {'v': {'ownership': 'group', 'owner': 'meravis', 'source_type': 'own_site'}, 'url': 'https://x.de'}
+    vc = {'v': {'ownership': 'vc_pe_owned', 'owner': 'Cotinga', 'source_type': 'own_site'}, 'url': 'https://x.de'}
+    ind = {'v': {'ownership': 'independent', 'owner': 'Fam. X', 'source_type': 'own_site'}, 'url': 'https://x.de'}
+    assert _cell(_an(fx, parent=None, owner=grp), P) == 'meravis'
+    assert _cell(_an(fx, parent=None, owner=vc), P) == 'Cotinga'
+    assert _cell(_an(fx, parent=None, owner=ind), P) == ''
+    assert _cell(_an(fx, parent=None, owner=None), P) == ''
+    assert _cell(_an(fx, parent=parent, owner=grp), 'Eigentümer / Gruppe').startswith('Gruppe: meravis')
+
+
+def test_kpi_columns_mappings(fx):
+    fx.lead('K1', name='Kpi Verwaltung')
+    r = _kpi_row(fx, 'K1')
+    assert [r[c] for c in ('Ablesung', 'Abrechnung', 'Messdienst', 'Vertragsende', 'Software')] == [''] * 5
+    fx.meter('remote_readable', lead='K1')
+    fx.billing('external_provider', provider='Techem', lead='K1')
+    fx.contract('end_date', '2027-06-30', lead='K1')
+    fx.erp('Aareon Wodis', lead='K1')
+    r = _kpi_row(fx, 'K1')
+    assert (r['Ablesung'], r['Abrechnung'], r['Messdienst'], r['Vertragsende'], r['Software']) == (
+        'fernablesbar', 'extern', 'Techem', '06/2027', 'Aareon Wodis')
+
+
+@pytest.mark.parametrize('setup,exp', [('not_remote_readable', 'vor Ort'), ('remote_readable', 'fernablesbar'),
+                                       ('retrofit_planned', 'Umrüstung geplant')])
+def test_kpi_meter_values(fx, setup, exp):
+    fx.lead('K1', name='Kpi')
+    fx.meter(setup, lead='K1')
+    assert _kpi_row(fx, 'K1')['Ablesung'] == exp
+
+
+def test_kpi_meter_conflict_takes_on_site(fx):
+    fx.lead('K1', name='Kpi')
+    fx.meter('remote_readable', lead='K1')
+    fx.meter('not_remote_readable', lead='K1')
+    assert _kpi_row(fx, 'K1')['Ablesung'] == 'vor Ort'
+
+
+@pytest.mark.parametrize('b,exp', [('in_house', 'intern'), ('external_provider', 'extern'), ('mixed', 'gemischt')])
+def test_kpi_billing_values(fx, b, exp):
+    fx.lead('K1', name='Kpi')
+    fx.billing(b, lead='K1')
+    assert _kpi_row(fx, 'K1')['Abrechnung'] == exp
+
+
+def test_kpi_billing_disagreement_is_mixed(fx):
+    fx.lead('K1', name='Kpi')
+    fx.billing('in_house', lead='K1')
+    fx.billing('external_provider', provider='ista', lead='K1')
+    r = _kpi_row(fx, 'K1')
+    assert r['Abrechnung'] == 'gemischt' and r['Messdienst'] == 'ista'
+
+
+def test_kpi_provider_prefers_kpi6_and_skips_in_house(fx):
+    fx.lead('K1', name='Kpi')
+    fx.billing('external_provider', provider='ista', lead='K1')
+    fx.provider('Brunata-Metrona', lead='K1')
+    assert _kpi_row(fx, 'K1')['Messdienst'] == 'Brunata-Metrona'
+    fx.lead('K2', name='Kpi2')
+    fx.provider('intern', lead='K2')
+    assert _kpi_row(fx, 'K2')['Messdienst'] == ''
+
+
+@pytest.mark.parametrize('sig,d,exp', [('end_date', '2027-06-30', '06/2027'), ('end_date', '2027', '2027'),
+                                       ('switch_intent', None, 'Wechsel angekündigt'),
+                                       ('tender', None, 'Ausschreibung'),
+                                       ('end_date', '2020-01-01', '')])      # expired -> empty
+def test_kpi_contract_values(fx, sig, d, exp):
+    fx.lead('K1', name='Kpi')
+    fx.contract(sig, d, lead='K1')
+    assert _kpi_row(fx, 'K1')['Vertragsende'] == exp
+
+
+def test_kpi_historical_facts_stay_empty(fx):
+    fx.lead('K1', name='Kpi')
+    fx.meter('not_remote_readable', lead='K1', historical=1)
+    fx.billing('in_house', lead='K1', historical=1)
+    fx.erp('Wodis', lead='K1', historical=1)
+    r = _kpi_row(fx, 'K1')
+    assert (r['Ablesung'], r['Abrechnung'], r['Software']) == ('', '', '')
+
+
+def test_kpi_columns_sit_after_wohnungen():
+    h = export.SALES_HEADER
+    i = h.index('Wohnungen')
+    assert h[i + 1:i + 6] == ['Ablesung', 'Abrechnung', 'Messdienst', 'Vertragsende', 'Software']
+    assert h.index('Muttergesellschaft') == h.index('Eigentümer / Gruppe') - 1
+
+
+def _kpi_row(fx, lead):
+    return dict(zip(SALES_COLS, export.sales_row(export._view(fx.db, lead, TODAY))))

@@ -11,15 +11,19 @@ import json
 import re
 from datetime import date
 
-from .context import _city_key, hq_fact
+from .context import _city_key, entity_relation, hq_fact
 from .core import SEGMENTS, jdump, norm, now, phone_key, rows
 
 # ---------------------------------------------------------------- labels (German, for sales)
 TYPE_LABEL = {'WEG': 'WEG', 'rental': 'Miete', 'own_stock': 'Eigenbestand', 'unbekannt': 'Allgemein'}
-ROLE_POINTS = {'building_manager': 70, 'billing_staff': 60, 'head_of_department': 50,
-               'CEO_owner': 40, 'staff': 15}
-OTHER_STAFF_POINTS = 15
-CARETAKER_POINTS = 15
+# Access = decision power (max 60) + channel (max 40) = max 100. An owner who is also the manager counts as CEO_owner.
+ROLE_POINTS = {'CEO_owner': 60, 'head_of_department': 50, 'building_manager': 45, 'billing_staff': 30,
+               'staff': 10}
+OTHER_STAFF_POINTS = 10
+CARETAKER_POINTS = 10
+DECISION_ROLES = ('CEO_owner', 'head_of_department', 'building_manager', 'billing_staff')
+CHANNEL_DIRECT = 40       # personal phone or published personal e-mail
+CHANNEL_OFFICE = 10       # office line / general e-mail / any phone or e-mail next to the name
 # Caretakers are not property managers (Objektbetreuer/Hausverwalter/Hausbewirtschafter do not match).
 CARETAKER_RE = re.compile(r'hauswart|hausmeister|hausbetreu(?:er|ung)|haustechnik(?:er)?|platzwart|concierge'
                           r'|technische[rn]?\s+hausbetreuung', re.I)
@@ -227,7 +231,9 @@ def analyse(db, lead_id: str, today: date | None = None) -> dict:
     an['units'] = int(company[0]['v']['number']) if company else None
 
     _fit(an)
-    _access(an, _load_contacts(db, lead_id))
+    chans = rows(db, "SELECT * FROM channels WHERE lead_id=? AND kind='email' AND label='direct' "
+                     "AND status='confirmed'", (lead_id,))
+    _access(an, _load_contacts(db, lead_id), chans)
     an['status'] = {k: kpi_status(an, k) for k in range(1, 12)}
     _gaps(an)
     an['dir_member'] = bool(rows(db, "SELECT 1 FROM facts WHERE lead_id=? AND pass='directory' LIMIT 1", (lead_id,)))
@@ -352,7 +358,7 @@ def _closeness(c: dict) -> int:
     if is_caretaker(c):
         return CARETAKER_POINTS
     if c.get('same_as_owner'):
-        return 70
+        return ROLE_POINTS['CEO_owner']
     return ROLE_POINTS.get(c.get('role') or '', OTHER_STAFF_POINTS)
 
 
@@ -361,6 +367,12 @@ def _personal_phone(c: dict, lead: dict) -> bool:
     (mobile, or the page calls it Durchwahl/direkt). Other numbers next to a name are office lines."""
     pk = phone_key(c.get('phone'))
     return bool(pk) and pk != phone_key(lead.get('main_phone')) and c.get('phone_type') in ('mobile', 'direct_dial')
+
+
+def _direct_email(c: dict, channels: list[dict]) -> bool:
+    """A published personal e-mail of this person (channel row 'direct', confirmed). A guessed address never counts."""
+    return any(x.get('kind') == 'email' and x.get('label') == 'direct' and x.get('contact_id') == c['id']
+               and (x.get('status') or 'confirmed') == 'confirmed' for x in channels)
 
 
 def _role_label(c: dict) -> str:
@@ -372,7 +384,8 @@ def _role_label(c: dict) -> str:
     return lab
 
 
-def _access(an: dict, contacts: list[dict]) -> None:
+def _access(an: dict, contacts: list[dict], channels: list[dict] | None = None) -> None:
+    channels = channels or []
     lead = an['lead']
     named = [c for c in contacts if norm(c.get('person'))]
     types = list(an['segments'])
@@ -387,9 +400,11 @@ def _access(an: dict, contacts: list[dict]) -> None:
         close = _closeness(c)
         personal = _personal_phone(c, lead)
         if personal:
-            chan, chan_lab = 30, PHONE_LABEL.get(c.get('phone_type') or '', 'Direktnummer')
+            chan, chan_lab = CHANNEL_DIRECT, PHONE_LABEL.get(c.get('phone_type') or '', 'Direktnummer')
+        elif _direct_email(c, channels):
+            personal, chan, chan_lab = True, CHANNEL_DIRECT, 'E-Mail direkt'
         elif office or phone_key(c.get('phone')) or norm(c.get('email')):
-            chan = 10
+            chan = CHANNEL_OFFICE
             chan_lab = 'Zentrale' if (phone_key(lead.get('main_phone')) or phone_key(c.get('phone'))) else 'E-Mail allgemein'
         else:
             chan, chan_lab = 0, 'kein Kontaktweg'
@@ -401,7 +416,7 @@ def _access(an: dict, contacts: list[dict]) -> None:
                 '_contact': c}
 
     def empty_entry(t):
-        chan = 10 if office else 0
+        chan = CHANNEL_OFFICE if office else 0
         lab = 'Zentrale' if phone_key(lead.get('main_phone')) else 'E-Mail allgemein' if office else 'kein Kontaktweg'
         return {'contact_id': None, 'access': chan, 'closeness': 0, 'channel': chan,
                 'label': f'{TYPE_LABEL[t]}: keine Person, {lab}', 'personal': False,
@@ -427,7 +442,9 @@ def _access(an: dict, contacts: list[dict]) -> None:
     an['best_contact'] = best['_contact']
     an['access'] = best['access']
     an['access_label'] = best['label']
-    an['building_manager_found'] = best['closeness'] == 70
+    bc = best['_contact']
+    an['building_manager_found'] = bool(bc and not is_caretaker(bc)
+                                        and (bc.get('role') == 'building_manager' or bc.get('same_as_owner')))
     an['contacts'] = contacts
 
 
@@ -489,12 +506,18 @@ def context_summary(an: dict) -> dict:
         c = norm(f['v'].get('city'))
         if c and c.casefold() not in {x.casefold() for x in cities}:
             cities.append(c)
-    hq = an.get('hq')
-    hq_key = _city_key(hq['city'] if hq else lead.get('city'))
+    hq, parent = an.get('hq'), None
+    rel = entity_relation(hq.get('entity'), lead.get('name'), lead.get('city'), hq.get('city')) if hq else None
+    if rel == 'parent':
+        # the Impressum names another legal entity (parent/holding): shown as Muttergesellschaft, not as an office
+        parent = {'name': hq['entity'], 'postcode': hq.get('postcode'), 'city': hq.get('city'), 'url': hq.get('url')}
+    elif rel == 'same' and norm(hq.get('city')) and hq['city'].casefold() not in {x.casefold() for x in cities}:
+        cities.append(hq['city'])                  # same company, seat in another city
+    own_key = _city_key(lead.get('city'))
     other, seen = [], set()
     for c in cities:
         k = _city_key(c)
-        if k != hq_key and not k.startswith(hq_key + '-') and not hq_key.startswith(k + '-') and k not in seen:
+        if k != own_key and not k.startswith(own_key + '-') and not own_key.startswith(k + '-') and k not in seen:
             seen.add(k)
             other.append(c)
     own = valid.get(14, [])
@@ -506,7 +529,7 @@ def context_summary(an: dict) -> dict:
         link = json.loads(lead.get('broker_link') or '{}')
     except (TypeError, ValueError):
         pass
-    return {'digital': dig[0] if dig else None, 'digital_all': dig, 'cities': cities, 'hq': hq,
+    return {'digital': dig[0] if dig else None, 'digital_all': dig, 'cities': cities, 'hq': hq if rel == 'same' else None, 'parent': parent,
             'other_cities': other, 'owner': owner,
             'events': events, 'broker': lead.get('broker'), 'broker_relation': lead.get('broker_relation'),
             'broker_link': link}

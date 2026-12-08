@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from pathlib import Path
 
 from .core import ident, jdump, norm, now, rows
@@ -153,6 +154,98 @@ HQ_BRANCH = re.compile(r'niederlassung|filiale|zweigstelle|\boffice\b|büro|stan
 STREET_RX = re.compile(r'([A-ZÄÖÜ][\wäöüß.\- ]{2,40}?\s\d+\s?[a-z]?)\s*[,·|\n]?\s*$')
 
 
+ENTITY_FORM = re.compile(r'(?:GmbH\s*&\s*Co\.?\s*(?:KG|OHG)|GmbH|mbH|\bAG|\bSE|\beG|\be\.\s?K\.|\bKG|\bUG(?:\s*\(haftungsbeschränkt\))?'
+                         r'|\bOHG|\bGbR|\bAöR)(?=[\s,.;:·|]|$)', re.I)
+ENTITY_LEAD = re.compile(r'^(?:impressum|angaben\s+gemäß\s+§\s*5\s*(?:tmg|ddg)|angaben\s+gem\.?\s+§\s*5|anbieter|'
+                         r'verantwortlich|betreiber|firma|sitz|inhaber)\W*', re.I)
+
+
+def entity_name(text: str, before: int | None = None) -> str | None:
+    """Company name with legal form from an Impressum block (the part before the address), trimmed; None if absent."""
+    t = text[:before] if before is not None else text
+    m = ENTITY_FORM.search(t)
+    if not m:
+        return None
+    pre = re.split(r'[·|\n]|\s[–-]\s|:\s', t[:m.end()])[-1]
+    pre = re.split(r'\bc/o\b', pre, flags=re.I)[-1]          # 'Name c/o Firma GmbH' -> the company
+    pre = re.sub(r'\s+', ' ', pre).strip(' ,;·|')
+    for _ in range(3):
+        pre = ENTITY_LEAD.sub('', pre).strip()
+    pre = ' '.join(pre.split(' ')[-7:])
+    return pre if len(pre) >= 4 else None
+
+
+GENERIC_WORDS = {'immobilien', 'immobilie', 'immobilienverwaltung', 'immobilienverwaltungen', 'verwaltung',
+                 'hausverwaltung', 'hausverwaltungen', 'gmbh', 'mbh', 'gesellschaft', 'management', 'property',
+                 'properties', 'real', 'estate', 'deutschland', 'germany', 'holding', 'gruppe', 'group', 'und',
+                 'co', 'kg', 'ag', 'se', 'eg', 'ek', 'ohg', 'gbr', 'ug', 'haftungsbeschrankt', 'inh', 'inhaber',
+                 'der', 'die', 'das', 'von', 'zu', 'the', 'service', 'services', 'wohnungsbau', 'wohnungen',
+                 'wohnen', 'verwalter', 'verwalten', 'unternehmen', 'unternehmensgruppe', 'gmbhco', 'e', 'k',
+                 'hausverwalter', 'bestandsverwaltung', 'objektverwaltung', 'wohnungsverwaltung', 'partner',
+                 'beteiligung', 'beteiligungen', 'verwaltungsgesellschaft', 'konzern', 'sondereigentumsverwaltung',
+                 'weg', 'weg-verwaltung', 'asset', 'facility', 'invest', 'immo', 'international', 'europe'}
+CITY_WORDS = {'hamburg', 'koln', 'koeln', 'dusseldorf', 'duesseldorf', 'essen', 'frankfurt', 'berlin', 'munchen',
+              'muenchen', 'stuttgart', 'bonn', 'dortmund', 'bochum', 'duisburg', 'leipzig', 'dresden', 'hannover',
+              'bremen', 'nurnberg', 'nuernberg', 'wuppertal', 'bielefeld', 'munster', 'muenster', 'mainz',
+              'wiesbaden', 'kiel', 'lubeck', 'luebeck', 'rostock', 'mannheim', 'karlsruhe', 'oberhausen', 'neuss',
+              'krefeld', 'leverkusen', 'aachen', 'gelsenkirchen', 'mulheim', 'bergisch', 'gladbach', 'am', 'main',
+              'rhein', 'ruhr', 'nord', 'sud', 'west', 'ost'}
+HOLDING_WORDS = {'holding', 'gruppe', 'group', 'beteiligung', 'beteiligungen', 'konzern', 'verwaltungsgesellschaft'}
+
+
+def _fold_tokens(text: str) -> list[str]:
+    t = (text or '').lower().replace('ß', 'ss')
+    t = unicodedata.normalize('NFKD', t)
+    t = ''.join(ch for ch in t if not unicodedata.combining(ch))
+    t = re.sub(r'\be\.\s?k\.', 'ek', t)
+    return [x for x in re.split(r'[^a-z0-9]+', t) if x]
+
+
+def same_entity(entity: str | None, lead_name: str | None, lead_city: str | None = None) -> bool:
+    """True when the Impressum entity is the lead's own company, False when it is a parent / holding.
+    Unknown or sole-trader entities (e.K., Inhaber, GbR) count as the same: the seat is the person's own."""
+    if not entity or not norm(lead_name):
+        return True
+    if re.search(r'\be\.\s?K\.|\bGbR\b|\binh\.|\binhaber', entity, re.I):
+        return True
+    skip = GENERIC_WORDS | CITY_WORDS | set(_fold_tokens(lead_city))
+    et_all, lt_all = _fold_tokens(entity), _fold_tokens(lead_name)
+    et = [x for x in et_all if x not in skip and not x.isdigit()]
+    lt = [x for x in lt_all if x not in skip and not x.isdigit()]
+    if not et or not lt:
+        return True
+    lead_holding = any(t.startswith(h) for t in lt_all for h in HOLDING_WORDS)
+    if (set(et_all) & HOLDING_WORDS) and not lead_holding:
+        return False
+
+    def close(a, b):
+        return a == b or (min(len(a), len(b)) >= 4 and (a.startswith(b) or b.startswith(a)))
+    if any(close(a, b) for a in et for b in lt):
+        return True
+    ent_words = [x for x in et_all if x not in {'gmbh', 'mbh', 'ag', 'se', 'kg', 'co', 'eg', 'ug', 'ohg', 'und'}]
+
+    def spells(tok: str, words: list[str], used: int = 0) -> bool:
+        """tok = concatenated 1-4 letter prefixes of consecutive entity words (jll, ha+ra+bau), at least two words."""
+        if not tok:
+            return used >= 2
+        if not words:
+            return False
+        return any(tok.startswith(words[0][:n]) and spells(tok[n:], words[1:], used + 1)
+                   for n in range(1, min(4, len(words[0])) + 1))
+    return any(len(a) >= 2 and spells(a, ent_words) for a in lt)
+
+
+def entity_relation(entity: str | None, lead_name: str | None, lead_city: str | None, entity_city: str | None) -> str:
+    """'same' (own company: its seat may be an office city), 'parent' (shown as Muttergesellschaft) or 'ignore'
+    (another entity in the lead's own city without a holding word: noise, not a parent, not a seat)."""
+    if same_entity(entity, lead_name, lead_city):
+        return 'same'
+    holding = bool(set(_fold_tokens(entity)) & HOLDING_WORDS)
+    a, b = _city_key(entity_city), _city_key(lead_city)
+    same_city = bool(a and b and (a == b or a.startswith(b + '-') or b.startswith(a + '-')))
+    return 'parent' if holding or not same_city else 'ignore'
+
+
 def hq_fact(lead: dict, pages: list[dict]) -> dict | None:
     """Headquarters = legal seat from the Impressum (code only): first postcode + city in a block naming the
     company or a legal form / "Sitz" wording, else the first match outside NOT_OFFICE blocks.
@@ -172,6 +265,9 @@ def hq_fact(lead: dict, pages: list[dict]) -> dict | None:
             if not m:
                 continue
             hit = {'postcode': m.group('plz'), 'city': m.group('city'), 'url': p['url'], 'quote': _snip(t, m, 200)}
+            ent = entity_name(t, m.start())
+            if ent:
+                hit['entity'] = ent
             sm = STREET_RX.search(t[:m.start()])
             if sm:
                 hit['street'] = norm(sm.group(1))

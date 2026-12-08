@@ -50,6 +50,7 @@ def test_hq_company_block_skips_court_agency_and_branch():
     hq = context.hq_fact(LEAD, [imp])
     assert (hq['postcode'], hq['city'], hq['url']) == ('50667', 'Köln', 'https://m.de/impressum')
     assert hq['street'] == 'Ringstr. 1'
+    assert hq['entity'] == 'Muster Hausverwaltung GmbH'
 
 
 def test_hq_sitz_wording_fallback_and_none():
@@ -102,13 +103,70 @@ def test_digital_apps_and_hybrid_meeting():
     assert not context.DIGITAL['tool'].search('Wir sind ein engagiertes Team aus Architekten')
 
 
-def test_other_cities_exclude_hq_and_keep_discovery_city():
+def test_other_cities_exclude_own_discovery_city_and_add_same_company_seat():
     from lead_scraper import score
     f13 = lambda c: {'v': {'city': c}}
-    an = {'lead': {'city': 'Hamburg', 'postcode': '20095'}, 'valid': {13: [f13('Köln'), f13('Köln'), f13('Bonn')]},
-          'hq': {'postcode': '50667', 'city': 'Köln'}}
-    assert score.context_summary(an)['other_cities'] == ['Hamburg', 'Bonn']
+    an = {'lead': {'city': 'Hamburg', 'postcode': '20095', 'name': 'Muster'},
+          'valid': {13: [f13('Köln'), f13('Köln'), f13('Bonn')]},
+          'hq': {'postcode': '45127', 'city': 'Essen', 'entity': 'Muster Immobilien GmbH'}}
+    cx = score.context_summary(an)
+    assert cx['other_cities'] == ['Köln', 'Bonn', 'Essen'] and cx['parent'] is None
     an['hq'] = None
     assert score.context_summary(an)['other_cities'] == ['Köln', 'Bonn']
     an['valid'] = {}
     assert score.context_summary(an)['other_cities'] == []
+
+
+def test_parent_entity_goes_to_parent_not_to_cities():
+    from lead_scraper import score
+    an = {'lead': {'city': 'Hamburg', 'postcode': '20095', 'name': 'MVGM Hamburg'}, 'valid': {},
+          'hq': {'postcode': '60313', 'city': 'Frankfurt am Main', 'url': 'u',
+                 'entity': 'MVGM Holding Deutschland GmbH'}}
+    cx = score.context_summary(an)
+    assert cx['parent']['name'] == 'MVGM Holding Deutschland GmbH' and cx['parent']['city'] == 'Frankfurt am Main'
+    assert cx['other_cities'] == []
+
+
+@pytest.mark.parametrize('entity,lead,same', [
+    ('Covivio Immobilien GmbH', 'Covivio Immobilien', True),
+    ('MVGM Holding Deutschland GmbH', 'MVGM Hamburg', False),
+    ('Emeria Germany GmbH & Co. KG', 'Optima Köln', False),
+    ('DFH Group GmbH', 'Assetando Property Management', False),
+    ('Jones Lang LaSalle SE', 'JLL', True),
+    ('Hamburg-Rahlstedter Baugenossenschaft eG', 'Harabau', True),
+    ('ImmoFee KG', 'ImmoFee', True),
+    ('Max Muster e.K.', 'Muster Hausverwaltung Hamburg', True),
+    ('Hans Meier e.K.', 'Immobilien Schulz', True),
+    (None, 'Anything', True),
+])
+def test_same_entity(entity, lead, same):
+    assert context.same_entity(entity, lead) is same
+
+
+@pytest.mark.parametrize('text,exp', [
+    ('Impressum · RW Group e.K. · Intercasa Hausverwaltung · Münstereifeler Str. 61 · D-50937 Köln', 'RW Group e.K.'),
+    ('Fritz & von Laffert GmbH Münsterstraße 2 40477 Düsseldorf', 'Fritz & von Laffert GmbH'),
+    ('Angaben gemäß § 5 TMG: Muster Immobilien GmbH & Co. KG Weg 1 20095 Hamburg', 'Muster Immobilien GmbH & Co. KG'),
+    ('Stresemannallee 102-104 22529 Hamburg', None),
+])
+def test_entity_name(text, exp):
+    assert context.entity_name(text) == exp
+
+
+
+def test_parent_needs_holding_word_or_other_city():
+    from lead_scraper import score
+    def cx(entity, city, name='Axel Schneider Immobilien'):
+        an = {'lead': {'city': 'Hamburg', 'name': name}, 'valid': {},
+              'hq': {'postcode': '1', 'city': city, 'entity': entity, 'url': 'u'}}
+        return score.context_summary(an)
+    c = cx('Woerle & Heinicke GmbH', 'Hamburg')                         # other firm, same city: ignored
+    assert c['parent'] is None and c['other_cities'] == []
+    assert cx('Woerle & Heinicke GmbH', 'Hamburg-Altona')['parent'] is None
+    assert cx('Woerle Holding GmbH', 'Hamburg')['parent']['name'] == 'Woerle Holding GmbH'
+    assert cx('Woerle & Heinicke GmbH', 'Kiel')['parent']['city'] == 'Kiel'
+
+
+def test_entity_name_drops_care_of_prefix():
+    from lead_scraper.context import entity_name
+    assert entity_name('Gräf c/o Instone Real Estate Group SE, Grugaplatz 2, 45131 Essen') == 'Instone Real Estate Group SE'
