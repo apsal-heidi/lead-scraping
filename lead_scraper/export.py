@@ -24,7 +24,7 @@ SALES_HEADER = [
     'Messdienst', 'Vertragsende', 'Software', 'Ansprechpartner', 'Rolle',
     'Verwaltungsart', 'Zuständigkeit', 'Telefon direkt', 'E-Mail direkt', 'LinkedIn', 'Telefon Zentrale',
     'E-Mail Zentrale', 'E-Mail (geraten)', 'Weitere Kontakte',
-    'Gesprächsnotizen', 'Fragen', 'Muttergesellschaft', 'Eigentümer / Gruppe', 'Ereignisse', 'Verband',
+    'Gesprächsnotizen', 'Fragen', 'Muttergesellschaft / Gruppe', 'Ereignisse', 'Verband',
     'Fit', 'Access', 'Quellen',
     # feedback, filled in by sales
     'Angerufen am', 'Richtige Person erreicht? (ja/nein)', 'Lead wie beschrieben? (ja/nein)',
@@ -233,14 +233,19 @@ def _owner_text(an: dict) -> str:
 
 
 def _parent_text(an: dict) -> str:
-    """Parent company: the other legal entity named in the Impressum, else the group/VC owner from KPI 14."""
+    """One cell for parent and owner: the other legal entity named in the Impressum ("Name, City"), plus the
+    KPI 14 owner ("Gruppe: X (Quelle)") when it names a different company; else the owner alone."""
     cx = an.get('context') or {}
-    if cx.get('parent'):
-        return ', '.join(x for x in (norm(cx['parent'].get('name')), norm(cx['parent'].get('city'))) if x)
+    owner = _owner_text(an)
+    if not cx.get('parent'):
+        return owner
+    name = norm(cx['parent'].get('name'))
+    parent = ', '.join(x for x in (name, norm(cx['parent'].get('city'))) if x)
     f = cx.get('owner')
-    if f and f['v'].get('ownership') in ('group', 'vc_pe_owned'):
-        return norm(f['v'].get('owner'))
-    return ''
+    oname = norm(f['v'].get('owner')) if f else ''
+    fold = lambda x: re.sub(r'[^a-z0-9]', '', x.casefold())
+    same = oname and (fold(oname) in fold(name) or fold(name) in fold(oname))
+    return parent + (f'\n{owner}' if owner and not same else '')
 
 
 def _events_text(an: dict) -> str:
@@ -315,7 +320,7 @@ def sales_row(an: dict) -> list:
         email_guess_text(c.get('email_guess')) if c else '',      # best contact's guessed e-mail, always labelled as a guess
         other_contacts(an),
         '\n'.join(l for l in (s.get('call_notes') or '').splitlines() if not l.lstrip('• ').startswith('Fragen:')),
-        gaps, _parent_text(an), _owner_text(an), _events_text(an), _association_text(an),
+        gaps, _parent_text(an), _events_text(an), _association_text(an),
         s['fit'], s['access'],
         '\n'.join(_source_urls(an)),
     ] + [''] * FEEDBACK_COLS

@@ -10,7 +10,7 @@ SALES_COLS = ['Tier', 'Firma', 'Bezirk/PLZ', 'Weitere Städte', 'Website', 'Segm
               'Messdienst', 'Vertragsende', 'Software', 'Ansprechpartner', 'Rolle',
               'Verwaltungsart', 'Zuständigkeit', 'Telefon direkt', 'E-Mail direkt', 'LinkedIn', 'Telefon Zentrale',
               'E-Mail Zentrale', 'E-Mail (geraten)', 'Weitere Kontakte', 'Gesprächsnotizen', 'Fragen',
-              'Muttergesellschaft', 'Eigentümer / Gruppe', 'Ereignisse', 'Verband', 'Fit', 'Access', 'Quellen', 'Angerufen am', 'Richtige Person erreicht? (ja/nein)',
+              'Muttergesellschaft / Gruppe', 'Ereignisse', 'Verband', 'Fit', 'Access', 'Quellen', 'Angerufen am', 'Richtige Person erreicht? (ja/nein)',
               'Lead wie beschrieben? (ja/nein)', 'Demo gebucht? (ja/nein)',
               'Notizen']
 
@@ -234,11 +234,11 @@ def fx_lead(fx, col):
 
 def test_sales_owner_and_events(fx):
     own = {'v': {'ownership': 'vc_pe_owned', 'owner': 'Cotinga', 'source_type': 'own_site'}, 'url': 'https://x.de'}
-    cell = _cell(_an(fx, owner=own), 'Eigentümer / Gruppe')
+    cell = _cell(_an(fx, owner=own, parent=None), 'Muttergesellschaft / Gruppe')
     assert cell.startswith('VC/PE-Eigentümer: Cotinga (') and 'https://' not in cell
     grp = {'v': {'ownership': 'group', 'owner': 'meravis', 'source_type': 'own_site'}, 'url': 'https://x.de'}
-    assert _cell(_an(fx, owner=grp), 'Eigentümer / Gruppe').startswith('Gruppe: meravis (')
-    assert _cell(_an(fx, owner=None), 'Eigentümer / Gruppe') == ''
+    assert _cell(_an(fx, owner=grp, parent=None), 'Muttergesellschaft / Gruppe').startswith('Gruppe: meravis (')
+    assert _cell(_an(fx, owner=None, parent=None), 'Muttergesellschaft / Gruppe') == ''
     ev = lambda e, d: {'v': {'event': e, 'date': d, 'source_type': 'register', 'publisher': 'handelsregister.de'},
                        'url': 'https://h.de'}
     cell = _cell(_an(fx, events=[ev('merger', '2025-03'), ev('new_managing_director', '2024-08')]), 'Ereignisse')
@@ -289,17 +289,18 @@ def test_other_contacts_ceo_before_caretaker():
 
 
 def test_muttergesellschaft_column(fx):
-    P = 'Muttergesellschaft'
+    P = 'Muttergesellschaft / Gruppe'
     parent = {'name': 'MVGM Holding Deutschland GmbH', 'city': 'Frankfurt am Main', 'postcode': '60313', 'url': 'u'}
-    assert _cell(_an(fx, parent=parent), P) == 'MVGM Holding Deutschland GmbH, Frankfurt am Main'
+    assert _cell(_an(fx, parent=parent, owner=None), P) == 'MVGM Holding Deutschland GmbH, Frankfurt am Main'
     grp = {'v': {'ownership': 'group', 'owner': 'meravis', 'source_type': 'own_site'}, 'url': 'https://x.de'}
-    vc = {'v': {'ownership': 'vc_pe_owned', 'owner': 'Cotinga', 'source_type': 'own_site'}, 'url': 'https://x.de'}
+    same = {'v': {'ownership': 'group', 'owner': 'MVGM Holding', 'source_type': 'own_site'}, 'url': 'https://x.de'}
     ind = {'v': {'ownership': 'independent', 'owner': 'Fam. X', 'source_type': 'own_site'}, 'url': 'https://x.de'}
-    assert _cell(_an(fx, parent=None, owner=grp), P) == 'meravis'
-    assert _cell(_an(fx, parent=None, owner=vc), P) == 'Cotinga'
-    assert _cell(_an(fx, parent=None, owner=ind), P) == ''
+    assert _cell(_an(fx, parent=None, owner=grp), P).startswith('Gruppe: meravis (')
+    assert _cell(_an(fx, parent=parent, owner=same), P) == 'MVGM Holding Deutschland GmbH, Frankfurt am Main'
+    both = _cell(_an(fx, parent=parent, owner=grp), P).split('\n')
+    assert both[0] == 'MVGM Holding Deutschland GmbH, Frankfurt am Main' and both[1].startswith('Gruppe: meravis (')
+    assert _cell(_an(fx, parent=None, owner=ind), P).startswith('Unabhängig: Fam. X')
     assert _cell(_an(fx, parent=None, owner=None), P) == ''
-    assert _cell(_an(fx, parent=parent, owner=grp), 'Eigentümer / Gruppe').startswith('Gruppe: meravis')
 
 
 def test_kpi_columns_mappings(fx):
@@ -378,7 +379,7 @@ def test_kpi_columns_sit_after_wohnungen():
     h = export.SALES_HEADER
     i = h.index('Wohnungen')
     assert h[i + 1:i + 6] == ['Ablesung', 'Abrechnung', 'Messdienst', 'Vertragsende', 'Software']
-    assert h.index('Muttergesellschaft') == h.index('Eigentümer / Gruppe') - 1
+    assert 'Muttergesellschaft / Gruppe' in h and 'Eigentümer / Gruppe' not in h
 
 
 def _kpi_row(fx, lead):
