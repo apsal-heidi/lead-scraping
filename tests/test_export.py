@@ -194,7 +194,7 @@ def test_full_view_context_columns(fx):
     score.score_lead(fx.db, 'L1', TODAY)                    # the score step runs before the export
     leads, contacts, evidence = export.full_rows(fx.db, 'b1', TODAY)
     row = dict(zip(leads[0], leads[1 + [r[leads[0].index('lead_id')] for r in leads[1:]].index('L1')]))
-    assert row['Tier'] == 'C' and row['Forced tier'] == 'vc_pe_owned'   # VC/PE wins over broker
+    assert row['Tier'] == 'D' and row['Forced tier'] == 'broker'        # broker wins over VC/PE
     assert row['Broker relation'] == 'broker_sister_pm: Schmidt HV GmbH | https://s-hv.de | Hamburg | Lead S1'
     assert row['Owner'].startswith('vc_pe_owned: Buena (Quelle: KPMG Law') and 'kpmg-law.de/x' in row['Owner']
     assert row['Digital'] == 'yes: casavi'

@@ -152,11 +152,10 @@ def test_deep_pool_priority_order(tmp_path):
     f = _prio_db(tmp_path)
     out = [l['id'] for l in pipeline.deep_pool(f.db, 'hamburg', order='priority', rerun=True)]
     tiers = [score.analyse(f.db, i)['tier'] for i in out]
-    assert tiers == sorted(tiers)                                    # A.., B.., C.., D..
+    assert tiers == sorted(tiers) and 'D' not in tiers
     assert out[:2] == ['a2', 'a1']                                    # same tier: higher fit first
-    assert out[2] == 'b1' and set(out[3:5]) == {'c1', 'c2'} and set(out[5:]) == {'d1', 'k1'}
-    assert out[3:5] == ['c1', 'c2']                                   # equal fit/access: id order
-    assert [l['id'] for l in pipeline.deep_pool(f.db, 'hamburg', order='priority')] == ['a2', 'b1', 'c1', 'd1', 'k1']
+    assert out == ['a2', 'a1', 'b1', 'c1', 'c2']                      # tier D (d1, k1) is never researched; id order in C
+    assert [l['id'] for l in pipeline.deep_pool(f.db, 'hamburg', order='priority')] == ['a2', 'b1', 'c1']
     assert len(pipeline.deep_pool(f.db, 'hamburg', order='priority', rerun=True, limit=3)) == 3
     # no scores row written by the ordering
     assert f.db.execute('SELECT count(*) FROM scores').fetchone()[0] == 0
@@ -169,7 +168,16 @@ def test_deep_pool_uses_stored_scores_and_estimate(tmp_path):
     f.db.commit()
     assert pipeline.deep_pool(f.db, 'hamburg', order='priority')[0]['id'] == 'd1'
     est = pipeline.estimate_cost(f.db, 'hamburg', 'deep', order='priority', rerun=True)
-    assert est['leads'] == 7 and est['estimate_usd'] == round(7 * core.DEEP_USD, 2)
+    assert est['leads'] == 6 and est['estimate_usd'] == round(6 * core.DEEP_USD, 2)      # k1 is tier D
+
+
+def test_deep_pool_skips_scored_tier_d_without_order(tmp_path):
+    from lead_scraper import pipeline
+    f = _prio_db(tmp_path)
+    f.db.execute("INSERT INTO scores(lead_id, tier, fit, access) VALUES('c1','D',0,0)")
+    f.db.commit()
+    assert [l['id'] for l in pipeline.deep_pool(f.db, 'hamburg')] == ['a2', 'b1', 'd1', 'k1']      # d1/k1 unscored: still in
+    assert [l['id'] for l in pipeline.deep_pool(f.db, 'hamburg', limit=2)] == ['a2', 'b1']
 
 
 def test_step_deep_priority_rerun_runs_in_order(tmp_path, monkeypatch):

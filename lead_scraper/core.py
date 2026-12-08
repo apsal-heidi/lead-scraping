@@ -35,6 +35,7 @@ UA = 'HeidiLeadResearch/0.1 (public company information; contact via heidisystem
 # ---------------------------------------------------------------- KPI enums (PLAN 2.1)
 SEGMENTS = ('WEG', 'rental', 'own_stock')
 ROLES = ('building_manager', 'billing_staff', 'head_of_department', 'CEO_owner', 'staff')
+RELEVANT_ROLES = ROLES[:-1]      # the only contacts that reach the sheet and Access; 'staff' stays in the DB (8 Dec 2026)
 METER_SETUP = ('not_remote_readable', 'retrofit_planned', 'remote_readable')
 CONTRACT_SIGNAL = ('end_date', 'switch_intent', 'tender')
 BILLING = ('in_house', 'external_provider', 'mixed')

@@ -157,7 +157,8 @@ def _load_contacts(db, lead_id: str) -> list[dict]:
     return rows(db, '''SELECT c.*, p.kind AS page_kind, p.page_date AS page_date, p.fetched_at AS fetched_at
                        FROM contacts c LEFT JOIN pages p ON p.id = c.page_id
                        WHERE c.lead_id = ? AND COALESCE(c.status, 'found') = 'found'
-                       ORDER BY c.id''', (lead_id,))
+                         AND c.role IN ('building_manager', 'billing_staff', 'head_of_department', 'CEO_owner')
+                       ORDER BY c.id''', (lead_id,))     # role 'staff' stays in the DB, never on the sheet / in Access
 
 
 # ---------------------------------------------------------------- contract evaluation
@@ -504,7 +505,7 @@ def forced_c(an: dict) -> str | None:
 
 def tier_d_reason(an: dict) -> str | None:
     """Tier D (8 Dec 2026): brokers (any relation), and leads that are not property managers (do not look
-    like one and no segment found). A VC/PE-owned lead stays C."""
+    like one and no segment found). A VC/PE-owned lead stays C unless it is also a broker (broker wins)."""
     if an['lead'].get('broker'):
         return 'broker'
     if not an['segments'] and not likely_manager(an['lead'], an.get('dir_member', False)):
@@ -514,7 +515,8 @@ def tier_d_reason(an: dict) -> str | None:
 
 def _tier(an: dict) -> None:
     seg = bool(an['segments'])
-    an['forced_c'] = forced_c(an)
+    broker = bool(an['lead'].get('broker'))
+    an['forced_c'] = None if broker else forced_c(an)          # a broker that is also VC/PE-owned stays tier D
     an['tier_d'] = None if an['forced_c'] else tier_d_reason(an)
     if an['forced_c']:
         an['tier'] = 'C'

@@ -22,8 +22,9 @@ def _page(db, kind, blocks, url=None, pid=None):
     db.commit()
 
 
-def _contact(db, cid, person):
-    db.execute("INSERT INTO contacts(id,lead_id,person,status) VALUES(?,?,?,'found')", (cid, 'L', person))
+def _contact(db, cid, person, role='building_manager', role_text='Objektbetreuer'):
+    db.execute("INSERT INTO contacts(id,lead_id,person,role,role_text,status) VALUES(?,?,?,?,?,'found')",
+               (cid, 'L', person, role, role_text))
     db.commit()
 
 
@@ -250,21 +251,61 @@ def test_phone_glued_to_email_is_stripped(tmp_path):
     assert em[('email', 'office@terhuerne-properties.com')]['label'] == 'office'
 
 
-def test_direct_email_without_contact_creates_staff_contact_idempotent(tmp_path):
+def test_direct_email_without_contact_creates_contact_with_mapped_role_idempotent(tmp_path):
     db = _db(tmp_path, website='https://paeschke.de')
     _page(db, 'team', ['Frank Schauf – Projektleitung · frank.schauf@paeschke.de',
-                       'Milan-Kristoffer · Otte · Head of Asset Management · MiOtte@paeschke.de'],
+                       'Milan-Kristoffer · Otte · Head of Asset Management · MiOtte@paeschke.de',
+                       'Silke Böckelmann – Empfang · silke.boeckelmann@paeschke.de',
+                       'Anna Berger · anna.berger@paeschke.de'],
           url='https://paeschke.de/team/')
     channels.scan_lead(db, 'L', 'deep_rule', confirm=True)
-    channels.scan_lead(db, 'L', 'deep_rule')
+    channels.scan_lead(db, 'L', 'deep_rule', confirm=True)
     cs = {r['person']: r for r in core.rows(db, 'select * from contacts')}
-    assert len(cs) == 2
+    assert set(cs) == {'Frank Schauf', 'Milan-Kristoffer Otte', 'Silke Böckelmann'}      # no designation: no contact
     f = cs['Frank Schauf']
-    assert f['id'].startswith('channels:') and f['role'] == 'staff' and f['role_text'] == 'Projektleitung'
+    assert f['id'].startswith('channels:') and f['role'] == 'head_of_department' and f['role_text'] == 'Projektleitung'
     assert f['email'] == 'frank.schauf@paeschke.de' and f['status'] == 'found' and f['url'] == 'https://paeschke.de/team/'
-    assert cs['Milan-Kristoffer Otte']['role_text'] == 'Head of Asset Management'
-    ch = _ch(db, 'email')[('email', 'frank.schauf@paeschke.de')]
-    assert ch['contact_id'] == f['id'] and ch['label'] == 'direct'
+    assert cs['Milan-Kristoffer Otte']['role'] == 'head_of_department'
+    assert cs['Silke Böckelmann']['role'] == 'staff' and cs['Silke Böckelmann']['email'] is None
+    st = {v: r['status'] for (_, v), r in _ch(db, 'email').items()}
+    assert st['frank.schauf@paeschke.de'] == 'confirmed' and st['silke.boeckelmann@paeschke.de'] == 'pending'
+    assert st['anna.berger@paeschke.de'] == 'pending'
+
+
+def test_role_from_title_table():
+    r = channels.role_from_title
+    assert r('Geschäftsführerin') == 'CEO_owner' and r('Prokurist') == 'CEO_owner'
+    assert r('Objektbetreuer WEG') == 'building_manager' and r('Property Manager') == 'building_manager'
+    assert r('Betriebskostenabrechnung') == 'billing_staff' and r('Buchhaltung') == 'billing_staff'
+    assert r('Bereichsleiter Technik') == 'head_of_department' and r('Head of Letting') == 'head_of_department'
+    for t in ('Empfang', 'Auszubildende', 'Marketing', 'Vertrieb', 'Finanzierungsberatung', 'Assistenz der Bauleitung',
+              'Sekretariat', 'Werkstudent', 'Vertriebsleitung'):
+        assert r(t) == 'staff', t
+
+
+def test_direct_channel_needs_contact_with_designation_and_relevant_role(tmp_path):
+    db = _db(tmp_path)
+    _contact(db, 'c1', 'Anna Becker', role='building_manager', role_text=None)           # no designation
+    _contact(db, 'c2', 'Karl Meier', role='staff', role_text='Empfang')                  # not relevant
+    _contact(db, 'c3', 'Eva Lang', role='head_of_department', role_text='Leiterin Verwaltung')
+    _page(db, 'team', ['Anna Becker, Tel. 0221 1000001', 'Karl Meier, Tel. 0221 1000002', 'Eva Lang, Tel. 0221 1000003'])
+    channels.scan_lead(db, 'L', 'deep_rule', confirm=True)
+    st = {v: r['status'] for (_, v), r in _ch(db, 'phone').items()}
+    assert st == {'0221 1000001': 'pending', '0221 1000002': 'pending', '0221 1000003': 'confirmed'}
+    assert db.execute("select phone from contacts where id='c1'").fetchone()[0] is None
+    assert db.execute("select phone from contacts where id='c3'").fetchone()[0] == '0221 1000003'
+    assert 'Anna Becker' not in channels.gap_hint(db, 'L') and '0221 1000001' in channels.gap_hint(db, 'L')
+
+
+def test_staff_contacts_off_the_sheet(tmp_path):
+    from lead_scraper import export
+    db = _db(tmp_path)
+    db.execute("UPDATE leads SET research_status='qualify_done'")
+    _contact(db, 'c1', 'Karl Meier', role='staff', role_text='Empfang')
+    _contact(db, 'c2', 'Eva Lang', role='head_of_department', role_text='Leiterin Verwaltung')
+    f, c, _ = export.full_rows(db, 'k')
+    assert [r[2] for r in c[1:]] == ['Eva Lang']
+    assert 'Karl Meier' not in repr(export.sales_rows(db, 'k'))
 
 
 def test_created_contact_does_not_break_export(tmp_path):

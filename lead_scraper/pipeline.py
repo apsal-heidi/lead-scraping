@@ -579,12 +579,14 @@ def _deep_guarded(lead, guard):
 
 def deep_pool(db, batch, limit=None, order=None, rerun=False, skip=None):
     """Leads for the deep pass. Default: qualify_done in id order. order='priority' (8 Dec 2026): current
-    tier A, B, C, D; within a tier Fit desc, Access desc, id. rerun adds deep_done leads (full rerun).
+    tier A, B, C (tier D is never researched); within a tier Fit desc, Access desc, id. rerun adds deep_done leads (full rerun).
     A lead without a scores row is analysed in memory (nothing written) and ranked by that result."""
     if order not in (None, 'priority'):
         raise ValueError(f'unknown deep order {order!r}')
-    if order is None and not rerun:
-        return _leads(db, batch, status='qualify_done', limit=limit, skip=skip)
+    stored_tier = {r['lead_id']: r['tier'] for r in core.rows(db, 'SELECT lead_id, tier FROM scores')}
+    if order is None and not rerun:          # tier D needs no Deep research (8 Dec 2026): skipped when scored D
+        pool = [l for l in _leads(db, batch, status='qualify_done', skip=skip) if stored_tier.get(l['id']) != 'D']
+        return pool[:int(limit)] if limit else pool
     pool = _leads(db, batch, status='qualify_done', skip=skip)
     if rerun:
         pool += _leads(db, batch, status='deep_done', skip=skip)
@@ -599,7 +601,9 @@ def deep_pool(db, batch, limit=None, order=None, rerun=False, skip=None):
                 sc = {'tier': sc['tier'], 'fit': sc['fit'], 'access': sc['access']}
             return (score.TIER_ORDER.get(sc['tier'], 9), -(sc['fit'] or 0), -(sc['access'] or 0), l['id'])
         pool.sort(key=key)
+        pool = [l for l in pool if key(l)[0] != score.TIER_ORDER['D']]      # tier D: no Deep research
     else:
+        pool = [l for l in pool if stored_tier.get(l['id']) != 'D']
         pool.sort(key=lambda l: l['id'])
     return pool[:int(limit)] if limit else pool
 

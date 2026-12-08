@@ -351,7 +351,7 @@ KPI_HINTS = {   # every researched KPI (9 = Google reviews has its own step); PL
     12: 'digital tools and processes it uses (owner/tenant portal or app such as casavi or facilioo, '
         'online owners\' meetings, digital invoices), e.g. a software vendor\'s customer story',
     16: 'a sister or partner company that does the property management (Hausverwaltung) for this broker',
-    17: 'whose contact channel an unclear phone number or e-mail address is (person or main line)',   # text replaced by channel_hint
+    17: 'the person (name and job title) behind an unexplained phone number or e-mail address',   # text replaced by channel_hint
 }
 CHANNEL_KPI = 17     # pseudo-KPI: unclear phone/e-mail values of the lead; may trigger round 1 on its own
 EXTRA_KPIS = (12, 13, 14, 15, 16)      # context extras: asked after the priority KPIs, never a trigger

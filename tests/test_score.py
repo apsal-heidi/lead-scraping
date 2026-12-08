@@ -362,13 +362,28 @@ def test_access_main_line_is_not_personal(fx):
     assert an['access'] == 80 and an['access_label'] == 'WEG: Objektbetreuer, Zentrale'
 
 
-@pytest.mark.parametrize('role,pts', [('billing_staff', 60), ('head_of_department', 50), ('CEO_owner', 40),
-                                      ('staff', 15), (None, 15)])
+@pytest.mark.parametrize('role,pts', [('billing_staff', 60), ('head_of_department', 50), ('CEO_owner', 40)])
 def test_access_closeness_roles(fx, role, pts):
     fx.seg()
     fx.contact('Max Muster', role, phone='0171 5555555', phone_type='mobile')
     an = fx.an()
     assert an['access'] == pts + 30 and not an['building_manager_found']
+
+
+@pytest.mark.parametrize('role', ['staff', None])
+def test_staff_contacts_never_count_for_access_or_best_contact(fx, role):
+    fx.seg()
+    fx.contact('Max Muster', role, phone='0171 5555555', phone_type='mobile')
+    an = fx.an()
+    assert an['best_contact'] is None and an['access'] <= 10 and an['contacts'] == []
+
+
+def test_broker_that_is_vc_owned_is_tier_d(fx):
+    fx.seg()
+    fx.fact(14, {'ownership': 'vc_pe_owned', 'owner': 'Buena', 'source_type': 'news'})
+    fx.db.execute("UPDATE leads SET broker='name' WHERE id=?", ('L1',))
+    an = fx.an()
+    assert an['tier'] == 'D' and an['tier_d'] == 'broker' and an['forced_c'] is None
 
 
 def test_access_owner_same_as_manager(fx):

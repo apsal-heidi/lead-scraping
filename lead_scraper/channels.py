@@ -476,6 +476,26 @@ NOT_A_PERSON = re.compile(r'grundbesitz|kontakt|personal|bestand|vermiet|verwalt
 _SEP = r'[\s·|–—,;:•/]+'
 
 
+ROLE_TABLE = (      # first match wins; designations that are not decision-relevant fall through to staff
+    ('staff', r'assistenz|assistent|sekretariat|empfang|auszubild|azubi|werkstudent|praktikant|marketing|vertrieb|'
+              r'finanzierung|recruiting|personal|social media|presse|kommunikation|rezeption|sachbearbeit'),
+    ('CEO_owner', r'gesch(?:ae|a)ftsf(?:ue|u)hr|inhaber|vorstand|prokurist|managing director|\bceo\b|co-ceo|chief|gesellschafter'),
+    ('head_of_department', r'leiter|leiterin|leitung|head of|bereichsleit|abteilungsleit|prokura|\blead\b|director'),
+    ('building_manager', r'objektbetreu|objektverwalt|weg-?verwalt|mietverwalt|hausverwalt|property manag|verwalter|'
+                         r'bestandsbetreu|objektmanag|facility manag|hausmeister'),
+    ('billing_staff', r'nebenkosten|betriebskosten|heizkosten|buchhalt|abrechnung|accounting|controlling|rechnungswesen'),
+)
+
+
+def role_from_title(title: str | None) -> str:
+    """Role of a printed designation; 'staff' (not shown on the sheet) when it is none of the relevant ones."""
+    t = fold(title or '')
+    for role, rx in ROLE_TABLE:
+        if re.search(rx, t, re.I):
+            return role
+    return 'staff'
+
+
 def role_after_name(text: str, first: str, last: str) -> str | None:
     """Title printed right after the name ('Frank Schauf – Projektleitung · ...'), else None."""
     t = EMAIL_RX.sub(' ', text)
@@ -492,8 +512,8 @@ def role_after_name(text: str, first: str, last: str) -> str | None:
 
 
 def _ensure_contacts(db, lead_id: str, rows_: list[dict]) -> None:
-    """A direct/mobile channel with a person's name but no contacts row gets one (role 'staff'), or is linked
-    to the row with the same normalised name. Idempotent: the id is a hash of lead and name."""
+    """A direct/mobile channel with a person's name AND printed designation but no contacts row gets one (role
+    mapped from the designation, 'staff' when not relevant), or is linked to the row with the same normalised name. Idempotent: the id is a hash of lead and name."""
     for r in rows_:
         if r['label'] not in ('direct', 'mobile') or r['contact_id'] or not r.get('person'):
             continue
@@ -507,16 +527,21 @@ def _ensure_contacts(db, lead_id: str, rows_: list[dict]) -> None:
         if key in known:
             r['contact_id'] = known[key]
             continue
-        cid = 'channels:' + core.digest(f'{lead_id}|{key}')[:16]
         o = r['o']
+        title = role_after_name(o['text'], first, last)
+        if not title:
+            continue                                # a name without a designation is not useful: no contact
+        role = role_from_title(title)
+        cid = 'channels:' + core.digest(f'{lead_id}|{key}')[:16]
         phone = r['kind'] == 'phone'
+        keep = role in core.RELEVANT_ROLES          # staff rows exist but carry no channel and stay off the sheet
         with core.write_lock:
             db.execute("INSERT OR IGNORE INTO contacts(id,lead_id,person,role,role_text,phone,phone_type,email,page_id,"
                        "url,block_id,quote,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'found',?)",
-                       (cid, lead_id, f'{first} {last}', 'staff', role_after_name(o['text'], first, last),
-                        r['value'] if phone else None,
-                        ('mobile' if r['label'] == 'mobile' else 'direct_dial') if phone else None,
-                        None if phone else r['value'], o['page_id'], o['url'], o['block_id'], o['quote'], core.now()))
+                       (cid, lead_id, f'{first} {last}', role, title,
+                        r['value'] if phone and keep else None,
+                        ('mobile' if r['label'] == 'mobile' else 'direct_dial') if phone and keep else None,
+                        None if phone or not keep else r['value'], o['page_id'], o['url'], o['block_id'], o['quote'], core.now()))
             db.commit()
         r['contact_id'] = cid
 
@@ -526,7 +551,7 @@ def _store(db, lead_id: str, rows_: list[dict], source: str, confirm: bool = Fal
     for r in rows_:
         cid = core.ident(lead_id, r['kind'], r['key'])
         old = core.rows(db, 'SELECT source, status FROM channels WHERE id=?', (cid,))
-        ok = r['label'] in ('office', 'direct', 'mobile')
+        ok = r.get('ok', r['label'] in ('office', 'direct', 'mobile'))
         status = 'confirmed' if ok and (confirm or (old and old[0]['status'] == 'confirmed')) else 'pending'
         o = r['o']
         vals = (r['value'], r['label'], r['contact_id'], o['page_id'], o['url'], o['block_id'], o['quote'],
@@ -579,6 +604,14 @@ def apply_fills(db, lead_id: str) -> dict:
     return done
 
 
+def _owner_ok(db, contact_id: str | None) -> bool:
+    if not contact_id:
+        return False
+    c = core.rows(db, 'SELECT person, role, role_text FROM contacts WHERE id=?', (contact_id,))
+    return bool(c and (c[0]['person'] or '').strip() and (c[0]['role_text'] or '').strip()
+                and c[0]['role'] in core.RELEVANT_ROLES)
+
+
 def scan_lead(db, lead_id: str, source: str = 'rule', confirm: bool = False) -> dict:
     """Pattern-match all stored pages of the lead into `channels` (status pending). Only with confirm=True (the
     final Deep rescan) do office/direct/mobile channels become confirmed, missing staff contacts get created and the
@@ -590,6 +623,8 @@ def scan_lead(db, lead_id: str, source: str = 'rule', confirm: bool = False) -> 
     rows_ = classify_scan(db, lead[0])
     if confirm:
         _ensure_contacts(db, lead_id, rows_)
+        for r in rows_:                 # office stands alone; direct/mobile need a contact with name, designation, relevant role
+            r['ok'] = r['label'] == 'office' or (r['label'] in ('direct', 'mobile') and _owner_ok(db, r['contact_id']))
     with core.write_lock:
         _store(db, lead_id, rows_, source, confirm)
         db.commit()
@@ -603,17 +638,18 @@ def scan_lead(db, lead_id: str, source: str = 'rule', confirm: bool = False) -> 
 
 # --- Deep pass: what stays unclear becomes a gap of the web-search step
 def gap_hint(db, lead_id: str, limit: int = 5) -> str:
-    """Search hint for the values whose owner is not established ('' when none): unclear ones and pending
-    direct/mobile ones not yet linked to a contact from the extraction."""
-    todo = core.rows(db, "SELECT kind, value FROM channels WHERE lead_id=? AND status='pending' AND (label='unclear' "
-                         "OR (label IN ('direct','mobile') AND (contact_id IS NULL OR contact_id LIKE 'channels:%'))) "
-                         "ORDER BY id LIMIT ?", (lead_id, limit))
+    """Search hint for values whose person and designation are not known yet ('' when none): unclear ones, and
+    pending direct/mobile ones whose contact is missing or has no printed designation (role_text)."""
+    todo = core.rows(db, "SELECT c.kind, c.value FROM channels c LEFT JOIN contacts k ON k.id=c.contact_id "
+                         "WHERE c.lead_id=? AND c.status='pending' AND (c.label='unclear' OR (c.label IN ('direct','mobile') "
+                         "AND (k.id IS NULL OR COALESCE(k.role_text, '')=''))) ORDER BY c.id LIMIT ?", (lead_id, limit))
     if not todo:
         return ''
     vals = '; '.join(f'{"phone" if c["kind"] == "phone" else "e-mail"} "{c["value"]}"' for c in todo)
-    return (f'whose contact channel this is: {vals}. Search each exact value in quotes together with the company '
-            'name, and look at team / Ansprechpartner / Kontakt / Impressum pages and staff lists that name '
-            'the person or say it is the main line')
+    return (f'which person (full name AND job title / Funktion) is behind: {vals}. Search each exact value in quotes '
+            'together with the company name and look for team, Ansprechpartner, Kontakt and Impressum pages and staff '
+            'lists that give the person\'s name next to the title (not LinkedIn); a page that says it is the main '
+            'line also settles it')
 
 
 # --- batch run for the CLI
