@@ -7,7 +7,7 @@ from lead_scraper import export, score
 from test_score import TODAY, Fx
 
 SALES_COLS = ['Tier', 'Firma', 'Bezirk/PLZ', 'Website', 'Segment', 'Wohnungen', 'Ansprechpartner', 'Rolle',
-              'Zuständigkeit', 'Telefon direkt', 'Telefon Zentrale', 'E-Mail Zentrale', 'Weitere Kontakte', 'Gesprächsnotizen', 'Fragen', 'Unklare Kontaktwege',
+              'Zuständigkeit', 'Telefon direkt', 'Telefon Zentrale', 'E-Mail Zentrale', 'Weitere Kontakte', 'Gesprächsnotizen', 'Fragen',
               'Fit', 'Access', 'Quellen', 'Angerufen am', 'Richtige Person erreicht? (ja/nein)',
               'Lead wie beschrieben? (ja/nein)', 'Demo gebucht? (ja/nein)',
               'Notizen']
@@ -68,7 +68,7 @@ def test_sales_row_content(fx):
     assert row['Fit'] == 35 + 15 + 10 + 5 and row['Access'] == 100
     srcs = row['Quellen'].split('\n')
     assert len(srcs) == 3 and srcs[0] == 'https://a.de/aushang' and 'https://a.de/x' not in srcs
-    assert all(row[c] == '' for c in SALES_COLS[19:])
+    assert all(row[c] == '' for c in SALES_COLS[18:])
 
 
 def test_sales_unknown_size_and_no_contact(fx):

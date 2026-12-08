@@ -37,7 +37,7 @@ def test_delseit_impressum_phone_is_office_fax_same_number_still_phone(tmp_path)
     _page(db, 'impressum', ['Hausverwaltungen Dr. Wolfgang Delseit Emmastr. 3 50937 Köln',
                             'Telefon: (0221-4758013) · Telefax: (0221-4758013) · E-Mail:'])
     _contact(db, 'c1', 'Dr. Wolfgang Delseit')
-    r = channels.scan_lead(db, 'L')
+    r = channels.scan_lead(db, 'L', 'deep_rule', confirm=True)
     ph = _ch(db, 'phone')
     assert list(ph) == [('phone', '0221-4758013')] and ph[('phone', '0221-4758013')]['label'] == 'office'
     assert r['main_phone'] is True
@@ -47,7 +47,7 @@ def test_delseit_impressum_phone_is_office_fax_same_number_still_phone(tmp_path)
 def test_fax_only_number_is_skipped(tmp_path):
     db = _db(tmp_path)
     _page(db, 'impressum', ['Telefon: 0221 4758013', 'Fax: 0221 4758099'])
-    channels.scan_lead(db, 'L')
+    channels.scan_lead(db, 'L', 'deep_rule', confirm=True)
     assert [v for _, v in _ch(db, 'phone')] == ['0221 4758013']
 
 
@@ -56,7 +56,7 @@ def test_obfuscated_and_generic_email_office_third_party_skipped(tmp_path):
     _page(db, 'kontakt', ['Hausverwaltungen Dr. Wolfgang Delseit 50937 Köln',
                           'E-Mail: info (at) delseit (dot) de', 'Mail: verwaltung[at]delseit.de',
                           'Aufsicht: poststelle@bfdi.bund.de', 'Webdesign: hallo@agentur.de'])
-    channels.scan_lead(db, 'L')
+    channels.scan_lead(db, 'L', 'deep_rule', confirm=True)
     em = _ch(db, 'email')
     assert set(v for _, v in em) == {'info@delseit.de', 'verwaltung@delseit.de'}
     assert all(r['label'] == 'office' for r in em.values())
@@ -68,7 +68,7 @@ def test_person_email_direct_linked_and_fills_contact(tmp_path):
     _contact(db, 'c1', 'Dr. Wolfgang Delseit')
     _contact(db, 'c2', 'Yannick Steffen Delseit')
     _page(db, 'team', ['Team', 'w.delseit@delseit.de', 'delseit@delseit.de', 'xyz.abc@delseit.de'])
-    channels.scan_lead(db, 'L')
+    channels.scan_lead(db, 'L', 'deep_rule', confirm=True)
     em = _ch(db, 'email')
     assert em[('email', 'w.delseit@delseit.de')]['label'] == 'direct'
     assert em[('email', 'w.delseit@delseit.de')]['contact_id'] == 'c1'
@@ -82,7 +82,7 @@ def test_person_phone_direct_and_extension_direct(tmp_path):
     _contact(db, 'c1', 'Anna Becker')
     _page(db, 'ansprechpartner', ['Ansprechpartner: Frau Anna Becker, Tel. 0221 9988776',
                                   'Telefon: 0221 4758013-23'])
-    channels.scan_lead(db, 'L')
+    channels.scan_lead(db, 'L', 'deep_rule', confirm=True)
     ph = _ch(db, 'phone')
     a = ph[('phone', '0221 9988776')]
     assert a['label'] == 'direct' and a['contact_id'] == 'c1'
@@ -98,15 +98,15 @@ def test_same_number_next_to_two_people_is_office(tmp_path):
     _contact(db, 'c1', 'Anna Becker')
     _contact(db, 'c2', 'Karl Meier')
     _page(db, 'team', ['Anna Becker, Tel. 0221 5551234', 'Karl Meier, Tel. 0221 5551234'])
-    channels.scan_lead(db, 'L')
+    channels.scan_lead(db, 'L', 'deep_rule', confirm=True)
     assert _ch(db, 'phone')[('phone', '0221 5551234')]['label'] == 'office'
 
 
 def test_mobile_linked_or_unclear(tmp_path):
     db = _db(tmp_path)
     _contact(db, 'c1', 'Anna Becker')
-    _page(db, 'team', ['Anna Becker, Mobil: 0171 1234567', 'Notfall', 'Notfall Mobil: 0172 7654321'])
-    channels.scan_lead(db, 'L')
+    _page(db, 'team', ['Anna Becker, Mobil: 0171 1234567', 'Wichtig', 'Wichtig Mobil: 0172 7654321'])
+    channels.scan_lead(db, 'L', 'deep_rule', confirm=True)
     ph = _ch(db, 'phone')
     assert ph[('phone', '0171 1234567')]['label'] == 'mobile' and ph[('phone', '0171 1234567')]['contact_id'] == 'c1'
     assert ph[('phone', '0172 7654321')]['label'] == 'unclear'
@@ -116,7 +116,7 @@ def test_mobile_linked_or_unclear(tmp_path):
 def test_idempotent_rerun(tmp_path):
     db = _db(tmp_path)
     _page(db, 'impressum', ['Telefon: 0221 4758013', 'E-Mail: info@delseit.de'])
-    channels.scan_lead(db, 'L')
+    channels.scan_lead(db, 'L', 'deep_rule', confirm=True)
     channels.scan_lead(db, 'L', 'deep_rule')
     assert db.execute('select count(*) from channels').fetchone()[0] == 2
     assert {r['source'] for r in core.rows(db, 'select source from channels')} == {'deep_rule'}
@@ -125,7 +125,7 @@ def test_idempotent_rerun(tmp_path):
 def test_third_party_page_ignored(tmp_path):
     db = _db(tmp_path)
     _page(db, 'search', ['Telefon: 0221 1112223'], url='https://branchenbuch.de/delseit')
-    channels.scan_lead(db, 'L')
+    channels.scan_lead(db, 'L', 'deep_rule', confirm=True)
     assert db.execute('select count(*) from channels').fetchone()[0] == 0
 
 
@@ -133,7 +133,7 @@ def _unclear_setup(tmp_path):
     db = _db(tmp_path)
     _contact(db, 'c1', 'Anna Becker')
     _page(db, 'team', ['Team', 'Zuständig für Mieter', 'Mobil: 0171 1234567'])
-    channels.scan_lead(db, 'L')
+    channels.scan_lead(db, 'L', 'deep_rule', confirm=True)
     assert _ch(db, 'phone')[('phone', '0171 1234567')]['label'] == 'unclear'   # no person in the block
     return db
 
@@ -198,7 +198,7 @@ def test_broker_lead_gets_office_phone_from_impressum(tmp_path):
     db = _db(tmp_path)
     db.execute("UPDATE leads SET broker='name', broker_relation='broker_only' WHERE id='L'")
     _page(db, 'impressum', ['Telefon: 0221 4758013', 'E-Mail: info@delseit.de'])
-    r = channels.scan_lead(db, 'L')
+    r = channels.scan_lead(db, 'L', 'deep_rule', confirm=True)
     assert r['main_phone'] and r['general_email']
     assert db.execute('select main_phone, general_email from leads').fetchone()[:] == ('0221 4758013', 'info@delseit.de')
 
@@ -209,7 +209,7 @@ def test_email_with_name_in_same_block_is_direct_even_without_contact(tmp_path):
                        'Silke Böckelmann – Empfang · silke.boeckelmann@paeschke.de',
                        'Milan-Kristoffer · Otte · Head of Asset Management · MiOtte@paeschke.de',
                        'Anna Berger · xyz.abc@paeschke.de'], url='https://paeschke.de/team/')
-    channels.scan_lead(db, 'L')
+    channels.scan_lead(db, 'L', 'deep_rule', confirm=True)
     em = _ch(db, 'email')
     for v, who in (('frank.schauf@paeschke.de', 'Frank Schauf'), ('silke.boeckelmann@paeschke.de', 'Silke Böckelmann'),
                    ('miotte@paeschke.de', 'Milan-Kristoffer Otte')):
@@ -223,7 +223,7 @@ def test_name_in_block_links_existing_contact(tmp_path):
     db = _db(tmp_path, website='https://paeschke.de')
     _contact(db, 'c9', 'Frank Schauf')
     _page(db, 'team', ['Frank Schauf – Projektleitung · fschauf@paeschke.de'], url='https://paeschke.de/team/')
-    channels.scan_lead(db, 'L')
+    channels.scan_lead(db, 'L', 'deep_rule', confirm=True)
     assert _ch(db, 'email')[('email', 'fschauf@paeschke.de')]['contact_id'] == 'c9'
 
 
@@ -232,7 +232,7 @@ def test_role_and_branch_locals_are_office(tmp_path):
     _page(db, 'kontakt', ['Hausverwaltungen Dr. Wolfgang Delseit 50937 Köln', 'datenschutz@paeschke.de',
                           'rhein-main@paeschke.de', 'koeln@paeschke.de', 'niederlassung-nord@paeschke.de',
                           'service@paeschke.de', 'ab@paeschke.de'], url='https://paeschke.de/kontakt/')
-    channels.scan_lead(db, 'L')
+    channels.scan_lead(db, 'L', 'deep_rule', confirm=True)
     em = {v: r['label'] for (_, v), r in _ch(db, 'email').items()}
     assert em['ab@paeschke.de'] == 'unclear'
     assert {v: l for v, l in em.items() if v != 'ab@paeschke.de'} == {
@@ -244,7 +244,7 @@ def test_phone_glued_to_email_is_stripped(tmp_path):
     db = _db(tmp_path, website='https://terhuerne-properties.com')
     _page(db, 'impressum', ['Terhürne Properties 50937 Köln · +49 211 91309730office@terhuerne-properties.com'],
           url='https://terhuerne-properties.com/impressum/')
-    channels.scan_lead(db, 'L')
+    channels.scan_lead(db, 'L', 'deep_rule', confirm=True)
     em = _ch(db, 'email')
     assert list(em) == [('email', 'office@terhuerne-properties.com')]
     assert em[('email', 'office@terhuerne-properties.com')]['label'] == 'office'
@@ -255,7 +255,7 @@ def test_direct_email_without_contact_creates_staff_contact_idempotent(tmp_path)
     _page(db, 'team', ['Frank Schauf – Projektleitung · frank.schauf@paeschke.de',
                        'Milan-Kristoffer · Otte · Head of Asset Management · MiOtte@paeschke.de'],
           url='https://paeschke.de/team/')
-    channels.scan_lead(db, 'L')
+    channels.scan_lead(db, 'L', 'deep_rule', confirm=True)
     channels.scan_lead(db, 'L', 'deep_rule')
     cs = {r['person']: r for r in core.rows(db, 'select * from contacts')}
     assert len(cs) == 2
@@ -272,7 +272,99 @@ def test_created_contact_does_not_break_export(tmp_path):
     db = _db(tmp_path, website='https://paeschke.de')
     db.execute("UPDATE leads SET research_status='qualify_done'")
     _page(db, 'team', ['Frank Schauf – Projektleitung · frank.schauf@paeschke.de'], url='https://paeschke.de/team/')
-    channels.scan_lead(db, 'L')
+    channels.scan_lead(db, 'L', 'deep_rule', confirm=True)
     sales = export.sales_rows(db, 'k')
     leads, contacts, _ = export.full_rows(db, 'k')
     assert any(r[2] == 'Frank Schauf' and r[-1].startswith('frank.schauf@') for r in contacts[1:])
+
+
+def test_notfallnummern_page_numbers_are_third_party(tmp_path):
+    db = _db(tmp_path, main_phone='+492212977279', website='https://cp-immo.de', name='CP Immobilienverwaltung')
+    _page(db, 'kontakt', ['CP Immobilienverwaltung 50937 Köln', 'Fon: 0221.2977.279 · Fax: 0221.2977.281'],
+          url='https://cp-immo.de/kontakt')
+    _page(db, 'tenant', ['Notfallnummern', 'Gerhard Zager GmbH, Leverkusen · Tel: 0214- 62755', 'Tel.: 0221- 555 122',
+                         'Tel: 0221 9777675 · www.zierden.info', 'Mobil: 0163- 640 21 49',
+                         'Unsere Zentrale: 0221 2977 280'], url='https://cp-immo.de/notfallnummern')
+    channels.scan_lead(db, 'L', 'deep_rule', confirm=True)
+    ph = {r['key'] if 'key' in r else v: r['label'] for (_, v), r in _ch(db, 'phone').items()}
+    assert ph['0214- 62755'] == 'third_party' and ph['0221- 555 122'] == 'third_party'
+    assert ph['0221 9777675'] == 'third_party' and ph['0163- 640 21 49'] == 'third_party'     # mobile too
+    assert ph['0221 2977 280'] == 'office'                                      # same switchboard root
+    assert db.execute('select main_phone from leads').fetchone()[0] == '+492212977279'
+
+
+def _an(channels, main):
+    return {'channels': channels, 'lead': {'main_phone': main}}
+
+
+def _c(kind, value, label='office', page_kind='other', seen=1, url='u'):
+    return {'kind': kind, 'value': value, 'label': label, 'page_kind': page_kind, 'seen': seen, 'url': url}
+
+
+def test_export_cap_ordering_and_extension_dedup():
+    from lead_scraper import export
+    chs = [_c('phone', '0221 1112200-0', page_kind='impressum'),
+           _c('phone', '0221 1112200-23'),                                      # extension of 0221 111-0? no: of main
+           _c('phone', '0221 5550000', page_kind='other', seen=5),
+           _c('phone', '0221 1112299', page_kind='other'),                  # main root, not Impressum
+           _c('phone', '0222 7770000', page_kind='kontakt'),
+           _c('phone', '0221 9998888', label='third_party', seen=9),
+           _c('phone', '0221 1112200', page_kind='home')]
+    main = '0221 1112200'
+    out = [x['value'] for x in export.office_values(_an(chs, main), 'phone', main)]
+    assert len(out) == 2                                                    # main + 2 = 3 numbers
+    assert out[0] == '0222 7770000'                                         # Kontakt page first
+    assert out[1] == '0221 1112299'                                         # then the main number's root
+    assert '0221 1112200-0' not in out and '0221 1112200-23' not in out             # extensions of main dropped
+    mails = [_c('email', 'a@x.de', page_kind='other', seen=3), _c('email', 'info@x.de', page_kind='kontakt'),
+             _c('email', 'b@x.de', page_kind='kontakt', seen=2)]
+    got = [x['value'] for x in export.office_values(_an(mails, 'main@x.de'), 'email', 'main@x.de')]
+    assert got == ['info@x.de']                                             # cap 2 incl. main, role address first
+
+
+def test_rule_scan_is_pending_changes_nothing_then_deep_confirms(tmp_path):
+    from lead_scraper import export
+    db = _db(tmp_path, website='https://paeschke.de')
+    db.execute("UPDATE leads SET research_status='qualify_done'")
+    _page(db, 'impressum', ['Telefon: 0221 4758013', 'E-Mail: info@paeschke.de'], url='https://paeschke.de/impressum/')
+    _page(db, 'team', ['Frank Schauf – Projektleitung · frank.schauf@paeschke.de'], url='https://paeschke.de/team/')
+    r = channels.scan_lead(db, 'L')                                   # Qualify / CLI
+    assert not r['main_phone'] and not r['general_email']
+    assert {x['status'] for x in core.rows(db, 'select status from channels')} == {'pending'}
+    assert db.execute('select main_phone, general_email from leads').fetchone()[:] == (None, None)
+    assert db.execute('select count(*) from contacts').fetchone()[0] == 0     # no channels: contact yet
+    assert channels.gap_hint(db, 'L') != ''                                   # direct e-mail, person not linked
+    f, c, _ = export.full_rows(db, 'k')
+    assert all(x[-1] == '' for x in c[1:])                                    # nothing in E-Mail direkt
+    assert f[1][f[0].index('Telefon Zentrale')] == ''
+    channels.scan_lead(db, 'L', 'deep_rule', confirm=True)                    # Deep
+    assert {x['status'] for x in core.rows(db, 'select status from channels')} == {'confirmed'}
+    assert db.execute('select main_phone, general_email from leads').fetchone()[:] == ('0221 4758013', 'info@paeschke.de')
+    assert db.execute("select count(*) from contacts where id like 'channels:%'").fetchone()[0] == 1
+    f, c, _ = export.full_rows(db, 'k')
+    assert any(x[-1].startswith('frank.schauf@') for x in c[1:])
+
+
+def test_unclear_and_third_party_are_never_confirmed(tmp_path):
+    db = _db(tmp_path)
+    _page(db, 'team', ['Mobil: 0171 1234567'])                                # mobile, nobody named -> unclear
+    channels.scan_lead(db, 'L', 'deep_rule', confirm=True)
+    assert [x['status'] for x in core.rows(db, "select status from channels where label='unclear'")] == ['pending']
+
+
+def test_staff_blocks_on_own_site_are_not_third_party(tmp_path):
+    db = _db(tmp_path, main_phone='0201 8123456', website='https://covivio.de', name='Covivio Immobilien GmbH')
+    _page(db, 'kontakt', ['Covivio Immobilien 45127 Essen', 'Telefon: 0201 8123456'], url='https://covivio.de/kontakt')
+    _page(db, 'search', ['Notdienst und Ansprechpartner', 'Karolina Fasthoff · Telefon: 0208 97064 – 382',
+                         'Udo Syckor · Telefon: 030 221 821 – 793', 'Aiman Mohammad · Telefon: 030 221821 – 738',
+                         'Malte · Wallschläger · Head of International · Asset Management · Tel: +494032823128'],
+          url='https://covivio.de/partner/ansprechpartner')
+    _page(db, 'tenant', ['Ausschreibung', 'Dacharbeiten Steildach Mustergasse', 'Anfrage-Nr. 4711 Tel: 0201 7770000 Dachdecker Meier GmbH'],
+          url='https://covivio.de/ausschreibungen/dach')
+    channels.scan_lead(db, 'L')
+    ph = {v: r for (_, v), r in _ch(db, 'phone').items()}
+    for v in ('0208 97064 – 382', '030 221 821 – 793', '030 221821 – 738', '+494032823128'):
+        k = [x for x in ph if core.phone_key(x) == core.phone_key(v)]
+        assert k and ph[k[0]]['label'] != 'third_party', v
+    t = [r for r in ph.values() if r['label'] == 'third_party']
+    assert len(t) == 1 and 'Dachdecker' in t[0]['quote'] and 'other business' in t[0]['reason']

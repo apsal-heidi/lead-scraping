@@ -4,6 +4,7 @@ Every value is labelled (8 Dec 2026):
   office   company line / shared mailbox (Zentrale, Impressum, info@ ...)
   direct   tied to a named person or an extension of the company number
   mobile   mobile number (015x/016x/017x); linked to a person when one is named next to it
+  third_party  another company's number (craftsman, utility, emergency list); stored, never shown as Zentrale
   unclear  cannot be told from the page text; the Deep pass searches for pages that settle it
 
 The label is decided by code from the page text. Values that stay unclear become a gap in the Deep web search
@@ -22,7 +23,7 @@ import unicodedata
 from lead_scraper import core
 from lead_scraper.emailguess import FREEMAIL, GENERIC_LOCAL
 
-LABELS = ('office', 'direct', 'mobile', 'unclear')
+LABELS = ('office', 'direct', 'mobile', 'unclear', 'third_party')
 OFFICE_KINDS = ('impressum', 'kontakt')          # preferred sources of the company values
 PERSON_PAGE_KINDS = ('impressum', 'kontakt', 'ansprechpartner')
 LEGAL_WORDS = {'gmbh', 'mbh', 'kg', 'ug', 'ag', 'ohg', 'gbr', 'co', 'und', 'haftungsbeschraenkt', 'eg', 'e.v', 'ev'}
@@ -129,6 +130,52 @@ def role_local(local: str, city: str | None = None) -> bool:
     flat = re.sub(r'[^a-z0-9]', '', f)
     return bool(ROLE_LOCAL.match(flat) or 'niederlassung' in flat or flat in PLACES
                 or (city and flat == re.sub(r'[^a-z0-9]', '', fold(city))))
+
+
+# another business named in the block (8 Dec 2026, CP Immobilienverwaltung /notfallnummern)
+OTHER_FIRM = re.compile(r'\b(?:GmbH|mbH|KG|AG|OHG|UG|GbR|e\.\s?K\.|SE)\b|sanit[aä]r|heizung|rohr|schl[uü]ssel|elektro|'
+                        r'aufzug|fahrstuhl|notdienst|hausmeisterservice|sch[aä]dling|kabel|telekom|netcologne|'
+                        r'dachdecker|maler|glaser|reinigung|w[aä]rmepumpe|klempner|installateur|stadtwerke|'
+                        r'entw[aä]sserung|kanal|schornstein|feuerwehr|polizei|st[oö]rung', re.I)
+SERVICE_PAGE = re.compile(r'notfall|notdienst|notruf|handwerker|dienstleister|(?<!ansprech)partner|st[oö]rung|stoerung|'
+                          r'havarie|bereitschaft|lieferanten', re.I)
+_URL_RX = re.compile(r'(?:https?://|www\.)([\w.\-]+\.[a-z]{2,})', re.I)
+
+
+def other_firm_why(text: str, own_tokens: str, site: str) -> str:
+    """Why the block names another business ('' = it does not): a URL of another domain, or a legal-form / trade
+    word without the lead's own name in the block."""
+    f = fold(text)
+    toks = [t for t in own_tokens.split() if len(t) >= 4]
+    own = any(t in f for t in toks)
+    for m in _URL_RX.finditer(text):
+        if reg_domain(m.group(1).lower()) != site:
+            return f'URL of another domain ({m.group(1).lower()})'
+    m = OTHER_FIRM.search(text)
+    return f'other business named in the block ("{m.group(0)}")' if m and not own else ''
+
+
+NAME_STOP = {'telefon', 'tel', 'fax', 'telefax', 'mobil', 'mobile', 'zentrale', 'notdienst', 'mail', 'email', 'kontakt',
+             'ansprechpartner', 'ansprechpartnerin', 'herr', 'frau', 'hausverwaltung', 'immobilien', 'verwaltung',
+             'service', 'team', 'büro', 'buero', 'telefonnummer', 'durchwahl', 'direkt', 'ihre', 'ihr', 'unser',
+             'unsere', 'impressum', 'datenschutz', 'anfrage', 'wir', 'sie', 'der', 'die', 'das', 'und', 'in', 'für'}
+
+
+def person_block(text: str) -> str:
+    """Two capitalised name words next to each other ('Karolina Fasthoff', 'Malte · Wallschläger'), in a block that
+    names no other business: a staff member of the lead, so the number is never a third party's."""
+    if OTHER_FIRM.search(text):
+        return ''
+    words = _CAP.findall(EMAIL_RX.sub(' ', text))
+    ok = [w for w in words if fold(w) not in NAME_STOP and len(w) >= 3]
+    for a, b in zip(words, words[1:]):
+        if a in ok and b in ok and not NOT_A_PERSON.search(f'{a} {b}'):
+            return f'{a} {b}'
+    return ''
+
+
+def _root(key: str) -> str:
+    return key[:max(6, len(key) - 3)] if key else ''
 
 
 _CAP = re.compile(r"[A-ZÄÖÜ][A-Za-zÄÖÜäöüß\-]+")
@@ -268,7 +315,16 @@ def _occurrences(db, lead: dict, ppl: list[dict]) -> tuple[list[dict], list[dict
             persons, ambiguous = (ppl_here, amb) if ppl_here else (ppl_prev, amb_prev)
             company = is_company_text(text, lead, name_key) or (not ppl_here and bool(prev)
                                                                 and is_company_text(prev, lead, name_key))
-            base = {'page_id': p['id'], 'url': p['url'], 'kind': p['kind'], 'block_id': b.get('id'),
+            service_page = bool(SERVICE_PAGE.search(p['url'].split('://', 1)[-1].split('/', 1)[-1])
+                                or SERVICE_PAGE.search(' '.join((x.get('text') or '') for x in blocks[:2])[:200]))
+            who_here = bool(ppl_here) or bool(ppl_prev) or bool(person_block(text))
+            why3 = other_firm_why(text, name_key, site) or (
+                other_firm_why(prev, name_key, site) if prev and not ppl_here else '')
+            if who_here or (p['kind'] in OFFICE_KINDS and not service_page and company):
+                why3 = ''                               # a named staff member / the company's own header
+                service_page = service_page and not who_here
+            base = {'service_page': service_page, 'third_block': bool(why3), 'why_third': why3,
+                    'page_id': p['id'], 'url': p['url'], 'kind': p['kind'], 'block_id': b.get('id'),
                     'quote': text[:300], 'text': text, 'persons': persons, 'ambiguous': ambiguous, 'company': company,
                     'block_i': i}
             fax_keys, phone_hits = set(), []
@@ -310,6 +366,9 @@ def classify_scan(db, lead: dict) -> list[dict]:
     phones, mails = _occurrences(db, lead, ppl)
     main_key = core.phone_key(lead.get('main_phone'))
     out: list[dict] = []
+    seen_n = {}
+    for o in phones + mails:
+        seen_n[o['key']] = seen_n.get(o['key'], 0) + 1
 
     # --- phones: pass 1 office candidates, pass 2 extensions, pass 3 persons
     by_key: dict[str, list[dict]] = {}
@@ -318,10 +377,27 @@ def classify_scan(db, lead: dict) -> list[dict]:
     persons_of = {k: {p['last'] + p['first'] for o in occ for p in o['persons']} for k, occ in by_key.items()}
     office_keys = {main_key} if main_key else set()
     res: dict[str, tuple[str, dict | None, dict, str]] = {}
+    # roots of the company's own switchboard: main phone and numbers on its Impressum / Kontakt / home pages
+    roots = {_root(main_key)} if main_key else set()
+    roots |= {_root(o['key']) for o in phones if o['kind'] in OFFICE_KINDS + ('home',) and not o['third_block']}
+    pages_of: dict[str, set] = {}
+    for o in phones:
+        pages_of.setdefault(o['key'], set()).add(o['page_id'])
+    roots |= {_root(k) for k, pg in pages_of.items() if len(pg) >= 2 and not all(o['third_block'] for o in by_key[k])}
+    roots.discard('')
+    for k, occ in by_key.items():       # numbers that only appear in another company's block / a service list
+        if k == main_key:
+            continue
+        if all(o['third_block'] or (o['service_page'] and _root(k) not in roots) for o in occ):
+            o3 = next((o for o in _rank(occ) if o['third_block']), _rank(occ)[0])
+            res[k] = ('third_party', None, o3, o3['why_third'] if o3['third_block'] else
+                      f"service-provider page ({o3['url']}), number outside the company's own switchboard root")
 
     def best(occ):
         return _rank(occ)[0]
     for k, occ in by_key.items():
+        if k in res:
+            continue
         for o in _rank(occ):
             o_dir = o['lab'] in ('durchwahl', 'direktwahl', 'direkt')
             if k == main_key:
@@ -360,7 +436,7 @@ def classify_scan(db, lead: dict) -> list[dict]:
                       else 'labelled direct dial, no person named')
     for k, (lab, who, o, why) in res.items():
         val = next((x['value'] for x in by_key[k] if x is o), o['value'])
-        out.append({'kind': 'phone', 'key': k, 'value': val, 'label': lab,
+        out.append({'kind': 'phone', 'key': k, 'value': val, 'label': lab, 'seen': seen_n.get(k, 1),
                     'contact_id': who['id'] if who else None, 'o': o, 'reason': why})
 
     # --- e-mails
@@ -386,7 +462,7 @@ def classify_scan(db, lead: dict) -> list[dict]:
             person = nm
         else:
             lab, who, why = 'unclear', None, 'personal-looking address, no matching contact'
-        out.append({'kind': 'email', 'key': e, 'value': e, 'label': lab,
+        out.append({'kind': 'email', 'key': e, 'value': e, 'label': lab, 'seen': seen_n.get(e, 1),
                     'contact_id': who['id'] if who else None, 'o': o, 'reason': why, 'person': person})
     return out
 
@@ -445,11 +521,13 @@ def _ensure_contacts(db, lead_id: str, rows_: list[dict]) -> None:
         r['contact_id'] = cid
 
 
-def _store(db, lead_id: str, rows_: list[dict], source: str) -> None:
+def _store(db, lead_id: str, rows_: list[dict], source: str, confirm: bool = False) -> None:
     ts = core.now()
     for r in rows_:
         cid = core.ident(lead_id, r['kind'], r['key'])
-        old = core.rows(db, 'SELECT source FROM channels WHERE id=?', (cid,))
+        old = core.rows(db, 'SELECT source, status FROM channels WHERE id=?', (cid,))
+        ok = r['label'] in ('office', 'direct', 'mobile')
+        status = 'confirmed' if ok and (confirm or (old and old[0]['status'] == 'confirmed')) else 'pending'
         o = r['o']
         vals = (r['value'], r['label'], r['contact_id'], o['page_id'], o['url'], o['block_id'], o['quote'],
                 source, r['reason'])
@@ -457,11 +535,11 @@ def _store(db, lead_id: str, rows_: list[dict], source: str) -> None:
             continue                                    # a resolved label is never downgraded by a rule re-run
         if old:
             db.execute('UPDATE channels SET value=?, label=?, contact_id=?, page_id=?, url=?, block_id=?, quote=?, '
-                       'source=?, reason=? WHERE id=?', vals + (cid,))
+                       'source=?, reason=?, seen=?, status=? WHERE id=?', vals + (r.get('seen', 1), status, cid))
         else:
             db.execute('INSERT INTO channels(id,lead_id,kind,value,label,contact_id,page_id,url,block_id,quote,'
-                       'source,reason,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                       (cid, lead_id, r['kind']) + vals[:-2] + (source, r['reason'], ts))
+                       'source,reason,created_at,seen,status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                       (cid, lead_id, r['kind']) + vals[:-2] + (source, r['reason'], ts, r.get('seen', 1), status))
 
 
 def apply_fills(db, lead_id: str) -> dict:
@@ -470,7 +548,7 @@ def apply_fills(db, lead_id: str) -> dict:
     done = {'main_phone': False, 'general_email': False, 'contact_fields': 0}
     if not lead:
         return done
-    chans = core.rows(db, 'SELECT * FROM channels WHERE lead_id=? ORDER BY url, id', (lead_id,))
+    chans = core.rows(db, "SELECT * FROM channels WHERE lead_id=? AND status='confirmed' ORDER BY url, id", (lead_id,))
     pages = {r['id']: r['kind'] for r in core.rows(db, 'SELECT id, kind FROM pages WHERE lead_id=?', (lead_id,))}
     chans.sort(key=lambda r: 0 if pages.get(r['page_id']) in OFFICE_KINDS else 1)
     with core.write_lock:
@@ -501,17 +579,21 @@ def apply_fills(db, lead_id: str) -> dict:
     return done
 
 
-def scan_lead(db, lead_id: str, source: str = 'rule') -> dict:
-    """Pattern-match all stored pages of the lead into `channels`, then fill the empty lead/contact fields."""
+def scan_lead(db, lead_id: str, source: str = 'rule', confirm: bool = False) -> dict:
+    """Pattern-match all stored pages of the lead into `channels` (status pending). Only with confirm=True (the
+    final Deep rescan) do office/direct/mobile channels become confirmed, missing staff contacts get created and the
+    empty lead/contact fields get filled; a rule scan at Qualify time or from the CLI changes nothing outside
+    the channels table."""
     lead = core.rows(db, 'SELECT * FROM leads WHERE id=?', (lead_id,))
     if not lead:
         return {'phones': 0, 'emails': 0, 'labels': {}}
     rows_ = classify_scan(db, lead[0])
-    _ensure_contacts(db, lead_id, rows_)
+    if confirm:
+        _ensure_contacts(db, lead_id, rows_)
     with core.write_lock:
-        _store(db, lead_id, rows_, source)
+        _store(db, lead_id, rows_, source, confirm)
         db.commit()
-    fills = apply_fills(db, lead_id)
+    fills = apply_fills(db, lead_id) if confirm else {'main_phone': False, 'general_email': False, 'contact_fields': 0}
     labels: dict[str, int] = {}
     for r in rows_:
         labels[r['label']] = labels.get(r['label'], 0) + 1
@@ -521,9 +603,11 @@ def scan_lead(db, lead_id: str, source: str = 'rule') -> dict:
 
 # --- Deep pass: what stays unclear becomes a gap of the web-search step
 def gap_hint(db, lead_id: str, limit: int = 5) -> str:
-    """Search hint for the unclear values of a lead ('' when none): find pages that show whom they belong to."""
-    todo = core.rows(db, "SELECT kind, value FROM channels WHERE lead_id=? AND label='unclear' ORDER BY id LIMIT ?",
-                     (lead_id, limit))
+    """Search hint for the values whose owner is not established ('' when none): unclear ones and pending
+    direct/mobile ones not yet linked to a contact from the extraction."""
+    todo = core.rows(db, "SELECT kind, value FROM channels WHERE lead_id=? AND status='pending' AND (label='unclear' "
+                         "OR (label IN ('direct','mobile') AND (contact_id IS NULL OR contact_id LIKE 'channels:%'))) "
+                         "ORDER BY id LIMIT ?", (lead_id, limit))
     if not todo:
         return ''
     vals = '; '.join(f'{"phone" if c["kind"] == "phone" else "e-mail"} "{c["value"]}"' for c in todo)
@@ -540,25 +624,15 @@ def run(db, leads: list[dict], dry_run: bool = False) -> dict:
         unclear = core.rows(db, "SELECT COUNT(DISTINCT lead_id) n FROM channels WHERE label='unclear' AND lead_id IN (%s)"
                             % ','.join('?' * len(ids)), ids)[0]['n'] if ids else 0
         return {'leads': len(ids), 'with_pages': len(with_pages), 'leads_with_unclear_stored': unclear}
-    before = {r['id']: r for r in core.rows(db, 'SELECT id, main_phone, general_email FROM leads WHERE id IN (%s)'
-                                            % ','.join('?' * len(ids)), ids)} if ids else {}
-    phone_filled = email_filled = contact_fields = 0
     for i in with_pages:
-        r = scan_lead(db, i, 'rule')
-        phone_filled += r['main_phone']
-        email_filled += r['general_email']
-        contact_fields += r['contact_fields']
+        scan_lead(db, i, 'rule')
     counts: dict[str, dict[str, int]] = {'phone': {}, 'email': {}}
+    status: dict[str, int] = {}
     if ids:
-        for r in core.rows(db, 'SELECT kind, label, COUNT(*) n FROM channels WHERE lead_id IN (%s) GROUP BY kind, label'
-                           % ','.join('?' * len(ids)), ids):
+        marks = ','.join('?' * len(ids))
+        for r in core.rows(db, f'SELECT kind, label, COUNT(*) n FROM channels WHERE lead_id IN ({marks}) GROUP BY kind, label', ids):
             counts[r['kind']][r['label']] = r['n']
-    still_no_phone = sum(1 for i in ids if not (core.rows(db, 'SELECT main_phone FROM leads WHERE id=?', (i,))[0]['main_phone'] or '').strip())
-    still_no_email = sum(1 for i in ids if not (core.rows(db, 'SELECT general_email FROM leads WHERE id=?', (i,))[0]['general_email'] or '').strip())
-    out = {'leads': len(ids), 'scanned': len(with_pages), 'channels': counts,
-           'main_phone_filled': phone_filled, 'general_email_filled': email_filled,
-           'contact_fields_filled': contact_fields,
-           'leads_without_main_phone_now': still_no_phone, 'leads_without_general_email_now': still_no_email,
-           'had_main_phone_before': sum(1 for r in before.values() if (r['main_phone'] or '').strip()),
-           'had_general_email_before': sum(1 for r in before.values() if (r['general_email'] or '').strip())}
-    return out
+        for r in core.rows(db, f'SELECT status, COUNT(*) n FROM channels WHERE lead_id IN ({marks}) GROUP BY status', ids):
+            status[r['status']] = r['n']
+    return {'leads': len(ids), 'scanned': len(with_pages), 'channels': counts, 'by_status': status,
+            'note': 'rule scan only: nothing is confirmed, filled or exported before the Deep step'}

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import csv
 import json
+import re
 from datetime import date
 from pathlib import Path
 
@@ -20,7 +21,7 @@ EXPORTS = DATA / 'exports'
 
 SALES_HEADER = [
     'Tier', 'Firma', 'Bezirk/PLZ', 'Website', 'Segment', 'Wohnungen', 'Ansprechpartner', 'Rolle',
-    'Zuständigkeit', 'Telefon direkt', 'Telefon Zentrale', 'E-Mail Zentrale', 'Weitere Kontakte', 'Gesprächsnotizen', 'Fragen', 'Unklare Kontaktwege',
+    'Zuständigkeit', 'Telefon direkt', 'Telefon Zentrale', 'E-Mail Zentrale', 'Weitere Kontakte', 'Gesprächsnotizen', 'Fragen',
     'Fit', 'Access', 'Quellen',
     # feedback, filled in by sales
     'Angerufen am', 'Richtige Person erreicht? (ja/nein)', 'Lead wie beschrieben? (ja/nein)',
@@ -33,7 +34,7 @@ SOURCE_KPI_ORDER = (5, 7, 8, 11, 1, 6, 9, 10, 2)
 TYPE_COLS = [(t, TYPE_LABEL[t]) for t in SEGMENTS]
 # context KPIs 12-15 and flags (PLAN 5.3, 7 Dec 2026): fields only, 0 Fit points
 CONTEXT_COLS = ['Telefon Zentrale', 'Telefon Zentrale Quelle', 'E-Mail Zentrale', 'E-Mail Zentrale Quelle',
-                'Unklare Kontaktwege', 'Forced tier C', 'Broker relation', 'Digital', 'Cities active', 'Owner', 'Legal history',
+                'Forced tier C', 'Broker relation', 'Digital', 'Cities active', 'Owner', 'Legal history',
                 'E-Mail (geraten)']
 BASE_COLS = ['lead_id', 'name', 'legal_form', 'street', 'postcode', 'city', 'state', 'website',
              'main_phone', 'general_email', 'source_ids', 'discovery_sources', 'cluster_id', 'wave',
@@ -75,7 +76,8 @@ def _view(db, lead_id: str, today: date | None) -> dict:
         sc = rows(db, 'SELECT * FROM scores WHERE lead_id = ?', (lead_id,))
     an = analyse(db, lead_id, today)
     an['score'] = sc[0]
-    an['channels'] = rows(db, 'SELECT * FROM channels WHERE lead_id=? ORDER BY url, id', (lead_id,))
+    an['channels'] = rows(db, 'SELECT c.*, p.kind AS page_kind FROM channels c LEFT JOIN pages p ON p.id=c.page_id '
+                          "WHERE c.lead_id=? AND c.status='confirmed' ORDER BY c.url, c.id", (lead_id,))
     return an
 
 
@@ -113,23 +115,38 @@ def _office_phones(lead: dict, c: dict | None) -> str:
     return main
 
 
-def office_values(an: dict, kind: str, main: str = '') -> list[dict]:
-    """Office channels of a kind, the lead's main value first, then the others (no duplicates)."""
-    out, seen = [], {phone_key(main) if kind == 'phone' else (main or '').lower()}
-    seen.discard('')
+MAX_OFFICE_PHONES, MAX_OFFICE_EMAILS = 3, 2
+GENERIC_MAIL = re.compile(r'^(?:info|kontakt|contact|office|mail|post|zentrale|empfang|verwaltung|hausverwaltung)\d*$')
+
+
+def office_values(an: dict, kind: str, main: str = '', cap: int | None = None) -> list[dict]:
+    """The office channels shown besides the lead's own main value (which always comes first): at most cap-1
+    (3 phones / 2 e-mails in all). Ranked: Impressum/Kontakt/home pages, then the main number's switchboard
+    root (phones) or a role address (e-mails), then how many blocks show it. An extension of another shown
+    number (same digits plus up to 4 more) is dropped in favour of the base number."""
+    cap = cap or (MAX_OFFICE_PHONES if kind == 'phone' else MAX_OFFICE_EMAILS)
+    keyf = (lambda v: phone_key(v)) if kind == 'phone' else (lambda v: (v or '').lower())
+    main_k = keyf(main)
+    root = main_k[:max(6, len(main_k) - 3)] if kind == 'phone' and main_k else ''
+    cands = {}
     for c in an.get('channels') or []:
-        if c['kind'] == kind and c['label'] == 'office':
-            k = phone_key(c['value']) if kind == 'phone' else c['value'].lower()
-            if k not in seen:
-                seen.add(k)
-                out.append(c)
-    return out
+        if c['kind'] != kind or c['label'] != 'office':
+            continue
+        k = keyf(c['value'])
+        if k and k != main_k and (k not in cands or c.get('seen', 1) > cands[k].get('seen', 1)):
+            cands[k] = c
+    if kind == 'phone':
+        bases = set(cands) | ({main_k} if main_k else set())
+        cands = {k: c for k, c in cands.items()
+                 if not any(b != k and k.startswith(b) and len(k) - len(b) <= 4 for b in bases)}
 
-
-def unclear_text(an: dict) -> str:
-    """'Telefon 040 123 (Impressum-Zeile ...)' per value that code and model could not label."""
-    return '\n'.join(f"{'Telefon' if c['kind'] == 'phone' else 'E-Mail'}: {c['value']}"
-                     for c in an.get('channels') or [] if c['label'] == 'unclear')
+    def rank(item):
+        k, c = item
+        top = (c.get('page_kind') or '') in ('impressum', 'kontakt', 'home')
+        near = bool(root and k.startswith(root)) if kind == 'phone' else bool(GENERIC_MAIL.match(k.split('@')[0]))
+        return (not top, not near, -(c.get('seen') or 1), c.get('url') or '', k)
+    ranked = [c for _, c in sorted(cands.items(), key=rank)]
+    return ranked[:max(0, cap - (1 if main_k else 0))]
 
 
 MAX_OTHER_CONTACTS = 3
@@ -173,6 +190,12 @@ def other_contacts(an: dict, k: int = MAX_OTHER_CONTACTS) -> str:
     return '\n'.join(lines)
 
 
+def _zentrale_lines(lead: dict, c: dict | None, an: dict) -> list[str]:
+    base = [x for x in _office_phones(lead, c).split('\n') if x]
+    others = [x['value'] for x in office_values(an, 'phone', lead.get('main_phone') or '')]
+    return (base + others)[:MAX_OFFICE_PHONES]
+
+
 def sales_row(an: dict) -> list:
     lead, s, c = an['lead'], an['score'], an['best_contact']
     zust = ''
@@ -190,14 +213,12 @@ def sales_row(an: dict) -> list:
         _role_text(c) if c else '',
         zust,
         norm(c.get('phone')) if c and _personal_phone(c, lead) else '',
-        '\n'.join([_office_phones(lead, c)] * bool(_office_phones(lead, c))
-                  + [x['value'] for x in office_values(an, 'phone', lead.get('main_phone') or '')]),
+        '\n'.join(_zentrale_lines(lead, c, an)),
         '\n'.join([x for x in [lead.get('general_email') or ''] if x]
                   + [x['value'] for x in office_values(an, 'email', lead.get('general_email') or '')]),   # personal e-mail is not in the sheet (PLAN 3)
         other_contacts(an),
         '\n'.join(l for l in (s.get('call_notes') or '').splitlines() if not l.lstrip('• ').startswith('Fragen:')),
         gaps,
-        unclear_text(an),
         s['fit'], s['access'],
         '\n'.join(_source_urls(an)),
     ] + [''] * FEEDBACK_COLS
@@ -339,7 +360,6 @@ def context_cells(an: dict) -> list:
             '\n'.join(x for x in [lead.get('general_email') or ''] + [c['value'] for c in off_e] if x),
             first_url([c for c in an.get('channels') or [] if c['kind'] == 'email' and c['label'] == 'office'
                        and c['value'].lower() == (lead.get('general_email') or '').lower()] or off_e),
-            unclear_text(an),
             an.get('forced_c') or '', broker,
             ('yes: ' + ', '.join(dict.fromkeys(f['v'].get('term') or '' for f in dig))) if dig else 'no',
             f"{len(cities)}: {', '.join(cities)}" if cities else '', own, events,

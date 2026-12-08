@@ -141,12 +141,14 @@ CREATE TABLE IF NOT EXISTS channels (   -- company/personal phones and e-mails f
   lead_id TEXT NOT NULL,
   kind TEXT NOT NULL,              -- phone | email
   value TEXT NOT NULL,             -- normalised as printed (e-mail lower case)
-  label TEXT NOT NULL,             -- office | direct | mobile | unclear
+  label TEXT NOT NULL,             -- office | direct | mobile | unclear | third_party
   contact_id TEXT,                 -- person it belongs to (direct / mobile)
   page_id TEXT, url TEXT, block_id TEXT, quote TEXT,
   source TEXT,                     -- rule | deep_rule | llm
   reason TEXT,
-  created_at TEXT
+  created_at TEXT,
+  seen INTEGER DEFAULT 1,          -- blocks that show the value (ranking in the sheet)
+  status TEXT DEFAULT 'pending'    -- pending (Qualify-time pattern match) | confirmed (owner established in the Deep step)
 );
 CREATE INDEX IF NOT EXISTS channels_lead ON channels(lead_id);
 CREATE INDEX IF NOT EXISTS facts_lead ON facts(lead_id);
@@ -220,6 +222,10 @@ def connect(path: Path | str = DB_PATH) -> sqlite3.Connection:
         db.execute('ALTER TABLE contacts ADD COLUMN linkedin TEXT')
     if 'email_guess' not in ccols:                 # guessed e-mail JSON, never evidence (PLAN 5.1 step 8b)
         db.execute('ALTER TABLE contacts ADD COLUMN email_guess TEXT')
+    if 'seen' not in {r[1] for r in db.execute('PRAGMA table_info(channels)')}:
+        db.execute('ALTER TABLE channels ADD COLUMN seen INTEGER DEFAULT 1')
+    if 'status' not in {r[1] for r in db.execute('PRAGMA table_info(channels)')}:
+        db.execute("ALTER TABLE channels ADD COLUMN status TEXT DEFAULT 'pending'")
     pcols = {r[1] for r in db.execute('PRAGMA table_info(pages)')}
     if 'page_date_source' not in pcols:            # printed | cms | letter | pdf | url | cms_static (7 Dec 2026)
         db.execute('ALTER TABLE pages ADD COLUMN page_date_source TEXT')

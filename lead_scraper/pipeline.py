@@ -420,13 +420,11 @@ def step_qualify(db, batch, limit=None, workers=8, only=None, guard=None, retry_
     brk = broker.run(db, brokers)
     # step 6d: company phones / e-mails from the stored pages (pattern matching, no API cost)
     from lead_scraper import channels
-    chan = {'scanned': 0, 'main_phone_filled': 0, 'general_email_filled': 0, 'errors': 0}
+    chan = {'scanned': 0, 'errors': 0}
     for i in ids:
         try:
-            r = channels.scan_lead(db, i, 'rule')
+            channels.scan_lead(db, i, 'rule')
             chan['scanned'] += 1
-            chan['main_phone_filled'] += r['main_phone']
-            chan['general_email_filled'] += r['general_email']
         except Exception:  # noqa: BLE001 - a channel scan must not fail the lead's qualify
             chan['errors'] += 1
     # no page at all: nothing to read on the web yet; the Deep pass still searches for these
@@ -501,7 +499,7 @@ def deep_lead(lead):
         topic = crawl.topic_crawl(db, lead)
         if topic['page_ids']:
             extract.extract_lead_deep(db, lead['id'], topic['page_ids'])
-        channels.scan_lead(db, lead['id'], 'deep_rule')       # topic pages may already settle unclear values
+        channels.scan_lead(db, lead['id'], 'deep_rule')       # topic pages may already show who a value belongs to
         # 7b. web search in rounds: broad first, then only what is still missing (PLAN 5.1 step 7b)
         miss, new, rounds = missing_kpis(db, lead['id']), [], 0
         deep_read, last_got = set(topic['page_ids']), []
@@ -548,20 +546,22 @@ def deep_lead(lead):
                 extract.extract_lead_deep(db, lead['id'], got)     # every KPI read from every new page
                 new += got
                 deep_read.update(got)
-                channels.scan_lead(db, lead['id'], 'deep_rule')    # new pages may settle unclear values
+                channels.scan_lead(db, lead['id'], 'deep_rule')    # new pages may show who a value belongs to
         # 7c. LinkedIn: public links (own pages, search traces) for every contact, then explicit search
         # for senior people (CEO/owner/Vorstand/head of department) still without one
         pub = linkedin.match_public(db, lead)
         li = linkedin.run(db, [(lead, c) for c in linkedin.senior_contacts(db, lead['id'])])
         from lead_scraper import broker, context
         context.run_lead(db, lead['id'], commit=False)    # 6c again: topic and search pages are new
-        # 6d again after the last pages (search rounds re-run it too): unclear values that stay unclear stay
-        channels.scan_lead(db, lead['id'], 'deep_rule')
+        # 6d final: over all pages, now channels whose owner is established are confirmed (office = company,
+        # direct/mobile = a contact); only here do lead/contact fields get filled and staff contacts created
+        channels.scan_lead(db, lead['id'], 'deep_rule', confirm=True)
         db.execute("UPDATE leads SET research_status='deep_done' WHERE id=?", (lead['id'],))
         db.commit()
         return {'id': lead['id'], 'missing': miss, 'forced_c': forced, 'topic_pages': len(topic['page_ids']), 'new_pages': len(new),
                 'search_rounds': rounds,
-                'linkedin_found': li['found'], 'linkedin_public': pub, 'unclear_channels': len(core.rows(db, "SELECT 1 FROM channels WHERE lead_id=? AND label='unclear'", (lead['id'],)))}
+                'linkedin_found': li['found'], 'linkedin_public': pub, 'channels_confirmed': len(core.rows(db, "SELECT 1 FROM channels WHERE lead_id=? AND status='confirmed'", (lead['id'],))),
+                'channels_unresolved': len(core.rows(db, "SELECT 1 FROM channels WHERE lead_id=? AND status='pending'", (lead['id'],)))}
     except Exception as e:  # noqa: BLE001 - one lead must not stop the batch; it stays qualify_done
         return {'id': lead['id'], 'error': f'{type(e).__name__}: {e}'}
     finally:
