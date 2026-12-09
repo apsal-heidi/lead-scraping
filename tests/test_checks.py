@@ -544,3 +544,95 @@ def test_surname_rule_respects_a_first_name_in_the_company_name():
     # qualification + own name is cleaned; the surname rule keeps the owner (Eu in "Eu + Werth")
     assert clean_role('Thomas Eu', 'CEO_owner', 'Dipl.-Ing. Architekt Thomas Eu', 'Eu + Werth Immobilienbewertung')[0] == 'CEO_owner'
     assert clean_role('Thomas Eu', 'CEO_owner', 'Dipl.-Ing. Architekt Thomas Eu', 'Eu + Werth Immobilienbewertung')[1] != 'Dipl.-Ing. Architekt Thomas Eu'
+
+
+# ------------------------------------------------------------------ live write path (check_contact), not roles.repair
+def test_live_path_impressum_label_before_name_and_no_model_text():
+    r = _role('Tim Friedrichs', 'CEO_owner', 'Vertreten durch', 'Vertreten durch: Tim Friedrichs', company='Friedrichs Hausverwaltung')
+    assert r['role'] == 'CEO_owner' and r['role_text'] == 'Geschäftsführung (Impressum)'
+    r = _role('Tim Friedrichs', 'CEO_owner', None, 'Vertreten durch: Tim Friedrichs', company='Friedrichs Hausverwaltung')
+    assert r['role'] == 'CEO_owner' and r['role_text'] == 'Geschäftsführung (Impressum)'
+    r = _role('Tim Berger', 'CEO_owner', None, 'Vertreten durch: Tim Berger', company='Friedrichs Hausverwaltung')
+    assert r['role'] == 'CEO_owner' and 'Vertreten' not in (r['role_text'] or '').replace('(Impressum)', '')
+
+
+def test_live_path_non_target_and_qualifications_and_company_names():
+    r = _role('Anna Berg', 'head_of_department', 'Talent Acquisition Manager', 'Anna Berg · Talent Acquisition Manager · 040 111 222-33')
+    assert r['role'] == 'staff'
+    r = _role('Anna Berg', 'staff', None, 'Anna Berg · Head of Communication')           # title read by code
+    assert r['role'] == 'staff'
+    r = _role('Dajana Kischkat', 'building_manager', 'Dipl.-Ing. Architekt', 'Dajana Kischkat · Dipl.-Ing. Architekt')
+    assert r['role'] == 'staff' and not r['role_text']
+    r = _role('Anna Weg', 'CEO_owner', 'Kiefer & Zehner Gruppe', 'Anna Weg · Kiefer & Zehner Gruppe', company='Berger Hausverwaltung')
+    assert r['role'] == 'staff' and not r['role_text']
+
+
+def test_live_path_model_staff_with_decision_title_is_upgraded():
+    r = _role('Tjark Harms', 'staff', 'Geschäftsführer', 'Tjark Harms · Geschäftsführer')
+    assert r['role'] == 'CEO_owner'
+    r = _role('Karl Haus', 'staff', 'Hausmeister', 'Karl Haus · Hausmeister')
+    assert r['role'] == 'staff'
+
+
+# ------------------------------------------------------------------ KPI 1 at extraction time
+def _kpi1(quote, number, qualifier='exact', scope='company', url='https://x.de/ueber-uns', **kw):
+    c = ctx(page(url=url, b1=quote))
+    return check_fact(fact(1, 'p1:b1', quote, number=number, qualifier=qualifier, scope=scope, **kw), c)
+
+
+def test_kpi1_company_total_accepted_and_scaled_numbers():
+    r = _kpi1('Wir verwalten rund 2.400 Wohnungen in Hamburg.', 2400, 'approx')
+    assert r['status'] == 'found' and r['value']['number'] == 2400
+    r = _kpi1('Covivio besitzt rund 41 Tsd Wohnungen in Deutschland.', 41, 'approx')
+    assert r['status'] == 'found' and r['value']['number'] == 41000
+    r = _kpi1('Wir bewirtschaften 41 Tsd Wohnungen.', 41000, 'approx')
+    assert r['value']['number'] == 41000
+    r = _kpi1('Wir verwalten 1,2 Mio Wohnungen.', 1200000, 'exact')
+    assert r['value']['number'] == 1_200_000
+    r = _kpi1('Wir verwalten 5,000 Wohnungen.', 5000)
+    assert r['value']['number'] == 5000
+    r = _kpi1('Wir verwalten 5.000 Wohnungen.', 5000)
+    assert r['value']['number'] == 5000
+    assert _kpi1('Wir verwalten 5.000 Wohnungen.', 500)['status'] == 'rejected'          # number not in the quote
+
+
+def test_kpi1_references_thresholds_networks_rejected():
+    for q, n in (('Referenzen: 3 Immobilien im Agnes-Viertel mit über 40 Einheiten', 40),
+                 ('Wir übernehmen Verwaltungen ab etwa 30 Einheiten.', 30),
+                 ('Unser Wärmenetz versorgt 800 Wohnungen.', 800)):
+        r = _kpi1(q, n, 'at_least')
+        assert r['status'] == 'rejected' and 'not a company-wide portfolio' in r['reason'], q
+    r = _kpi1('Wir haben 120 Wohnungen realisiert.', 120)
+    assert r['status'] == 'rejected'
+    r = _kpi1('Referenzobjekt mit 200 Wohnungen', 200, url='https://x.de/referenzen/objekt')
+    assert r['status'] == 'rejected'
+
+
+def test_title_in_parentheses_misspelt_compound_and_other_surname_holder():
+    r = _role('Natascha Krymalowski', 'staff', None, 'Natascha Krymalowski (Geschäftsführung) · Gertrudenstr. 30-36 · 50667 Köln')
+    assert r['role'] == 'CEO_owner' and r['role_text'] == 'Geschäftsführung'
+    r = _role('Andreas Engelhardt', 'staff', None, 'Andreas Engelhardt Vorstandvorsitzender der GWG AG seit dem 01.10.2014')
+    assert r['role'] == 'CEO_owner' and r['role_text'].startswith('Vorstand')
+    q = 'Vorstand · Lars Dedert (geschäftsführend), Maximilian Rech · Claudia Perschke · Melanie Dedert · Silke Kurtz'
+    r = _role('Melanie Dedert', 'staff', None, q)
+    assert r['role'] == 'staff' and not r['role_text']
+    r = _role('Lars Dedert', 'staff', None, q)
+    assert r['role'] == 'CEO_owner'
+
+
+def _gate_ctx(quote):
+    c = ctx(page('p1', kind='team', url='https://x.de/team', b0=quote))
+    c.lead['name'] = 'Muster Hausverwaltung'
+    c.lead['postcode'] = '20095'
+    return c
+
+
+def test_contact_phone_gate_cases():
+    def run(phone):
+        q = f'Anna Berg · Objektbetreuerin · Durchwahl {phone}'
+        return check_contact(contact('Anna Berg', 'p1:b0', q, role_text='Objektbetreuerin', phone=phone), _gate_ctx(q))
+    assert run('+4949 211 123456')['phone'].startswith('+49 211')
+    assert run('+49 (0) 211 123456')['phone'] == '+49 211 123456'
+    d = run('12.03.2024')
+    assert d['phone'] is None and d['role'] == 'building_manager' and any('no valid number' in n for n in d['notes'])
+    assert run('123456')['phone'] is None

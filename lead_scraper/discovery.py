@@ -432,7 +432,7 @@ def to_lead(rec: dict, city: City, batch: str) -> dict:
         'city': city.name,
         'state': city.state,
         'website': pick_website(rec.get('websites')),
-        'main_phone': core.normalize_phone(phones[0], a.get('postcode')) if phones else None,
+        'main_phone': next((v for p in phones if (v := core.clean_phone_value(p, a.get('postcode')))), None),
         'general_email': emails[0] if emails else None,
         'lat': lat, 'lon': lon,
         'category': tax.get('primary') or rec.get('basic_category'),
@@ -457,6 +457,8 @@ def upsert_leads(db, leads: list[dict]) -> tuple[int, int]:
     sql = (f'INSERT INTO leads ({", ".join(cols)}) VALUES ({", ".join("?" * len(cols))}) '
            f'ON CONFLICT(id) DO UPDATE SET {sets}')
     ts = core.now()
+    for l in leads:                                     # choke point of every discovery source (Overture, OSM, directories, search)
+        l['main_phone'] = core.clean_phone_value(l.get('main_phone'), l.get('postcode'))
     db.executemany(sql, [tuple(l[c] for c in LEAD_COLS) + (ts,) for l in leads])
     db.commit()
     ins = sum(1 for l in leads if l['id'] not in existing)

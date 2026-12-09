@@ -78,14 +78,20 @@ def _block_text(db, row) -> str:
     return row['quote'] or ''
 
 
-def repair(db, apply: bool = True, log=print) -> dict:
+def repair(db, apply: bool = True, log=print, batch: str | None = None, rescan: bool = True) -> dict:
+    """batch (one tag or a comma list) limits what is changed to those leads (shared numbers are still found over the
+    whole DB); rescan=False skips the per-lead page rescan (slow, ~0.2 s per lead: the pipeline's own channel scan has
+    just done it) and keeps the SQL-only rules."""
     n = defaultdict(int)
 
     def change(kind: str, lead: dict, old, new, why: str = '') -> None:
         n[kind] += 1
         log(f"{kind}\t{lead['id']}\t{lead['name']}\t{old!r} -> {new!r}\t{why}")
 
-    leads = core.rows(db, 'SELECT id, name, postcode, website, main_phone FROM leads')
+    bs = [b for b in str(batch or '').split(',') if b]
+    scope = ' WHERE batch IN (%s)' % ','.join('?' * len(bs)) if bs else ''
+    leads = core.rows(db, 'SELECT id, name, postcode, website, main_phone FROM leads' + scope, bs)
+    in_scope = {l['id'] for l in leads}
     now = core.now()
     # --- 1. normalise / drop impossible values
     for l in leads:
@@ -125,7 +131,7 @@ def repair(db, apply: bool = True, log=print) -> dict:
     if apply:
         db.commit()
     # --- 2. relabel third-party / emergency numbers: A) by the lead's own rescan / the block, B) shared between leads
-    leads = core.rows(db, 'SELECT * FROM leads')
+    leads = core.rows(db, 'SELECT * FROM leads' + scope, bs)
 
     def relabel(l, r, why):
         if r['source'] == 'llm':
@@ -140,7 +146,7 @@ def repair(db, apply: bool = True, log=print) -> dict:
         if not rows_:
             continue
         scan = {}
-        if core.rows(db, 'SELECT 1 FROM pages WHERE lead_id=? LIMIT 1', (l['id'],)):
+        if rescan and core.rows(db, 'SELECT 1 FROM pages WHERE lead_id=? LIMIT 1', (l['id'],)):
             scan = {r['key']: r for r in ch.classify_scan(db, l) if r['kind'] == 'phone' and r['label'] == 'third_party'}
         main_k = core.phone_key(l['main_phone'])
         for r in rows_:
@@ -165,7 +171,7 @@ def repair(db, apply: bool = True, log=print) -> dict:
     # --- 3. a shared number is no main phone either
     for k, ls in shared.items():
         for l in ls:
-            if core.phone_key(l['main_phone']) == k:
+            if l['id'] in in_scope and core.phone_key(l['main_phone']) == k:
                 change('main_phone_dropped', l, l['main_phone'], None, f'shared by {len(ls)} leads with different domains')
                 if apply:
                     db.execute('UPDATE leads SET main_phone=NULL, updated_at=? WHERE id=?', (now, l['id']))
@@ -174,10 +180,27 @@ def repair(db, apply: bool = True, log=print) -> dict:
     return dict(n)
 
 
+def safety_net(db, batch: str | None = None, rescan: bool = False, log=None) -> dict:
+    """The live-run form of the repair: normalise / drop impossible phones, relabel third-party numbers, drop numbers
+    shared by >= 3 unrelated leads. Idempotent, SQL only (no page rescan unless rescan=True), restricted to the batch.
+    Run by the pipeline before scoring and before export (pipeline.step_guard)."""
+    lines: list[str] = []
+    res = repair(db, apply=True, log=log or lines.append, batch=batch, rescan=rescan)
+    lines = [x for x in lines if not x.startswith('shared_number_kept')]
+    if lines and log is None:
+        out = core.reports_dir(db) / 'phone_guard.log'
+        out.parent.mkdir(parents=True, exist_ok=True)
+        with out.open('a') as f:
+            f.write(f"# {core.now()} batch={batch}\n" + '\n'.join(lines) + '\n')
+    return res
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     ap.add_argument('--dry-run', action='store_true', help='log what would change, change nothing')
     ap.add_argument('--db', default=str(core.DB_PATH))
+    ap.add_argument('--batch', help='only change leads of this batch (comma list); shared numbers are still found DB-wide')
+    ap.add_argument('--no-rescan', action='store_true', help='skip the per-lead page rescan (fast, SQL rules only)')
     a = ap.parse_args(argv)
     db = core.connect(a.db)
     out = Path(a.db).parent / 'reports' / f"phone_repair-{core.now().replace(':', '').replace(' ', '_')}.log"
@@ -186,7 +209,7 @@ def main(argv=None) -> int:
         def log(msg):
             print(msg)
             f.write(msg + '\n')
-        res = repair(db, apply=not a.dry_run, log=log)
+        res = repair(db, apply=not a.dry_run, log=log, batch=a.batch, rescan=not a.no_rescan)
         log(json.dumps(res))
     print('log:', out, file=sys.stderr)
     return 0

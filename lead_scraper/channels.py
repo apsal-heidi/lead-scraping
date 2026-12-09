@@ -62,7 +62,7 @@ EMERGENCY = re.compile(r'notdienst|notf[aä]ll|notruf|st[oö]rung|havarie|bereit
                        r'au[sß]erhalb (?:unserer|der) (?:gesch|b[uü]ro)', re.I)
 EMERGENCY_PAGE = re.compile(r'notfall|notdienst|notruf|st[oö]rung|stoerung|havarie', re.I)
 PRIVACY_PAGE = re.compile(r'datenschutz|privacy|dsgvo|privatsph', re.I)
-_DATE_RX = re.compile(r'\b\d{1,2}\s*\.\s*\d{1,2}\s*\.\s*(?:\d{4}|\d{2})\b')
+_DATE_RX = core.DATE_RX
 
 
 def clean_phone(raw: str) -> str:
@@ -90,14 +90,8 @@ def valid_raw(raw: str) -> bool:
 
 
 def sane_phone(raw: str | None) -> bool:
-    """Stored value is a phone number at all (repair): no date, starts with 0 or +, and a German number has an area
-    code and at least 7 digits. Foreign '+43 ...' numbers and overlong ones pass; valid_raw is the stricter scan test."""
-    r = (raw or '').strip().lstrip('( ')
-    if not r or _DATE_RX.search(r) or r[0] not in '0+':
-        return False
-    k = core.phone_key(raw)
-    german = r.startswith('+49') or (r[0] == '0' and not r.startswith('00')) or r.startswith('+ 49') or r.startswith('+049')
-    return len(k) >= 7 and k.startswith('0') if german else len(core.digits(raw)) >= 7
+    """Stored value is a phone number at all (see core.sane_phone); valid_raw is the stricter scan test."""
+    return core.sane_phone(raw)
 
 
 def _near(k: str, keys) -> bool:
@@ -471,6 +465,8 @@ def classify_scan(db, lead: dict) -> list[dict]:
         near = _near(k, own_keys)
         if o['dp'] and not o['company'] and not near:
             return "number on a privacy page outside the company's own switchboard (data-protection officer / authority)"
+        if o['emerg_page'] and not near:
+            return "number on an emergency / Notdienst page outside the company's own switchboard"
         if o['pdf'] and not o['company'] and not near and not o['persons'] and _foreign_contact(o['text'], site):
             return "number in a PDF next to another business's e-mail / URL, outside the company's own switchboard"
         return ''
@@ -595,14 +591,36 @@ def role_from_title(title: str | None) -> str:
     return 'staff'
 
 
+def find_name(text: str, first: str, last: str):
+    """Match of 'First Last' in text, else of the surname alone unless another first name stands right before it
+    ('Lars Dedert' is not 'Melanie Dedert')."""
+    m = re.search(re.escape(first) + _SEP + re.escape(last), text)
+    if m:
+        return m
+    for m in re.finditer(re.escape(last), text):
+        prev = re.search(r"([^\W\d_][\w'-]*)[\s,]*$", text[:m.start()])
+        if prev and prev.group(1)[:1].isupper() and fold(prev.group(1)) != fold(first) \
+                and not ROLE_WORDS.search(prev.group(1)) and re.match(r'\s', text[m.start() - 1:m.start()] or 'x'):
+            continue
+        return m
+    return None
+
+
+_LEAD_TITLE = re.compile(r'^(?:Gesch[aä]ftsf\w+|Vorstand\w*|Inhaber\w*)(?=\W|$)')
+
+
 def role_after_name(text: str, first: str, last: str) -> str | None:
-    """Title printed right after the name ('Frank Schauf – Projektleitung · ...'), else None."""
+    """Title printed right after the name ('Frank Schauf – Projektleitung · ...', 'Natascha Krymalowski
+    (Geschäftsführung)'), else None."""
     t = EMAIL_RX.sub(' ', text)
-    m = re.search(re.escape(first) + _SEP + re.escape(last), t) or re.search(re.escape(last), t)
+    m = find_name(t, first, last)
     if not m:
         return None
     rest = re.sub(r'^' + _SEP, '', t[m.end():])
-    seg = re.split(r'\s[·|–—•]\s|\n|,\s|\s-\s|[:;]', rest, maxsplit=1)[0].strip(' .')
+    par = re.match(r'\(\s*([^()]{3,45}?)\s*\)', rest)
+    seg = par.group(1) if par else re.split(r'\s[·|–—•]\s|\n|,\s|\s-\s|[:;]', rest, maxsplit=1)[0].strip(' .')
+    if (not seg or len(seg) > 45 or re.search(r'\d|@|www|http', seg)) and (lt := _LEAD_TITLE.match(rest)):
+        seg = lt.group(0)                           # 'Vorstandvorsitzender der GWG AG seit dem 01.10.2014'
     if not seg or len(seg) > 45 or re.search(r'\d|@|www|http', seg) or not seg[0].isupper():
         return None
     if not ROLE_WORDS.search(seg):                  # a name or company printed next to the name is not a role
@@ -631,13 +649,19 @@ def _ensure_contacts(db, lead_id: str, rows_: list[dict]) -> None:
         if not title:
             continue                                # a name without a designation is not useful: no contact
         role = role_from_title(title)
+        from . import roles as _roles                   # lazy: roles imports this module
+        lead_ = core.rows(db, 'SELECT name, city FROM leads WHERE id=?', (lead_id,))
+        role, title, _ = _roles.clean_role(f'{first} {last}', role, title, (lead_ and lead_[0]['name']) or '',
+                                           (lead_ and lead_[0]['city']) or '')
+        if role == 'staff' and not title:
+            continue                                # a qualification / label / company name is no designation
         cid = 'channels:' + core.digest(f'{lead_id}|{key}')[:16]
         phone = r['kind'] == 'phone'
         keep = role in core.RELEVANT_ROLES          # staff rows exist but carry no channel and stay off the sheet
         with core.write_lock:
             db.execute("INSERT OR IGNORE INTO contacts(id,lead_id,person,role,role_text,phone,phone_type,email,page_id,"
                        "url,block_id,quote,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'found',?)",
-                       (cid, lead_id, f'{first} {last}', role, title,
+                       (cid, lead_id, f'{first} {last}', role, title or None,
                         r['value'] if phone and keep else None,
                         ('mobile' if r['label'] == 'mobile' else 'direct_dial') if phone and keep else None,
                         None if phone or not keep else r['value'], o['page_id'], o['url'], o['block_id'], o['quote'], core.now()))
@@ -648,6 +672,8 @@ def _ensure_contacts(db, lead_id: str, rows_: list[dict]) -> None:
 def _store(db, lead_id: str, rows_: list[dict], source: str, confirm: bool = False) -> None:
     ts = core.now()
     for r in rows_:
+        if r['kind'] == 'phone' and not core.sane_phone(r['value']):
+            continue                                    # a date / number without area code is never stored
         cid = core.ident(lead_id, r['kind'], r['key'])
         old = core.rows(db, 'SELECT source, status FROM channels WHERE id=?', (cid,))
         ok = r.get('ok', r['label'] in ('office', 'direct', 'mobile'))
@@ -668,7 +694,7 @@ def _store(db, lead_id: str, rows_: list[dict], source: str, confirm: bool = Fal
 
 def apply_fills(db, lead_id: str) -> dict:
     """leads.main_phone / general_email and contacts.phone / phone_type / email, only where empty."""
-    lead = core.rows(db, 'SELECT main_phone, general_email FROM leads WHERE id=?', (lead_id,))
+    lead = core.rows(db, 'SELECT main_phone, general_email, postcode FROM leads WHERE id=?', (lead_id,))
     done = {'main_phone': False, 'general_email': False, 'contact_fields': 0}
     if not lead:
         return done
@@ -677,9 +703,10 @@ def apply_fills(db, lead_id: str) -> dict:
     chans.sort(key=lambda r: 0 if pages.get(r['page_id']) in OFFICE_KINDS else 1)
     with core.write_lock:
         if not (lead[0]['main_phone'] or '').strip():
-            ph = next((c for c in chans if c['kind'] == 'phone' and c['label'] == 'office'), None)
+            ph = next(((c, v) for c in chans if c['kind'] == 'phone' and c['label'] == 'office'
+                       and (v := core.clean_phone_value(c['value'], lead[0]['postcode']))), None)
             if ph:
-                db.execute('UPDATE leads SET main_phone=?, updated_at=? WHERE id=?', (ph['value'], core.now(), lead_id))
+                db.execute('UPDATE leads SET main_phone=?, updated_at=? WHERE id=?', (ph[1], core.now(), lead_id))
                 done['main_phone'] = True
         if not (lead[0]['general_email'] or '').strip():
             em = next((c for c in chans if c['kind'] == 'email' and c['label'] == 'office'), None)
@@ -692,9 +719,10 @@ def apply_fills(db, lead_id: str) -> dict:
             ctc = core.rows(db, 'SELECT phone, email FROM contacts WHERE id=?', (c['contact_id'],))
             if not ctc:
                 continue
-            if c['kind'] == 'phone' and not (ctc[0]['phone'] or '').strip():
+            if c['kind'] == 'phone' and not (ctc[0]['phone'] or '').strip() \
+                    and (v := core.clean_phone_value(c['value'], lead[0]['postcode'])):
                 db.execute('UPDATE contacts SET phone=?, phone_type=? WHERE id=?',
-                           (c['value'], 'mobile' if c['label'] == 'mobile' else 'direct_dial', c['contact_id']))
+                           (v, 'mobile' if c['label'] == 'mobile' else 'direct_dial', c['contact_id']))
                 done['contact_fields'] += 1
             elif c['kind'] == 'email' and c['label'] == 'direct' and not (ctc[0]['email'] or '').strip():
                 db.execute('UPDATE contacts SET email=? WHERE id=?', (c['value'], c['contact_id']))

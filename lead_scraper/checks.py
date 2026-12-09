@@ -20,8 +20,9 @@ from datetime import date, datetime
 
 from . import roles
 from .channels import role_from_title
+from .score import portfolio_kind
 from .core import (BILLING, CONTRACT_SIGNAL, METER_SETUP, PHONE_TYPE, QUALIFIER, ROLES, SCOPE,
-                   SEGMENTS, UNIT_TYPE, norm, phone_key)
+                   SEGMENTS, UNIT_TYPE, clean_phone_value, norm, phone_key)
 
 MAX_WORDS = 50
 FUZZY_MIN = 0.85            # quote words found in a window of the block (numbers always exact); stored quote is cut from the page
@@ -198,11 +199,29 @@ _MONTHS = {'januar': 1, 'jan': 1, 'februar': 2, 'feb': 2, 'märz': 3, 'maerz': 3
            'november': 11, 'nov': 11, 'dezember': 12, 'dez': 12}
 
 
+_SCALED = re.compile(r'(?<![\d.,])(\d{1,3}(?:[.,]\d{1,2})?)\s*(tsd|tausend|mio|millionen?)(?![A-Za-zäöüß])\.?', re.I)
+_COMMA_THOUSANDS = re.compile(r'(?<![\d.,])\d{1,3}(?:,\d{3})+(?![\d])')
+
+
+def scaled_numbers(text: str) -> list[tuple[int, int, int, int]]:
+    """(value, start, end, mantissa) for "41 Tsd" / "2,5 Mio." / "3 Tausend" / English "5,000" (= 5000)."""
+    out = []
+    for m in _SCALED.finditer(text):
+        mant = float(m.group(1).replace(',', '.'))
+        mult = 1000 if m.group(2).lower() in ('tsd', 'tausend') else 1_000_000
+        out.append((round(mant * mult), m.start(), m.end(), int(mant)))
+    for m in _COMMA_THOUSANDS.finditer(text):
+        out.append((int(m.group().replace(',', '')), m.start(), m.end(), int(m.group().split(',')[0])))
+    return out
+
+
 def numbers_in(text: str) -> list[tuple[int, int, int]]:
-    """(value, start, end) for numbers written in German style ("1.200" = 1200)."""
+    """(value, start, end) for numbers written in German style ("1.200" = 1200), plus scaled forms
+    ("41 Tsd" = 41000, "2,5 Mio" = 2500000) and English thousands ("5,000")."""
     out = []
     for m in _NUM.finditer(text):
         out.append((int(re.sub(r'\D', '', m.group())), m.start(), m.end()))
+    out += [(v, s_, e_) for v, s_, e_, _ in scaled_numbers(text)]
     return out
 
 
@@ -626,6 +645,11 @@ def check_fact(item: dict, ctx: Ctx) -> dict:
                 return None, ('portfolio number missing')
             if item.get('qualifier') not in QUALIFIER:
                 return None, ('invalid qualifier')
+            sc = scaled_numbers(q)
+            if n not in {v for v, *_ in sc}:            # "41 Tsd Wohnungen" read as 41: the printed scale wins
+                fixed = {v for v, _, _, mant in sc if mant == n}
+                if len(fixed) == 1:
+                    n = fixed.pop()
             unit_type, why = unit_words(q, n)
             if why:
                 return None, (why)
@@ -633,6 +657,9 @@ def check_fact(item: dict, ctx: Ctx) -> dict:
                      'scope': scope_from_wording(q, item.get('scope')),
                      'geography': _opt_in(q, item.get('geography'))}
             assert value['unit_type'] in UNIT_TYPE and value['scope'] in SCOPE
+            if portfolio_kind({'v': value, 'quote': q, 'url': a.page.url}, ctx.lead) == 'excluded':
+                return None, ('not a company-wide portfolio (reference, single building or quarter, '
+                              'service threshold, sub-network or built units)')
         elif kpi == 2:
             seg = item.get('segment')
             if not _enum(seg, SEGMENTS):
@@ -954,6 +981,12 @@ def check_contact(item: dict, ctx: Ctx) -> dict:
                 out['quote'] = q = norm(' · '.join([q, *window[:i + 1]]))
                 out['notes'].append('role text from the following blocks of the same card')
                 break
+    if out['role'] == 'staff' and out['role_text']:     # model said staff but the printed title is a decision role
+        mapped = role_from_title(out['role_text'])
+        if mapped in ('CEO_owner', 'head_of_department') or (
+                mapped == 'building_manager' and not re.search(r'hausmeister|hauswart', out['role_text'], re.I)):
+            out['notes'].append(f'role staff -> {mapped} from the printed title {out["role_text"]!r}')
+            out['role'] = mapped
     if out['role'] != 'staff' and not out['role_text']:
         out['notes'].append(f'role {out["role"]} downgraded to staff: no role text near the name')
         out['role'] = 'staff'
@@ -998,15 +1031,19 @@ def check_contact(item: dict, ctx: Ctx) -> dict:
         else:
             # A second office number next to a name is not proof of a personal line. Personal only
             # when it is a mobile number or the page itself says so (Durchwahl, direkt, ...).
-            out['phone'] = norm(phone)
-            k = phone_key(phone)
-            if re.match(r'^01[567]', k):
-                out['phone_type'] = 'mobile'
-            elif has(PERSONAL_LINE_WORDS, q):
-                out['phone_type'] = 'direct_dial'
+            clean = clean_phone_value(norm(phone), ctx.lead.get('postcode'))
+            if not clean:
+                out['notes'].append('phone is no valid number (date, no area code or noise): dropped')
             else:
-                out['phone_type'] = 'other'
-                out['notes'].append('number next to the name, not confirmed as a personal line')
+                out['phone'] = clean
+                k = phone_key(clean)
+                if re.match(r'^01[567]', k):
+                    out['phone_type'] = 'mobile'
+                elif has(PERSONAL_LINE_WORDS, q):
+                    out['phone_type'] = 'direct_dial'
+                else:
+                    out['phone_type'] = 'other'
+                    out['notes'].append('number next to the name, not confirmed as a personal line')
     if out['phone_type'] == 'direct_dial' and not has(PERSONAL_LINE_WORDS, out['quote'] or ''):
         out['phone_type'] = 'other'                      # the stored quote must show the personal-line label
         out['notes'].append('number next to the name, not confirmed as a personal line')

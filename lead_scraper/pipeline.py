@@ -36,6 +36,7 @@ SEARCH_KPIS = (5, 7, 8, 11, 4, 6, 1, 2, 10, 3)
 
 
 SAMPLE = None   # set from --sample in main()
+AUDIT_HARD = 0  # hard audit findings of this run (main() exits non-zero when > 0)
 
 
 M4B_BATCHES = ('koeln', 'duesseldorf', 'hilden', 'langenfeld')
@@ -809,6 +810,9 @@ def step_deep(db, batch, limit=None, workers=8, guard=None, retry_failed=False, 
         out['stages_seconds'] = stages
     if guard is not None:
         out['guard'] = guard.report()
+    if todo:                                             # all leads of the run have channels now: shared-number rule
+        from lead_scraper import phone_repair
+        out['phone_guard'] = phone_repair.safety_net(db, batch)
     return out
 
 
@@ -865,8 +869,40 @@ def step_context(db, batch):
     return out
 
 
+def step_guard(db, batch, rescan=False):
+    """Safety net before scoring / export (PLAN 5.1 step 8a): the idempotent code-only repairs, so a writer that
+    missed the gate still gets cleaned. Phones: normalise / drop impossible values, third-party labels, numbers shared by
+    >= 3 unrelated leads (SQL only; rescan=True also re-reads the pages, ~0.2 s per lead). Roles: Impressum labels,
+    qualifications, non-target departments, titles printed below the name. Changes are logged to
+    data/reports/guard.log; the counts are returned."""
+    from lead_scraper import phone_repair, roles
+    ph = phone_repair.safety_net(db, batch, rescan=rescan)
+    lines: list[str] = []
+    ro = roles.repair(db, dry_run=False, log=lines.append)
+    if lines:
+        out = core.reports_dir(db) / 'guard.log'
+        out.parent.mkdir(parents=True, exist_ok=True)
+        with out.open('a') as f:
+            f.write(f"# {core.now()} roles.repair batch={batch}\n" + '\n'.join(lines) + '\n')
+    return {'phones': ph, 'roles': {k: (len(v) if isinstance(v, set) else v) for k, v in ro.items() if k != 'changes'}}
+
+
+def step_audit(db, batch):
+    """Audit gate (lead_scraper.audit): one summary line; hard findings are printed loudly and make main() exit 2."""
+    global AUDIT_HARD
+    from lead_scraper import audit
+    res = audit.run_audit(db, batch, lead_ids=_ids(db, batch), tag=_tag(batch))
+    print(res['summary'], file=sys.stderr)
+    if res['hard']:
+        AUDIT_HARD += res['hard']
+        print(f"!!! AUDIT FAILED: {res['hard']} hard findings (phones / shared numbers / contact role labels), see {res['report']}",
+              file=sys.stderr)
+    return {'counts': res['counts'], 'hard': res['hard'], 'report': res['report']}
+
+
 def step_score(db, batch):
     from lead_scraper import emailguess, score
+    guard = step_guard(db, batch)                        # repairs first: Fit / Access / best contact see clean data
     r = score.score_all(db, batch=batch, sample=SAMPLE)  # writes Fit, Access, tier, gaps and call notes
     # step 8b: guessed e-mail for the best contact per type, after Access is known (never part of it)
     guesses = 0
@@ -875,7 +911,7 @@ def step_score(db, batch):
                          (batch, SAMPLE) if SAMPLE else (batch,)):
         guesses += len(emailguess.run_lead(db, row['lead_id'], json.loads(row['access_by_type'] or '{}'), commit=False))
     db.commit()
-    return {**r, 'email_guesses': guesses}
+    return {**r, 'email_guesses': guesses, 'guard': guard, 'audit': step_audit(db, batch)}
 
 
 def step_reviews(db, batch, max_requests, dry_run=False):
@@ -926,18 +962,23 @@ def top_tier_leads(db, batch, ids, tiers, n):
 def step_channels(db, batch, dry_run=False):
     """Company/personal phones and e-mails from stored pages (rules only, no API cost)."""
     from lead_scraper import channels
-    return channels.run(db, _leads(db, batch), dry_run=dry_run)
+    res = channels.run(db, _leads(db, batch), dry_run=dry_run)
+    if not dry_run:                                      # cross-lead rule: needs every lead of the batch scanned first
+        from lead_scraper import phone_repair
+        res['phone_guard'] = phone_repair.safety_net(db, batch)
+    return res
 
 
 def step_export(db, batch, n=40, tiers=None):
     """CSVs: sales view = the sales-test leads only (sales columns), full view = every lead.
     `tiers` (e.g. ['A', 'B']): sales view holds only those tiers, best first, instead of the A/B/C test mix."""
     from lead_scraper import export
+    guard = step_guard(db, batch)                        # a missed writer path is cleaned before it reaches the CSVs
     ids = _ids(db, batch)
     test = top_tier_leads(db, batch, ids, tiers, n) if tiers else export.select_test_leads(db, batch, n=n, lead_ids=ids)
     tag = f"{_tag(batch)}-{SAMPLE.replace(',', '+')}" if SAMPLE else _tag(batch)
     sales = export.export_batch(db, batch, sales_lead_ids=test, lead_ids=ids, tag=tag)
-    return {'sales_rows': len(sales) - 1, 'tag': tag}
+    return {'sales_rows': len(sales) - 1, 'tag': tag, 'guard': guard, 'audit': step_audit(db, batch)}
 
 
 def step_report(db, batch):
@@ -1042,6 +1083,7 @@ def main(argv=None):
     else:
         r = _each(lambda b: step_report(db, b), a.batch)
     print(json.dumps(r, ensure_ascii=False, indent=2, default=str) if not isinstance(r, int) else r)
+    return 2 if AUDIT_HARD else 0
 
 
 if __name__ == '__main__':

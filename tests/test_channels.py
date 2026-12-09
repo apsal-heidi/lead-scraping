@@ -409,3 +409,16 @@ def test_staff_blocks_on_own_site_are_not_third_party(tmp_path):
         assert k and ph[k[0]]['label'] != 'third_party', v
     t = [r for r in ph.values() if r['label'] == 'third_party']
     assert len(t) == 1 and 'Dachdecker' in t[0]['quote'] and 'other business' in t[0]['reason']
+
+
+def test_ensure_contacts_applies_role_rules(tmp_path):
+    db = _db(tmp_path, website='https://paeschke.de', name='Paeschke Hausverwaltung GmbH')
+    _page(db, 'team', ['Anna Berg – Talent Acquisition Manager · anna.berg@paeschke.de',
+                       'Dajana Kischkat – Architekt · dajana.kischkat@paeschke.de',
+                       'Lena Meier – Leiterin Hausverwaltung · lena.meier@paeschke.de'],
+          url='https://paeschke.de/team/')
+    channels.scan_lead(db, 'L', 'deep_rule', confirm=True)
+    cs = {r['person']: r for r in core.rows(db, 'select * from contacts')}
+    assert cs['Anna Berg']['role'] == 'staff' and cs['Anna Berg']['email'] is None
+    assert 'Dajana Kischkat' not in cs                      # a qualification is no designation
+    assert cs['Lena Meier']['role'] == 'head_of_department'

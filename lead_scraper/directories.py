@@ -39,7 +39,7 @@ import requests
 import tldextract
 from parsel import Selector
 
-from .core import CACHE, DATA, UA, connect, digest, domain, ident, jdump, norm, now, phone_key
+from .core import CACHE, DATA, UA, connect, digest, domain, ident, jdump, norm, now, phone_key, clean_phone_value
 
 CACHE_DIR = CACHE / 'directories'
 REPORTS = DATA / 'reports'
@@ -548,7 +548,7 @@ def add_members_as_leads(db: sqlite3.Connection, unmatched: list[dict], city_key
             'id': ident('directory', c.get('source'), name_key(c.get('name')) or c.get('name')),
             'name': norm(c.get('name')), 'street': norm(c.get('street')) or None,
             'postcode': (str(c.get('postcode') or '').strip() or None), 'city': city.name, 'state': city.state,
-            'website': normalise_website(c.get('website')), 'main_phone': c.get('phone') or None,
+            'website': normalise_website(c.get('website')), 'main_phone': clean_phone_value(c.get('phone'), c.get('postcode')),
             'general_email': None, 'lat': None, 'lon': None, 'category': cat, 'source': 'directory',
             'source_ids': jdump([{'source': c.get('source'), 'url': c.get('url')}]),
             'raw_json': jdump(c), 'wave': city.wave, 'batch': batch,

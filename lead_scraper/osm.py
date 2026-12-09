@@ -170,6 +170,7 @@ def to_lead(el: dict, city: disc.City, batch: str, timestamp: str | None = None)
     phones = _values(tags, 'phone', 'contact:phone', 'contact:mobile', 'mobile')
     emails = [e.lower() for e in _values(tags, 'email', 'contact:email') if '@' in e]
     oid = osm_id(el)
+    postcode = (tags.get('addr:postcode') or '').strip() or None
     return {
         'id': core.ident('osm', oid),
         'name': core.norm(tags.get('name')),
@@ -177,7 +178,7 @@ def to_lead(el: dict, city: disc.City, batch: str, timestamp: str | None = None)
         'postcode': (tags.get('addr:postcode') or '').strip() or None,
         'city': city.name, 'state': city.state,
         'website': disc.pick_website(_values(tags, 'website', 'contact:website', 'url')),
-        'main_phone': phones[0] if phones else None,
+        'main_phone': next((v for p in phones if (v := core.clean_phone_value(p, postcode))), None),
         'general_email': emails[0] if emails else None,
         'lat': pos.get('lat'), 'lon': pos.get('lon'),
         'category': category(tags),
@@ -245,7 +246,7 @@ def enrich_kept_rows(db, batch: str) -> int:
         upd = changed.setdefault(rep['id'], {'source_ids': json.loads(rep['source_ids'] or '[]')})
         for f in FILL_FIELDS:
             if not rep[f] and not upd.get(f) and r[f]:
-                upd[f] = r[f]
+                upd[f] = core.clean_phone_value(r[f], rep['postcode'] or r['postcode']) if f == 'main_phone' else r[f]
         known = {(s.get('source'), s.get('id')) for s in upd['source_ids']}
         upd['source_ids'] += [s for s in json.loads(r['source_ids'] or '[]')
                               if (s.get('source'), s.get('id')) not in known]

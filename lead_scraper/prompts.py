@@ -29,6 +29,11 @@ FACTS (kpi):
   Only Wohnungen/Wohneinheiten/Einheiten; never Stellplätze, Garagen, Gewerbe-only, Objekte/Häuser.
   scope: company; group (Unternehmensgruppe/Konzern total); region (all members/region total).
   geography as written or null.
+  Only the company's OWN total of managed/owned flats ("wir verwalten/betreuen/bewirtschaften ...",
+  "Bestand von ..."). NOT KPI 1, leave out: reference/project examples ("3 Immobilien im ...-Viertel
+  mit 40 Einheiten", Referenzen), one building, quarter or street, service thresholds ("ab 30 Einheiten"),
+  networks (Wärmenetz, Glasfaser, angeschlossene Wohnungen), built/sold/new units (gebaut, realisiert).
+  Scale words: "41 Tsd" = 41000, "2,5 Mio" = 2500000; number = full value.
 2 Segment, one fact each: WEG (WEG-/Wohnungseigentumsverwaltung), rental (Mietverwaltung,
   Mietshäuser), own_stock (own housing stock: Genossenschaft, Wohnungsunternehmen, Eigenbestand).
 5 Meter reading: not_remote_readable (Ableser, Ablesetermin, Zutritt zur Wohnung for reading),
@@ -64,7 +69,11 @@ the quote). role: building_manager (Verwalter, Immobilienverwalter, WEG-/Mietver
 Objektbetreuer, Bestandsbetreuer, Kundenbetreuer, Mieterbetreuer/Mieterbetreuung, Hausbewirtschafter,
 Sachbearbeiter WEG-/Mietverwaltung, a person listed under a "Verwaltung" team), billing_staff (Betriebs-/Heizkostenabrechnung,
 Hausgeld), head_of_department (Leiter WEG/Miet-/Bestandsverwaltung, Technik), CEO_owner
-(Geschäftsführer, Inhaber, Vorstand), staff (anyone else). role_text as written. mgmt_type
+(Geschäftsführer, Inhaber, Vorstand), staff (anyone else, also HR/Personal/Recruiting/Talent,
+Kommunikation/PR/Presse/Marketing, IT/Digital, Assistenz, Empfang, trainees). role_text = the
+designation printed with the person, as written; never an Impressum label ("Vertreten durch", "Inh.",
+"Verantwortlich"), a qualification (Dipl.-Ing., Architekt, Immobilienkauffrau (IHK)) or a company
+name; null if there is none. mgmt_type
 WEG/rental/own_stock only if stated. responsibility: buildings, addresses or districts as
 written. phone/email only if printed next to THIS person in the same block; not the office
 main line. phone_type mobile/direct_dial (Durchwahl)/other. owner_is_manager true only if the

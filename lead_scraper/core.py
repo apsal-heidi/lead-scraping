@@ -231,6 +231,32 @@ def normalize_phone(raw: str | None, postcode: str | None = None) -> str | None:
     return '+49' + (' ' if ' ' in raw.strip() else '') + rest.strip() if changed else raw
 
 
+DATE_RX = re.compile(r'\b\d{1,2}\s*\.\s*\d{1,2}\s*\.\s*(?:\d{4}|\d{2})\b')
+_NOISE_PHONE = re.compile(r'^(?:0{4,}|1{6,})')
+
+
+def sane_phone(raw: str | None) -> bool:
+    """Stored value is a phone number at all: no date, starts with 0 or +, and a German number has an area code and
+    at least 7 digits. Foreign '+43 ...' numbers and overlong ones pass."""
+    r = (raw or '').strip().lstrip('( ')
+    if not r or DATE_RX.search(r) or r[0] not in '0+':
+        return False
+    k = phone_key(raw)
+    if _NOISE_PHONE.match(k) or _NOISE_PHONE.match(digits(raw)):
+        return False
+    german = r.startswith('+49') or (r[0] == '0' and not r.startswith('00')) or r.startswith('+ 49') or r.startswith('+049')
+    return len(k) >= 7 and k.startswith('0') if german else len(digits(raw)) >= 7
+
+
+def clean_phone_value(raw: str | None, postcode: str | None = None) -> str | None:
+    """THE gate for every phone that is written to leads.main_phone / contacts.phone: normalised (doubled +4949,
+    '+49 0', '(0)') and None when it is no phone number (date, no area code, too short). New writers call this."""
+    if not raw or not str(raw).strip():
+        return None
+    v = normalize_phone(str(raw).strip(), postcode)
+    return v.strip() if sane_phone(v) else None
+
+
 def phone_key(p: str | None) -> str:
     """Comparable phone key: German national digits (country code and a trunk 0 after it dropped, a doubled '4949'
     only when the rest is not a real 049x number)."""
@@ -247,6 +273,12 @@ def domain(url: str | None) -> str:
     if '://' not in u:
         u = 'https://' + u
     return (urlsplit(u).hostname or '').lower().removeprefix('www.')
+
+
+def reports_dir(db) -> Path:
+    """data/reports next to the database file (tests use a temp DB, so their reports stay in the temp dir)."""
+    f = next((r[2] for r in db.execute('PRAGMA database_list') if r[1] == 'main' and r[2]), None)
+    return (Path(f).parent if f else DATA) / 'reports'
 
 
 def connect(path: Path | str = DB_PATH) -> sqlite3.Connection:

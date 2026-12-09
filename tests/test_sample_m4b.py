@@ -68,6 +68,6 @@ def test_export_all_sample_leads_across_batches(tmp_path, monkeypatch):
     monkeypatch.setattr(pipeline, 'SAMPLE', 's')
     monkeypatch.setattr(export, 'EXPORTS', tmp_path / 'out')
     r = pipeline.step_export(f.db, 'koeln,hilden', n=250, tiers=['A', 'B', 'C'])
-    assert r == {'sales_rows': 6, 'tag': 'koeln+hilden-s'}
+    assert (r['sales_rows'], r['tag']) == (6, 'koeln+hilden-s') and r['audit']['hard'] == 0
     full = (tmp_path / 'out' / 'full-koeln+hilden-s.csv').read_text().splitlines()
     assert len(full) == 7

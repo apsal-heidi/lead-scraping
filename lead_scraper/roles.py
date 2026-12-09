@@ -18,7 +18,7 @@ import re
 import sys
 
 from . import core
-from .channels import ROLE_WORDS, fold, role_after_name, role_from_title
+from .channels import ROLE_WORDS, find_name, fold, role_after_name, role_from_title
 
 DECISION = ('CEO_owner', 'head_of_department', 'building_manager')
 
@@ -252,15 +252,29 @@ def title_before(person: str, quote: str) -> str | None:
     parts = _name_parts(person)
     if not parts or not quote:
         return None
-    m = re.search(re.escape(parts[0]) + _SEP_RX + re.escape(parts[1]), quote) or re.search(re.escape(parts[1]), quote)
+    m = find_name(quote, *parts)
     if not m:
         return None
     pre = quote[:m.start()]
-    hits = list(_BEFORE_TITLE.finditer(pre))
+    hits = [h for h in _BEFORE_TITLE.finditer(pre) if not re.search(r'\(\s*$', pre[:h.start()])]   # '(geschäftsführend)' belongs to the name before it
     if not hits or m.start() - hits[-1].end() > 60:
         return None
     t = hits[-1].group(0)
     return t[:1].upper() + t[1:]
+
+
+_LABEL_BEFORE = re.compile(r'(vertreten\s+durch|vertretungsberechtigt\w*)[\s:,\-–]*(?:(?:den|die|der|ist|sind)\s+)?$', re.I)
+
+
+def label_before(person: str, quote: str) -> str | None:
+    """An Impressum representation label right before the name ('Vertreten durch: Tim Friedrichs'); clean_role
+    turns the bare label into CEO_owner 'Geschäftsführung (Impressum)'."""
+    parts = _name_parts(person)
+    if not parts or not quote:
+        return None
+    m = find_name(quote, *parts)
+    hit = _LABEL_BEFORE.search(quote[max(0, m.start() - 45):m.start()]) if m else None
+    return hit.group(1) if hit else None
 
 
 def find_title(person: str, quote: str, blocks: list[str], below: list[str]) -> str | None:
@@ -275,6 +289,9 @@ def find_title(person: str, quote: str, blocks: list[str], below: list[str]) -> 
             if t and len(t.split()) <= 6 and not _NOT_TITLE.search(t) and not _looks_like_person(t):
                 return t
     t = title_before(person, quote)
+    if t:
+        return t
+    t = label_before(person, quote)
     if t:
         return t
     for b in below:
