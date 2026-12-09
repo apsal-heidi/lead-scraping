@@ -1,0 +1,511 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Fact verification</title>
+<style>
+:root{
+  --bg:#f6f7f9; --panel:#fff; --ink:#1c2430; --mut:#5b6675; --line:#dfe3e9; --line2:#eceff3;
+  --accent:#3b5bdb; --accent-bg:#edf1ff;
+  --ok:#1b7f3b; --ok-bg:#e3f5e8; --part:#a35c00; --part-bg:#fff1d6; --bad:#c0262d; --bad-bg:#fde7e8; --cc:#566070; --cc-bg:#e8ebf0;
+  --tA:#2f7d5b; --tB:#3b6fb0; --tC:#9a6b1f; --tD:#7a5a9a;
+  --mark:#fff2a8;
+}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{font:14px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;color:var(--ink);background:var(--bg);display:flex;flex-direction:column}
+button,input,select,textarea{font:inherit;color:inherit}
+button{cursor:pointer}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+a{color:var(--accent)}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
+
+/* header */
+header{display:flex;align-items:center;gap:16px;padding:8px 16px;background:var(--panel);border-bottom:1px solid var(--line);flex:none}
+header h1{font-size:15px;margin:0;font-weight:650;white-space:nowrap}
+.prog{flex:1;min-width:140px;max-width:420px}
+.prog .t{display:flex;justify-content:space-between;font-size:12px;color:var(--mut)}
+.bar{height:6px;background:var(--line2);border-radius:3px;overflow:hidden;display:flex}
+.bar>i{display:block;height:100%}
+.acc{font-size:13px;white-space:nowrap}
+.acc b{font-size:16px}
+.tabs{display:flex;gap:4px;margin-left:auto}
+.btn{border:1px solid var(--line);background:var(--panel);border-radius:6px;padding:5px 10px;font-size:13px}
+.btn:hover{background:var(--bg)}
+.btn.on{background:var(--ink);color:#fff;border-color:var(--ink)}
+#save{font-size:12px;min-width:84px;text-align:right;color:var(--mut)}
+#save.err{color:var(--bad);font-weight:600}
+#save.ok{color:var(--ok)}
+
+/* layout */
+main{flex:1;display:flex;min-height:0}
+aside{width:340px;flex:none;background:var(--panel);border-right:1px solid var(--line);display:flex;flex-direction:column;min-height:0}
+.filters{padding:8px;border-bottom:1px solid var(--line);display:grid;grid-template-columns:1fr 1fr;gap:6px}
+.filters input,.filters select{width:100%;padding:4px 6px;border:1px solid var(--line);border-radius:6px;background:#fff;min-width:0}
+.filters input[type=search]{grid-column:1/3}
+.fcount{grid-column:1/3;font-size:12px;color:var(--mut);display:flex;justify-content:space-between;align-items:center}
+.fcount button{border:0;background:none;color:var(--accent);padding:0;font-size:12px}
+#list{list-style:none;margin:0;padding:0;overflow:auto;flex:1}
+#list li{margin:0}
+.row{display:grid;grid-template-columns:14px 1fr auto;gap:2px 8px;align-items:center;width:100%;text-align:left;border:0;border-bottom:1px solid var(--line2);background:none;padding:6px 10px;border-left:3px solid transparent}
+.row:hover{background:var(--bg)}
+.row.cur{background:var(--accent-bg);border-left-color:var(--accent)}
+.row .f{font-weight:550;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.row .m{grid-column:2/4;font-size:12px;color:var(--mut);display:flex;gap:6px;align-items:center;overflow:hidden;white-space:nowrap}
+.row .id{font-variant-numeric:tabular-nums;color:var(--mut);font-size:11px}
+.dot{width:14px;height:14px;border-radius:50%;display:inline-grid;place-items:center;font-size:9px;font-weight:700;line-height:1;border:1.5px solid #aab2bf;color:#fff;flex:none}
+.dot.correct{background:var(--ok);border-color:var(--ok)}
+.dot.partial{background:var(--part);border-color:var(--part)}
+.dot.incorrect{background:var(--bad);border-color:var(--bad)}
+.dot.cant_check{background:var(--cc);border-color:var(--cc)}
+.chip{display:inline-block;padding:0 6px;border-radius:9px;background:var(--line2);font-size:11px;color:var(--ink);white-space:nowrap}
+.chip.g-kpi{background:#e6ecff}.chip.g-contact{background:#e3f3ee}.chip.g-extra{background:#f3eadf}
+.tier{display:inline-grid;place-items:center;width:18px;height:18px;border-radius:4px;color:#fff;font-size:11px;font-weight:700;flex:none}
+.tier.A{background:var(--tA)}.tier.B{background:var(--tB)}.tier.C{background:var(--tC)}.tier.D{background:var(--tD)}
+
+section.pane{flex:1;overflow:auto;padding:16px 20px 28px;min-width:0}
+.card{max-width:900px;margin:0 auto;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:18px 22px}
+.nav{display:flex;justify-content:space-between;align-items:center;max-width:900px;margin:0 auto 10px;font-size:12px;color:var(--mut)}
+.eyebrow{font-size:12px;color:var(--mut);text-transform:uppercase;letter-spacing:.04em;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.shown{font-size:26px;line-height:1.25;font-weight:650;margin:6px 0 10px;overflow-wrap:anywhere;white-space:pre-wrap;background:#fbfcfe;border:1px solid var(--line2);border-radius:8px;padding:10px 14px}
+.hint{font-size:12px;color:var(--mut);margin:-4px 0 8px}
+.meta{display:flex;flex-wrap:wrap;gap:6px 14px;align-items:center;font-size:13px;margin-bottom:10px}
+.meta .firma{font-weight:600;font-size:15px}
+dl.detail{display:grid;grid-template-columns:max-content 1fr;gap:2px 14px;margin:0 0 12px;font-size:13px;padding:8px 12px;background:var(--bg);border-radius:8px}
+dl.detail dt{color:var(--mut)}dl.detail dd{margin:0;overflow-wrap:anywhere}
+h3{font-size:12px;text-transform:uppercase;letter-spacing:.04em;color:var(--mut);margin:14px 0 6px;font-weight:600}
+.src{border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin-bottom:8px}
+.src blockquote{margin:0 0 8px;padding-left:10px;border-left:3px solid #c9d1dd;font-size:14px;overflow-wrap:anywhere;white-space:pre-wrap}
+.src mark{background:var(--mark);font-weight:700;color:inherit;padding:0 1px;border-radius:2px}
+.src .sm{font-size:12px;color:var(--mut);display:flex;gap:4px 14px;flex-wrap:wrap;margin-bottom:8px}
+.open{display:inline-block;background:var(--accent);color:#fff;text-decoration:none;font-weight:600;padding:7px 14px;border-radius:7px}
+.open:hover{filter:brightness(.92)}
+.open u{text-decoration:underline}
+.url{font-size:11px;color:var(--mut);margin-left:10px;overflow-wrap:anywhere}
+details{margin-top:8px;font-size:13px}
+details summary{cursor:pointer;color:var(--mut)}
+details pre{white-space:pre-wrap;max-height:260px;overflow:auto;background:var(--bg);padding:8px;border-radius:6px;font:12px/1.4 ui-monospace,Consolas,monospace;margin:6px 0 0}
+.others{font-size:13px;margin:0;padding-left:18px}
+.nosrc{color:var(--bad);font-size:13px}
+
+.vbar{position:sticky;bottom:0;background:var(--panel);border:1px solid var(--line);border-radius:10px;max-width:900px;margin:12px auto 0;padding:12px 16px;box-shadow:0 -4px 14px rgba(20,30,50,.06)}
+.vbtns{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+.vb{padding:11px 6px;border-radius:8px;border:2px solid var(--line);background:#fff;font-weight:650;font-size:15px;display:flex;align-items:center;justify-content:center;gap:8px}
+.vb kbd{font:600 11px ui-monospace,monospace;background:var(--bg);border:1px solid var(--line);border-radius:4px;padding:0 5px;color:var(--mut)}
+.vb .ic{font-weight:800}
+.vb.correct{color:var(--ok)}.vb.partial{color:var(--part)}.vb.incorrect{color:var(--bad)}.vb.cant_check{color:var(--cc)}
+.vb.correct:hover,.vb.correct.sel{background:var(--ok-bg);border-color:var(--ok)}
+.vb.partial:hover,.vb.partial.sel{background:var(--part-bg);border-color:var(--part)}
+.vb.incorrect:hover,.vb.incorrect.sel{background:var(--bad-bg);border-color:var(--bad)}
+.vb.cant_check:hover,.vb.cant_check.sel{background:var(--cc-bg);border-color:var(--cc)}
+.vb.sel{box-shadow:inset 0 0 0 1px currentColor}
+.vfields{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px}
+.vfields label{font-size:12px;color:var(--mut);display:block}
+.vfields input{width:100%;padding:6px 8px;border:1px solid var(--line);border-radius:6px;margin-top:2px}
+.vfields .full{grid-column:1/3}
+.vopts{display:flex;justify-content:space-between;align-items:center;margin-top:8px;font-size:12px;color:var(--mut)}
+.vopts label{display:flex;gap:6px;align-items:center}
+
+/* summary */
+.sum{max-width:1000px;margin:0 auto}
+.sum h2{font-size:15px;margin:22px 0 6px}
+table{border-collapse:collapse;width:100%;background:var(--panel);border:1px solid var(--line);border-radius:8px;font-size:13px}
+th,td{padding:5px 10px;text-align:right;border-bottom:1px solid var(--line2)}
+th:first-child,td:first-child{text-align:left}
+th{font-size:11px;text-transform:uppercase;letter-spacing:.04em;color:var(--mut);background:var(--bg);font-weight:600}
+td.b{width:30%;text-align:left}
+.ab{height:10px;background:var(--line2);border-radius:3px;position:relative;overflow:hidden}
+.ab i{position:absolute;left:0;top:0;bottom:0;background:var(--ok)}
+.ab i.lo{background:var(--bad)}.ab i.mid{background:var(--part)}
+.cov{display:flex;gap:2px;height:10px}
+.cov i{display:block;height:100%}
+.legend{font-size:12px;color:var(--mut);display:flex;gap:12px;margin:4px 0}
+.legend span::before{content:"";display:inline-block;width:10px;height:10px;margin-right:4px;vertical-align:-1px;border-radius:2px;background:var(--c)}
+.diff{font-variant-numeric:tabular-nums}
+.warn{color:var(--bad);font-weight:600}
+.empty{max-width:520px;margin:60px auto;text-align:center;color:var(--mut)}
+dialog{border:1px solid var(--line);border-radius:10px;padding:18px 24px;box-shadow:0 10px 40px rgba(0,0,0,.2)}
+dialog::backdrop{background:rgba(20,30,50,.3)}
+dialog table{font-size:13px}
+dialog td:first-child{width:90px}
+kbd.k{font:600 12px ui-monospace,monospace;background:var(--bg);border:1px solid var(--line);border-radius:4px;padding:1px 6px}
+@media (max-width:1000px){aside{width:270px}.shown{font-size:22px}header{flex-wrap:wrap;gap:8px 12px}}
+</style>
+</head>
+<body>
+<header>
+  <h1>Fact verification</h1>
+  <div class="prog">
+    <div class="t"><span id="ptxt">0 / 0 done</span><span id="ppct"></span></div>
+    <div class="bar" id="pbar" role="progressbar" aria-label="Progress"></div>
+  </div>
+  <div class="acc" id="acc"></div>
+  <span id="save" role="status" aria-live="polite"></span>
+  <div class="tabs">
+    <button class="btn on" id="tabV" type="button">Verify</button>
+    <button class="btn" id="tabS" type="button">Summary</button>
+    <button class="btn" id="btnExport" type="button">Export CSV</button>
+    <button class="btn" id="btnHelp" type="button" aria-label="Keyboard shortcuts">?</button>
+  </div>
+</header>
+<main id="app"></main>
+
+<dialog id="help">
+  <h2 style="margin-top:0;font-size:16px">Keyboard shortcuts</h2>
+  <table>
+    <tr><td><kbd class="k">1</kbd></td><td>Correct (press again to clear)</td></tr>
+    <tr><td><kbd class="k">2</kbd></td><td>Partial</td></tr>
+    <tr><td><kbd class="k">3</kbd></td><td>Incorrect</td></tr>
+    <tr><td><kbd class="k">4</kbd></td><td>Can't check</td></tr>
+    <tr><td><kbd class="k">o</kbd></td><td>Open source (new tab)</td></tr>
+    <tr><td><kbd class="k">j</kbd> <kbd class="k">&rarr;</kbd></td><td>Next fact</td></tr>
+    <tr><td><kbd class="k">k</kbd> <kbd class="k">&larr;</kbd></td><td>Previous fact</td></tr>
+    <tr><td><kbd class="k">n</kbd></td><td>Focus note</td></tr>
+    <tr><td><kbd class="k">Enter</kbd></td><td>In note / correct value: save</td></tr>
+    <tr><td><kbd class="k">Esc</kbd></td><td>Leave field / close</td></tr>
+    <tr><td><kbd class="k">/</kbd></td><td>Search firma</td></tr>
+    <tr><td><kbd class="k">s</kbd></td><td>Toggle Summary</td></tr>
+    <tr><td><kbd class="k">?</kbd></td><td>This help</td></tr>
+  </table>
+  <p style="text-align:right;margin-bottom:0"><button class="btn" id="helpClose" type="button">Close</button></p>
+</dialog>
+
+<script>
+"use strict";
+/* ---------- pure helpers (also exercised from node) ---------- */
+const VERDICTS = ["correct","partial","incorrect","cant_check"];
+const VLABEL = {correct:"Correct",partial:"Partial",incorrect:"Incorrect",cant_check:"Can't check"};
+const VICON = {correct:"✓",partial:"½",incorrect:"✗",cant_check:"?"};
+const VKEY = {"1":"correct","2":"partial","3":"incorrect","4":"cant_check"};
+const SCORE = {correct:1,partial:0.5,incorrect:0};
+
+function esc(s){return String(s==null?"":s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
+
+function accuracy(items, verdicts){ // items: facts
+  let n=0,c=0,p=0,i=0,cc=0;
+  for(const f of items){const v=verdicts[f.id]&&verdicts[f.id].verdict; if(!v)continue; n++;
+    if(v==="correct")c++;else if(v==="partial")p++;else if(v==="incorrect")i++;else if(v==="cant_check")cc++;}
+  const scored=c+p+i;
+  return {done:n,correct:c,partial:p,incorrect:i,cant:cc,scored,acc:scored?(c+0.5*p)/scored:null};
+}
+function groupBy(facts,keyFn){const m=new Map();for(const f of facts){const k=keyFn(f)||"(none)";if(!m.has(k))m.set(k,[]);m.get(k).push(f);}return m;}
+
+function applyFilters(facts, verdicts, flt){
+  const q=(flt.q||"").trim().toLowerCase();
+  return facts.filter(f=>{
+    if(flt.type&&f.type!==flt.type)return false;
+    if(flt.group&&groupOf(f)!==flt.group)return false;
+    if(flt.tier&&f.tier!==flt.tier)return false;
+    if(flt.city&&f.city!==flt.city)return false;
+    if(flt.state){const v=verdicts[f.id]&&verdicts[f.id].verdict; if(flt.state==="unverified"){if(v)return false;} else if(v!==flt.state)return false;}
+    if(q&&!((f.firma||"")+" "+(f.id||"")).toLowerCase().includes(q))return false;
+    return true;
+  });
+}
+
+/* ranges of `quote` that match tokens of `shown`; returns html */
+function highlightQuote(quote, shown){
+  quote=String(quote||""); const lq=quote.toLowerCase();
+  const toks=String(shown||"").split(/[\s;,|\/()–—]+/).map(t=>t.replace(/^[^\p{L}\p{N}+]+|[^\p{L}\p{N}]+$/gu,"")).filter(t=>t.length>=2||/\d/.test(t));
+  const uniq=[...new Set(toks.map(t=>t.toLowerCase()))].sort((a,b)=>b.length-a.length);
+  const stop=new Set(["und","der","die","das","von","für","mit","ein","eine","in","im","zu","ca","bis","ab"]);
+  const r=[];
+  // whole shown value first
+  const whole=String(shown||"").trim().toLowerCase();
+  if(whole.length>=2){let i=lq.indexOf(whole);while(i>=0){r.push([i,i+whole.length]);i=lq.indexOf(whole,i+whole.length);}}
+  if(!r.length){
+    for(const t of uniq){ if(stop.has(t)&&!/\d/.test(t))continue; if(t.length<3&&!/\d/.test(t))continue;
+      let i=lq.indexOf(t);while(i>=0){r.push([i,i+t.length]);i=lq.indexOf(t,i+t.length);} }
+  }
+  r.sort((a,b)=>a[0]-b[0]);
+  const m=[];for(const x of r){const l=m[m.length-1];if(l&&x[0]<=l[1])l[1]=Math.max(l[1],x[1]);else m.push([x[0],x[1]]);}
+  let out="",pos=0;
+  for(const [a,b] of m){out+=esc(quote.slice(pos,a))+"<mark>"+esc(quote.slice(a,b))+"</mark>";pos=b;}
+  return out+esc(quote.slice(pos));
+}
+
+let TYPES={}; // key -> {label,kpi,group,hint}
+function groupOf(f){return (TYPES[f.type]&&TYPES[f.type].group)||"extra";}
+function typeLabel(f){const t=TYPES[f.type];return t?t.label:f.type;}
+
+function nextUnverified(list, verdicts, fromId, dir){
+  if(!list.length)return null;
+  const idx=list.findIndex(f=>f.id===fromId);
+  for(let k=1;k<=list.length;k++){
+    const f=list[((idx<0?-1:idx)+dir*k+list.length*2)%list.length];
+    if(!(verdicts[f.id]&&verdicts[f.id].verdict))return f.id;
+  }
+  return null;
+}
+
+/* ---------- app state ---------- */
+const S={facts:[],meta:{},verdicts:{},flt:{q:"",type:"",group:"",tier:"",city:"",state:""},cur:null,view:"verify",
+  autoAdvance:true,server:true,drafts:{},openedSrc:{}};
+const $=s=>document.querySelector(s);
+
+function setSave(state,txt){const e=$("#save");e.className=state==="err"?"err":state==="ok"?"ok":"";e.textContent=txt||"";}
+let saveTimer=null;
+
+/* ---------- persistence ---------- */
+const LS_KEY="verify_verdicts_v1";
+async function loadAll(){
+  try{
+    const r=await fetch("/api/facts",{cache:"no-store"}); if(!r.ok)throw new Error(r.status);
+    const d=await r.json();
+    const v=await fetch("/api/verdicts",{cache:"no-store"}); if(!v.ok)throw new Error(v.status);
+    S.server=true; init(d, await v.json());
+  }catch(e){
+    S.server=false; showPicker(e);
+  }
+}
+function showPicker(){
+  $("#btnExport").textContent="Export JSON";
+  $("#app").innerHTML='<div class="empty"><h2>No server found</h2><p>The API at /api/facts is not reachable (file:// mode?). Load a facts.json file; verdicts are kept in this browser (localStorage) and can be exported as JSON.</p><p><input type="file" id="pick" accept=".json,application/json" aria-label="facts.json"></p></div>';
+  $("#pick").addEventListener("change",async ev=>{
+    const f=ev.target.files[0];if(!f)return;
+    try{const d=JSON.parse(await f.text());let v={};try{v=JSON.parse(localStorage.getItem(LS_KEY+":"+(d.meta&&d.meta.run||""))||"{}");}catch(_){}
+      S.lsKey=LS_KEY+":"+(d.meta&&d.meta.run||""); init(d,v);}catch(e){alert("Invalid JSON: "+e.message);}
+  });
+}
+async function saveVerdict(id){
+  const cur=S.verdicts[id]||{}; const dr=S.drafts[id]||{};
+  const body={id,verdict:cur.verdict||null,note:dr.note!=null?dr.note:(cur.note||""),correct_value:dr.correct_value!=null?dr.correct_value:(cur.correct_value||"")};
+  if(!S.server){
+    if(body.verdict)S.verdicts[id]={verdict:body.verdict,note:body.note,correct_value:body.correct_value,ts:new Date().toISOString()};else delete S.verdicts[id];
+    try{localStorage.setItem(S.lsKey,JSON.stringify(S.verdicts));setSave("ok","Saved locally");}catch(e){setSave("err","Save failed (storage)");}
+    return;
+  }
+  setSave("", "Saving…");
+  try{
+    const r=await fetch("/api/verdict",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+    if(!r.ok)throw new Error("HTTP "+r.status);
+    const map=await r.json();
+    // keep optimistic state for facts with newer unsent local edits? server map is authoritative
+    S.verdicts=map; setSave("ok","✓ Saved"); clearTimeout(saveTimer); saveTimer=setTimeout(()=>{if($("#save").classList.contains("ok"))setSave("","");},2500);
+    renderChrome();
+  }catch(e){setSave("err","⚠ NOT saved: "+e.message+" (retry by pressing the key again)");}
+}
+
+/* ---------- init ---------- */
+function init(d,verdicts){
+  S.facts=d.facts||[]; S.meta=d.meta||{}; S.verdicts=verdicts||{};
+  TYPES={}; for(const t of (S.meta.types||[]))TYPES[t.key]=t;
+  S.cur=null; $("#app").innerHTML="";
+  renderShell(); applyAndRender();
+  const first=nextUnverified(visible(),S.verdicts,null,1)||(visible()[0]&&visible()[0].id);
+  if(first)select(first);
+}
+function visible(){return applyFilters(S.facts,S.verdicts,S.flt);}
+
+function uniqSorted(arr){return [...new Set(arr.filter(Boolean))].sort((a,b)=>String(a).localeCompare(String(b),"de"));}
+function opts(vals,all){return '<option value="">'+all+'</option>'+vals.map(v=>'<option>'+esc(v)+'</option>').join("");}
+
+function renderShell(){
+  const types=uniqSorted(S.facts.map(f=>f.type));
+  $("#app").innerHTML=
+  '<aside><div class="filters">'+
+   '<input type="search" id="fq" placeholder="Search firma or ID ( / )" aria-label="Search firma">'+
+   '<select id="ftype" aria-label="Type">'+opts(types,"All types")+'</select>'+
+   '<select id="fgroup" aria-label="Group"><option value="">All groups</option><option>kpi</option><option>contact</option><option>extra</option></select>'+
+   '<select id="ftier" aria-label="Tier">'+opts(["A","B","C","D"],"All tiers")+'</select>'+
+   '<select id="fcity" aria-label="City">'+opts(uniqSorted(S.facts.map(f=>f.city)),"All cities")+'</select>'+
+   '<select id="fstate" aria-label="Verdict state" style="grid-column:1/3"><option value="">Any state</option><option value="unverified">Unverified</option><option value="correct">Correct</option><option value="partial">Partial</option><option value="incorrect">Incorrect</option><option value="cant_check">Can\'t check</option></select>'+
+   '<div class="fcount"><span id="fcnt"></span><button type="button" id="fclear">Clear filters</button></div>'+
+  '</div><ul id="list"></ul></aside><section class="pane" id="pane"></section>';
+  const bind=(id,k)=>$(id).addEventListener(k==="q"?"input":"change",e=>{S.flt[k]=e.target.value;applyAndRender(true);});
+  bind("#fq","q");bind("#ftype","type");bind("#fgroup","group");bind("#ftier","tier");bind("#fcity","city");bind("#fstate","state");
+  $("#fclear").addEventListener("click",()=>{S.flt={q:"",type:"",group:"",tier:"",city:"",state:""};
+    for(const [id,k] of [["fq","q"],["ftype","type"],["fgroup","group"],["ftier","tier"],["fcity","city"],["fstate","state"]])$("#"+id).value="";applyAndRender(true);});
+}
+
+function renderChrome(){
+  const a=accuracy(S.facts,S.verdicts), N=S.facts.length;
+  $("#ptxt").textContent=a.done+" / "+N+" done";
+  $("#ppct").textContent=N?Math.round(100*a.done/N)+"%":"";
+  const w=x=>N?(100*x/N)+"%":"0";
+  $("#pbar").innerHTML='<i style="width:'+w(a.correct)+';background:var(--ok)"></i><i style="width:'+w(a.partial)+';background:var(--part)"></i><i style="width:'+w(a.incorrect)+';background:var(--bad)"></i><i style="width:'+w(a.cant)+';background:var(--cc)"></i>';
+  $("#pbar").setAttribute("aria-valuenow",a.done);$("#pbar").setAttribute("aria-valuemax",N);
+  $("#acc").innerHTML=a.acc==null?'Accuracy <b>–</b>':'Accuracy <b>'+(100*a.acc).toFixed(0)+'%</b> <span style="color:var(--mut)">('+a.scored+' scored)</span>';
+  renderList();
+  if(S.view==="summary")renderSummary();
+}
+
+function dotHtml(id){const v=S.verdicts[id]&&S.verdicts[id].verdict;return v?'<span class="dot '+v+'" title="'+VLABEL[v]+'" aria-label="'+VLABEL[v]+'">'+VICON[v]+'</span>':'<span class="dot" title="Unverified" aria-label="Unverified"></span>';}
+function renderList(){
+  const list=visible(); const ul=$("#list"); if(!ul)return;
+  $("#fcnt").textContent=list.length+" of "+S.facts.length+" shown";
+  ul.innerHTML=list.map(f=>'<li><button type="button" class="row'+(f.id===S.cur?" cur":"")+'" data-id="'+esc(f.id)+'"'+(f.id===S.cur?' aria-current="true"':"")+'>'+
+    dotHtml(f.id)+'<span class="f">'+esc(f.firma)+'</span><span class="tier '+esc(f.tier)+'" title="Tier '+esc(f.tier)+'">'+esc(f.tier)+'</span>'+
+    '<span class="m"><span class="id">'+esc(f.id)+'</span><span class="chip g-'+groupOf(f)+'">'+esc(typeLabel(f))+'</span><span>'+esc(f.city||"")+'</span></span></button></li>').join("");
+  const c=ul.querySelector(".row.cur"); if(c&&c.scrollIntoView)c.scrollIntoView({block:"nearest"});
+}
+$("#app").addEventListener("click",e=>{const b=e.target.closest(".row");if(b)select(b.dataset.id);});
+
+function applyAndRender(filterChanged){
+  renderChrome();
+  if(filterChanged&&S.view==="verify"){const l=visible(); if(!l.some(f=>f.id===S.cur)){ if(l.length)select(l[0].id); else {S.cur=null;renderCard();} }}
+}
+
+function select(id){S.cur=id;renderList();renderCard();const p=$("#pane");if(p)p.scrollTop=0;}
+function curFact(){return S.facts.find(f=>f.id===S.cur);}
+
+function renderCard(){
+  if(S.view!=="verify")return;
+  const pane=$("#pane"); if(!pane)return;
+  const f=curFact();
+  if(!f){pane.innerHTML='<div class="empty"><h2>No facts match the filters</h2></div>';return;}
+  const t=TYPES[f.type]||{}; const list=visible(); const pos=list.findIndex(x=>x.id===f.id)+1;
+  const v=S.verdicts[f.id]||{}; const dr=S.drafts[f.id]||{};
+  const noteVal=dr.note!=null?dr.note:(v.note||""), cvVal=dr.correct_value!=null?dr.correct_value:(v.correct_value||"");
+  const det=Object.entries(f.detail||{}).filter(([k,x])=>x!==null&&x!==""&&x!==undefined);
+  const srcs=(f.sources||[]);
+  let h='<div class="nav"><span>'+pos+' of '+list.length+' in current filter</span><span>'+dotHtml(f.id)+' '+(v.verdict?VLABEL[v.verdict]:"Unverified")+'</span></div><div class="card">'+
+   '<div class="eyebrow"><span>'+esc(f.id)+'</span><span class="chip g-'+esc(t.group||"extra")+'">'+esc(t.label||f.type)+'</span>'+(t.kpi!=null?'<span>KPI '+esc(t.kpi)+'</span>':'')+'<span>'+esc(f.label||"")+'</span></div>'+
+   '<div class="shown" id="shown">'+esc(f.shown)+'</div>'+(t.hint?'<div class="hint">'+esc(t.hint)+'</div>':'')+
+   '<div class="meta"><span class="firma">'+(f.website?'<a href="'+esc(safeUrl(f.website))+'" target="_blank" rel="noopener noreferrer">'+esc(f.firma)+' ↗</a>':esc(f.firma))+'</span>'+
+   '<span class="tier '+esc(f.tier)+'">'+esc(f.tier)+'</span><span>Tier '+esc(f.tier)+'</span><span>· '+esc(f.city||"–")+'</span><span>· '+esc(f.segment||"–")+'</span><span style="color:var(--mut)">· '+esc(f.lead_id||"")+'</span></div>';
+  if(det.length)h+='<dl class="detail">'+det.map(([k,x])=>'<dt>'+esc(k)+'</dt><dd>'+esc(typeof x==="object"?JSON.stringify(x):x)+'</dd>').join("")+'</dl>';
+  h+='<h3>Source'+(srcs.length>1?'s ('+srcs.length+')':'')+'</h3>';
+  if(!srcs.length)h+='<div class="nosrc">No source recorded for this fact.</div>';
+  srcs.forEach((s,i)=>{
+    const u=s.url_highlight||s.url;
+    h+='<div class="src">'+(s.quote?'<blockquote>'+highlightQuote(s.quote,f.shown)+'</blockquote>':'<div class="nosrc" style="margin-bottom:6px">No quote stored.</div>')+
+      '<div class="sm">'+(s.evidence_date?'<span>Evidence date: <b>'+esc(s.evidence_date)+'</b></span>':'')+(s.date_read?'<span>Read: '+esc(s.date_read)+'</span>':'')+(s.page_title?'<span>'+esc(s.page_title)+'</span>':'')+'</div>'+
+      (u?'<a class="open" data-src="'+i+'" href="'+esc(safeUrl(u))+'" target="_blank" rel="noopener noreferrer">Open source ↗'+(i===0?' <small>(o)</small>':'')+'</a><span class="url">'+esc(s.url||"")+'</span>':'<span class="nosrc">No URL</span>')+
+      (s.stored_text?'<details><summary>Stored page text</summary><pre>'+esc(s.stored_text)+'</pre></details>':'')+'</div>';
+  });
+  const oth=f.other_values||[];
+  if(oth.length)h+='<h3>Other values seen</h3><ul class="others">'+oth.map(o=>'<li><b>'+esc(o.value)+'</b>'+(o.date?' <span style="color:var(--mut)">('+esc(o.date)+')</span>':'')+(o.url?' <a href="'+esc(safeUrl(o.url))+'" target="_blank" rel="noopener noreferrer">link ↗</a>':'')+'</li>').join("")+'</ul>';
+  h+='</div>';
+  h+='<div class="vbar"><div class="vbtns" role="group" aria-label="Verdict">'+VERDICTS.map((k,i)=>'<button type="button" class="vb '+k+(v.verdict===k?" sel":"")+'" data-v="'+k+'" aria-pressed="'+(v.verdict===k)+'"><span class="ic">'+VICON[k]+'</span>'+VLABEL[k]+'<kbd>'+(i+1)+'</kbd></button>').join("")+'</div>'+
+    '<div class="vfields"><div id="cvwrap" class="full"'+((v.verdict==="partial"||v.verdict==="incorrect")?'':' hidden')+'><label for="cv">Correct value (what it should be)</label><input id="cv" type="text" autocomplete="off" value="'+esc(cvVal)+'"></div>'+
+    '<div class="full"><label for="note">Note (<kbd class="k">n</kbd> to focus, Enter saves)</label><input id="note" type="text" autocomplete="off" value="'+esc(noteVal)+'"></div></div>'+
+    '<div class="vopts"><label><input type="checkbox" id="aa"'+(S.autoAdvance?' checked':'')+'> Auto-advance to next unverified</label><span><button class="btn" type="button" id="prev">← Prev</button> <button class="btn" type="button" id="next">Next →</button></span></div></div>';
+  pane.innerHTML=h;
+}
+function safeUrl(u){u=String(u||"");return /^https?:\/\//i.test(u)?u:"#";}
+
+$("#app").addEventListener("click",e=>{
+  const vb=e.target.closest(".vb"); if(vb){setVerdict(vb.dataset.v);return;}
+  if(e.target.id==="next")go(1); if(e.target.id==="prev")go(-1);
+  const o=e.target.closest(".open"); if(o)S.openedSrc[S.cur]=true;
+});
+$("#app").addEventListener("change",e=>{if(e.target.id==="aa")S.autoAdvance=e.target.checked;});
+$("#app").addEventListener("input",e=>{
+  if(e.target.id==="note"||e.target.id==="cv"){const d=S.drafts[S.cur]||(S.drafts[S.cur]={});d[e.target.id==="note"?"note":"correct_value"]=e.target.value;}
+});
+$("#app").addEventListener("focusout",e=>{ // save text edits on blur when a verdict exists
+  if((e.target.id==="note"||e.target.id==="cv")&&S.drafts[S.cur]&&S.verdicts[S.cur]&&S.verdicts[S.cur].verdict){commitText();}
+});
+$("#app").addEventListener("keydown",e=>{
+  if((e.target.id==="note"||e.target.id==="cv")&&e.key==="Enter"){e.preventDefault();e.target.blur();commitText(true);}
+});
+function commitText(){const id=S.cur;if(!id)return;const v=S.verdicts[id];const dr=S.drafts[id];if(!dr||!v||!v.verdict)return;
+  if((dr.note==null||dr.note===(v.note||""))&&(dr.correct_value==null||dr.correct_value===(v.correct_value||"")))return;
+  saveVerdict(id);}
+
+function go(dir){
+  const l=visible(); if(!l.length)return; const i=l.findIndex(f=>f.id===S.cur);
+  select(l[(i+dir+l.length)%l.length].id);
+}
+function setVerdict(v){
+  const id=S.cur; if(!id)return;
+  const prev=S.verdicts[id]&&S.verdicts[id].verdict;
+  const note=$("#note"),cv=$("#cv");
+  const d=S.drafts[id]||(S.drafts[id]={}); if(note)d.note=note.value; if(cv)d.correct_value=cv.value;
+  const nv=prev===v?null:v;
+  // optimistic
+  if(nv)S.verdicts[id]={verdict:nv,note:d.note||"",correct_value:(nv==="partial"||nv==="incorrect")?(d.correct_value||""):"",ts:new Date().toISOString()};else delete S.verdicts[id];
+  if(nv!=="partial"&&nv!=="incorrect"){d.correct_value="";}
+  saveVerdict(id);
+  const advance=nv&&S.autoAdvance&&!(nv==="partial"||nv==="incorrect");
+  renderChrome();
+  if(advance){const nx=nextUnverified(visibleAfterVerdict(id),S.verdicts,id,1);if(nx&&nx!==id){select(nx);return;}}
+  renderCard();
+  if(nv==="partial"||nv==="incorrect"){const c=$("#cv");if(c)c.focus();}
+}
+function visibleAfterVerdict(id){ // keep current item in the list for navigation even if the state filter would drop it
+  const l=visible(); if(!l.some(f=>f.id===id)){const f=S.facts.find(x=>x.id===id);if(f){const all=applyFilters(S.facts,Object.assign({},S.verdicts,{[id]:{}}),S.flt);return all;}} return l;}
+
+/* ---------- summary ---------- */
+function pct(x){return x==null?"–":(100*x).toFixed(0)+"%";}
+function accRow(label,items){
+  const a=accuracy(items,S.verdicts);
+  const cls=a.acc==null?"":a.acc<0.6?"lo":a.acc<0.85?"mid":"";
+  return '<tr><td>'+esc(label)+'</td><td>'+items.length+'</td><td>'+a.done+'</td><td>'+a.correct+'</td><td>'+a.partial+'</td><td>'+a.incorrect+'</td><td>'+a.cant+'</td><td><b>'+pct(a.acc)+'</b></td><td class="b"><div class="ab" role="img" aria-label="accuracy '+pct(a.acc)+'"><i class="'+cls+'" style="width:'+(a.acc==null?0:100*a.acc)+'%"></i></div></td></tr>';
+}
+function accTable(title,groups,order){
+  const keys=order||[...groups.keys()].sort((a,b)=>String(a).localeCompare(String(b),"de"));
+  return '<h2>'+esc(title)+'</h2><table><thead><tr><th>'+esc(title.replace(/^By /,""))+'</th><th>Facts</th><th>Done</th><th>✓</th><th>½</th><th>✗</th><th>?</th><th>Accuracy</th><th></th></tr></thead><tbody>'+
+    keys.filter(k=>groups.has(k)).map(k=>accRow(k,groups.get(k))).join("")+'</tbody></table>';
+}
+function covTable(title,pop,smp,labelFn){
+  pop=pop||{};smp=smp||{};
+  const keys=uniqSorted([...Object.keys(pop),...Object.keys(smp)]);
+  const pt=keys.reduce((s,k)=>s+(pop[k]||0),0)||1, st=keys.reduce((s,k)=>s+(smp[k]||0),0)||1;
+  return '<h2>'+esc(title)+'</h2><table><thead><tr><th>'+esc(title.replace(/^Coverage: /,""))+'</th><th>Population</th><th>Pop. %</th><th>Sample</th><th>Sample %</th><th>Diff (pp)</th><th></th></tr></thead><tbody>'+
+   keys.map(k=>{const pp=100*(pop[k]||0)/pt,sp=100*(smp[k]||0)/st,d=sp-pp;
+    return '<tr><td>'+esc(labelFn?labelFn(k):k)+'</td><td>'+(pop[k]||0)+'</td><td>'+pp.toFixed(1)+'%</td><td>'+(smp[k]||0)+'</td><td>'+sp.toFixed(1)+'%</td><td class="diff'+(Math.abs(d)>=10?' warn':'')+'">'+(d>=0?"+":"")+d.toFixed(1)+'</td>'+
+    '<td class="b"><div class="cov" aria-hidden="true" title="top: population, bottom: sample"><i style="width:'+Math.min(100,pp)+'%;background:#9aa7bd"></i></div><div class="cov" aria-hidden="true"><i style="width:'+Math.min(100,sp)+'%;background:var(--accent)"></i></div></td></tr>';}).join("")+'</tbody></table>';
+}
+function renderSummary(){
+  const pane=$("#pane"); if(!pane)return;
+  const m=S.meta, a=accuracy(S.facts,S.verdicts);
+  const byType=groupBy(S.facts,f=>f.type), byTier=groupBy(S.facts,f=>f.tier), byCity=groupBy(S.facts,f=>f.city), byGroup=groupBy(S.facts,f=>groupOf(f));
+  const typeOrder=[...(m.types||[]).map(t=>t.key),...byType.keys()].filter((k,i,arr)=>arr.indexOf(k)===i);
+  const pop=m.population||{},smp=m.sample||{};
+  let h='<div class="sum"><h2 style="margin-top:0">Overall</h2><p>'+a.done+' of '+S.facts.length+' facts verified &middot; accuracy <b>'+pct(a.acc)+'</b> (correct = 1, partial = 0.5, incorrect = 0; can\'t check excluded: '+a.cant+')'+
+   '. Run '+esc(m.run||"?")+', '+esc(m.n_leads||"?")+' leads, seed '+esc(m.seed==null?"?":m.seed)+', generated '+esc(m.generated_at||"?")+'.</p>';
+  h+=accTable("By group",byGroup,["kpi","contact","extra"]);
+  // by type with label
+  h+='<h2>By type</h2><table><thead><tr><th>Type</th><th>Facts</th><th>Done</th><th>✓</th><th>½</th><th>✗</th><th>?</th><th>Accuracy</th><th></th></tr></thead><tbody>'+
+    typeOrder.filter(k=>byType.has(k)).map(k=>{const t=TYPES[k];return accRow((t?t.label:k)+(t&&t.kpi!=null?" (KPI "+t.kpi+")":""),byType.get(k));}).join("")+'</tbody></table>';
+  h+=accTable("By tier",byTier,["A","B","C","D"]);
+  h+=accTable("By city",byCity);
+  h+='<h2 style="margin-top:34px;border-top:1px solid var(--line);padding-top:16px">Sample vs population coverage</h2><div class="legend"><span style="--c:#9aa7bd">Population share</span><span style="--c:var(--accent)">Sample share</span><span class="warn">Red diff: 10 pp or more</span></div>';
+  h+=covTable("Coverage: Tier",pop.by_tier,smp.by_tier)+covTable("Coverage: City",pop.by_city,smp.by_city)+covTable("Coverage: Type",pop.by_type,smp.by_type,k=>(TYPES[k]?TYPES[k].label:k));
+  h+='</div>';
+  pane.innerHTML=h;
+}
+
+/* ---------- view switching & export ---------- */
+function setView(v){
+  S.view=v; $("#tabV").classList.toggle("on",v==="verify"); $("#tabS").classList.toggle("on",v==="summary");
+  if(!S.facts.length)return;
+  if(v==="summary"){renderSummary();}else{renderCard();}
+  const asd=$("aside"); if(asd)asd.style.display=v==="summary"?"none":"";
+}
+$("#tabV").addEventListener("click",()=>setView("verify"));
+$("#tabS").addEventListener("click",()=>setView("summary"));
+$("#btnExport").addEventListener("click",()=>{
+  if(S.server){location.href="/api/export.csv";return;}
+  const blob=new Blob([JSON.stringify({meta:S.meta,verdicts:S.verdicts},null,1)],{type:"application/json"});
+  const a=document.createElement("a");a.href=URL.createObjectURL(blob);a.download="verdicts.json";document.body.appendChild(a);a.click();a.remove();
+});
+$("#btnHelp").addEventListener("click",()=>$("#help").showModal());
+$("#helpClose").addEventListener("click",()=>$("#help").close());
+
+document.addEventListener("keydown",e=>{
+  if(e.ctrlKey||e.metaKey||e.altKey)return;
+  if($("#help").open)return;
+  const tg=e.target, typing=tg&&(tg.tagName==="INPUT"&&tg.type!=="checkbox"||tg.tagName==="TEXTAREA"||tg.tagName==="SELECT");
+  if(typing){ if(e.key==="Escape"){tg.blur();} return; }
+  if(!S.facts.length)return;
+  const k=e.key;
+  if(k==="?"){$("#help").showModal();e.preventDefault();return;}
+  if(k==="s"){setView(S.view==="summary"?"verify":"summary");return;}
+  if(k==="/"){const q=$("#fq");if(q){e.preventDefault();q.focus();}return;}
+  if(S.view!=="verify")return;
+  if(VKEY[k]){e.preventDefault();setVerdict(VKEY[k]);}
+  else if(k==="o"){const a=document.querySelector(".open");if(a){S.openedSrc[S.cur]=true;window.open(a.href,"_blank","noopener,noreferrer");}}
+  else if(k==="j"||k==="ArrowRight"){if(tg.tagName==="BUTTON"&&k!=="j"&&!tg.classList.contains("row")&&!tg.classList.contains("vb")){}e.preventDefault();go(1);}
+  else if(k==="k"||k==="ArrowLeft"){e.preventDefault();go(-1);}
+  else if(k==="n"){const n=$("#note");if(n){e.preventDefault();n.focus();}}
+});
+
+if(typeof document!=="undefined"&&typeof window!=="undefined"&&!window.__NOBOOT)loadAll();
+</script>
+</body>
+</html>
