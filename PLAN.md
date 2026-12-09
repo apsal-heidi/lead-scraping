@@ -562,6 +562,18 @@ scores, and sales decides whom to filter.
    - A personal number must differ from the office main line and appear in the same quote as the
      person's name.
    - The known traps (section 6) are coded as rules.
+   - **Write-time rules** (9 Dec 2026, after the validation run):
+     - Every contact write path reads the printed title next to, below or before the name
+       ("Vertreten durch: …", "(Geschäftsführung)"). Impressum labels, qualifications and company
+       names are removed from the role text; the surname rule applies.
+     - HR/Talent, Kommunikation/PR/Marketing and IT are staff. A model "staff" with a printed
+       decision title is upgraded (not caretakers).
+     - KPI 1 parses Tsd/Tausend/Mio and rejects references, single buildings or quarters,
+       thresholds, sub-networks and built units, with a reason.
+     - Every phone goes through one gate (upsert_leads, OSM, channels, contacts): fixes +4949, a
+       trunk 0 after +49 and (0); drops dates and numbers without area code.
+     - Numbers from data-protection, authority or emergency pages, or from other businesses, are
+       third_party, never Telefon Zentrale.
 5. **Non-target website check:** if the extracted services show commercial-only, cleaning-only, metering services, or no property management at
    all (another business; only when no residential segment or building manager was found), the lead moves to the
    Excluded tab with the quote as the reason. Caretaker firms get their `caretaker_check` role
@@ -718,9 +730,23 @@ scores, and sales decides whom to filter.
      from. Never written to `email`, never treated as evidence, **never part of Access (2.4)**,
      no call-note point.
 
+8c. **Safety net** (9 Dec 2026; code only, `step_guard`): runs the phone safety net (the phone gate
+   on stored rows, third-party relabel, numbers shared by 3+ leads with different domains that none
+   prints on its own Impressum/Kontakt page) and the role repair (`roles.repair`). Runs after the
+   channel scan, after Deep, and before every score and export. Only fixes stored data, no model or
+   web calls; idempotent; about 1 s per 6,000 leads; every change logged in `data/reports/`.
+
 **After each pass**
 
 9. **Score:** Fit, Access, tier and research gaps (2.4); call notes (2.5).
+   - **Audit** (9 Dec 2026, `lead_scraper.audit`) after score and export.
+     - **Hard checks:** bad phone formats; a number shared by 3+ unrelated leads; a label,
+       qualification, company name or non-target department as the shown contact. Any hit prints
+       "AUDIT FAILED" and the run exits with code 2.
+     - **Soft checks** (reported only): office numbers from privacy or emergency pages; a
+       non-decision contact shown while a decision maker exists; a CEO-like title on the page for a
+       contact stored as staff; an implausible or reference-like portfolio.
+     - Reports: `data/reports/audit-<batch>-<ts>.md/.csv`.
 10. **Publish** to the Google Sheet (5.3).
 11. **Check** (people, see 5.0).
 
