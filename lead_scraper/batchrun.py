@@ -3,9 +3,14 @@
     extract_batch(db, lead_ids, pass_='qualify')    # build -> submit -> poll -> ingest -> sync fallback
 
 Web searches stay synchronous. Jobs are persisted in table batch_jobs, so a crashed run resumes by
-ingesting a finished batch instead of submitting again. After LS_BATCH_WAIT_MIN minutes the batch is
-cancelled, finished requests are ingested and the rest runs synchronously (threaded), so one run never
-waits on a long tail. A request that failed or expired is retried once synchronously.
+ingesting a finished batch instead of submitting again. After LS_BATCH_WAIT_MIN minutes (default 60, one
+shared deadline for all parts) the batches are cancelled, finished requests are ingested and the rest runs
+synchronously (threaded), so one run never waits on a long tail. A request that failed or expired is retried
+once synchronously.
+
+Big runs are split into several batch files (LS_BATCH_MAX_REQ requests / LS_BATCH_MAX_MB per file, OpenAI
+allows 50,000 / 200 MB). A part that fails with token_limit_exceeded (org enqueued-token limit) is resubmitted
+once after the other parts are finished, inside the same deadline.
 """
 from __future__ import annotations
 
@@ -18,7 +23,9 @@ from pathlib import Path
 from . import core, extract
 
 BATCH_MIN_LEADS = int(os.environ.get('LS_BATCH_MIN_LEADS', 20))     # smaller runs stay synchronous
-WAIT_MIN = float(os.environ.get('LS_BATCH_WAIT_MIN', 15))
+WAIT_MIN = float(os.environ.get('LS_BATCH_WAIT_MIN', 60))
+MAX_REQ = int(os.environ.get('LS_BATCH_MAX_REQ', 2000))          # requests per batch file
+MAX_MB = float(os.environ.get('LS_BATCH_MAX_MB', 150))           # bytes per batch file (OpenAI: 200 MB)
 POLL_S = float(os.environ.get('LS_BATCH_POLL_S', 30))
 USE_BATCH = os.environ.get('LS_BATCH', 'auto')       # '1' always, '0' never, 'auto' from BATCH_MIN_LEADS
 CANCEL_GRACE_S = float(os.environ.get('LS_BATCH_CANCEL_GRACE_S', 120))
@@ -54,28 +61,96 @@ def submit(db, client, input_path: Path, step: str, round_: int = 0) -> str:
     return b.id
 
 
+def split_parts(items, max_req: int | None = None, max_mb: float | None = None) -> list[list]:
+    """Split request lines (JSONL strings or dicts) into ordered parts of <= max_req requests and <= max_mb
+    bytes (UTF-8, incl. newline). A single request over the size limit gets a part of its own."""
+    max_req, limit = max_req or MAX_REQ, int((max_mb or MAX_MB) * 1024 * 1024)
+    parts, cur, size = [], [], 0
+    for it in items:
+        n = len((it if isinstance(it, str) else json.dumps(it, ensure_ascii=False)).encode('utf-8')) + 1
+        if cur and (len(cur) >= max_req or size + n > limit):
+            parts.append(cur)
+            cur, size = [], 0
+        cur.append(it)
+        size += n
+    return parts + [cur] if cur else parts
+
+
+def _line_str(it) -> str:
+    return it if isinstance(it, str) else json.dumps(it, ensure_ascii=False)
+
+
+def _token_limited(b) -> bool:
+    """Batch failed on the org's enqueued-token limit (errors.data[*].code == token_limit_exceeded)."""
+    data = getattr(getattr(b, 'errors', None), 'data', None) or []
+    return any((getattr(e, 'code', None) or (e.get('code') if isinstance(e, dict) else None)) == 'token_limit_exceeded'
+               for e in data)
+
+
+def wait_many(db, client, ids, wait_min: float = WAIT_MIN, poll_s: float = POLL_S, sleep=time.sleep,
+              clock=time.monotonic, t0: float | None = None, final: dict | None = None) -> dict[str, tuple[list[dict], bool]]:
+    """Poll all batches with ONE shared deadline (t0 + wait_min). Past it every unfinished batch is cancelled;
+    one stuck in 'cancelling' longer than CANCEL_GRACE_S returns ([], False). Returns {id: (lines, complete)};
+    final (optional) is filled with the last batch object per id."""
+    t0 = clock() if t0 is None else t0
+    pending, cancelled, res = list(dict.fromkeys(ids)), {}, {}
+    while pending:
+        now = clock()
+        for bid in list(pending):
+            b = client.batches.retrieve(bid)
+            if final is not None:
+                final[bid] = b
+            if b.status in DONE:
+                lines = _lines(client, getattr(b, 'output_file_id', None)) + _lines(client, getattr(b, 'error_file_id', None))
+                db.execute('UPDATE batch_jobs SET status=? WHERE id=?', (b.status, bid))
+                db.commit()
+                res[bid] = (lines, b.status == 'completed' and bid not in cancelled)
+                pending.remove(bid)
+            elif bid not in cancelled and now - t0 > wait_min * 60:
+                client.batches.cancel(bid)
+                cancelled[bid] = now
+            elif bid in cancelled and now - cancelled[bid] > CANCEL_GRACE_S:
+                # 'cancelling' can last many minutes (seen 8 Dec 2026: 10 min): do not wait for it; run all of
+                # this batch's requests synchronously (finished ones are lost, but the wait is bounded)
+                res[bid] = ([], False)
+                pending.remove(bid)
+        if pending:
+            sleep(poll_s if not cancelled else min(poll_s, 5))
+    return res
+
+
 def wait(db, client, batch_id: str, wait_min: float = WAIT_MIN, poll_s: float = POLL_S,
          sleep=time.sleep, clock=time.monotonic) -> tuple[list[dict], bool]:
     """Poll until done. Returns (result lines, complete). Past wait_min the batch is cancelled and the
     lines finished so far are returned with complete=False."""
-    t0, cancelled = clock(), False
-    while True:
-        b = client.batches.retrieve(batch_id)
-        status = b.status
-        if status in DONE:
-            break
-        if not cancelled and clock() - t0 > wait_min * 60:
-            client.batches.cancel(batch_id)
-            cancelled, t_cancel = True, clock()
-        elif cancelled and clock() - t_cancel > CANCEL_GRACE_S:
-            # 'cancelling' can last many minutes (seen 8 Dec 2026: 10 min): do not wait for it; run all of
-            # this batch's requests synchronously (finished ones are lost, but the wait is bounded)
-            return [], False
-        sleep(poll_s if not cancelled else min(poll_s, 5))
-    lines = _lines(client, getattr(b, 'output_file_id', None)) + _lines(client, getattr(b, 'error_file_id', None))
-    db.execute('UPDATE batch_jobs SET status=? WHERE id=?', (status, batch_id))
+    return wait_many(db, client, [batch_id], wait_min, poll_s, sleep, clock)[batch_id]
+
+
+def run_parts(db, client, paths: list[Path], step: str, wait_min: float, poll_s: float, sleep, clock,
+              meta_paths: dict | None = None) -> dict[Path, tuple[str, list[dict]]]:
+    """Submit every part file, wait on all with one shared deadline, resubmit a part once if it hit the
+    token limit. Returns {path: (batch_id, lines)}; lines are what came back (maybe empty)."""
+    t0, jobs, out = clock(), {}, {}
+    for p in paths:
+        jobs[p] = submit(db, client, p, step)
+        if meta_paths:
+            db.execute('UPDATE batch_jobs SET meta_path=? WHERE id=?', (str(meta_paths[p]), jobs[p]))
     db.commit()
-    return lines, status == 'completed' and not cancelled
+    final: dict = {}
+    res = wait_many(db, client, list(jobs.values()), wait_min, poll_s, sleep, clock, t0, final)
+    for p, j in jobs.items():
+        out[p] = (j, res[j][0])
+    again = [p for p, j in jobs.items() if _token_limited(final.get(j)) and getattr(final[j], 'status', '') == 'failed']
+    if again and clock() - t0 <= wait_min * 60:         # the old rows are 'failed' now, so submit() sends anew
+        jobs2 = {p: submit(db, client, p, step) for p in again}
+        for p in again:
+            if meta_paths:
+                db.execute('UPDATE batch_jobs SET meta_path=? WHERE id=?', (str(meta_paths[p]), jobs2[p]))
+        db.commit()
+        res2 = wait_many(db, client, list(jobs2.values()), wait_min, poll_s, sleep, clock, t0)
+        for p, j in jobs2.items():
+            out[p] = (j, res2[j][0])
+    return out
 
 
 def extract_batch(db, lead_ids, pass_: str = 'qualify', client=None, guard=None, workers: int = 4,
@@ -92,19 +167,30 @@ def extract_batch(db, lead_ids, pass_: str = 'qualify', client=None, guard=None,
     results = []
     todo_sync: list[str] = []
     if sent:
-        job = submit(db, client, path, f'extract_{pass_}')
-        db.execute('UPDATE batch_jobs SET meta_path=? WHERE id=?', (str(meta_path), job))
-        db.commit()
-        lines, _complete = wait(db, client, job, wait_min, poll_s, sleep, clock)
-        out_path = path.with_suffix('.out.jsonl')
-        out_path.write_text('\n'.join(json.dumps(x, ensure_ascii=False) for x in lines), encoding='utf-8')
-        db.execute('UPDATE batch_jobs SET output_path=? WHERE id=?', (str(out_path), job))
-        db.commit()
-        ing = extract.ingest_batch_results(db, out_path, meta_path, today=today) if lines else []
-        got = {r['lead_id'] for r in ing if not r.get('error')}
-        results += [r for r in ing if not r.get('error')]
-        db.execute("UPDATE batch_jobs SET status='ingested' WHERE id=?", (job,))
-        db.commit()
+        raw = path.read_text(encoding='utf-8').splitlines()
+        chunks = split_parts([x for x in raw if x.strip()])
+        parts = {path: meta_path}                   # one part: same file names as before (resume)
+        if len(chunks) > 1:
+            parts = {}
+            for n, ch in enumerate(chunks, 1):
+                pp = path.with_name(f'{path.stem}-p{n}.jsonl')
+                pp.write_text('\n'.join(ch) + '\n', encoding='utf-8')
+                mp = pp.with_suffix('.meta.json')
+                cids = {json.loads(x)['custom_id'] for x in ch}
+                mp.write_text(json.dumps({c: m for c, m in metas.items() if c in cids}, ensure_ascii=False))
+                parts[pp] = mp
+        done = run_parts(db, client, list(parts), f'extract_{pass_}', wait_min, poll_s, sleep, clock, parts)
+        got = set()
+        for pp, (job, lines) in done.items():
+            out_path = pp.with_suffix('.out.jsonl')
+            out_path.write_text('\n'.join(json.dumps(x, ensure_ascii=False) for x in lines), encoding='utf-8')
+            db.execute('UPDATE batch_jobs SET output_path=? WHERE id=?', (str(out_path), job))
+            db.commit()
+            ing = extract.ingest_batch_results(db, out_path, parts[pp], today=today) if lines else []
+            got |= {r['lead_id'] for r in ing if not r.get('error')}
+            results += [r for r in ing if not r.get('error')]
+            db.execute("UPDATE batch_jobs SET status='ingested' WHERE id=?", (job,))
+            db.commit()
         # unfinished (cancelled / expired / not returned) or failed per request: synchronous, once
         todo_sync = [l for l in sent if l not in got]
     if todo_sync:
@@ -145,7 +231,7 @@ def extract_stage(db, jobs: list[dict], stage: str, run_key: str, client=None, w
                   today=None) -> dict:
     """Deep extraction of many leads in ONE batch. jobs: [{'lead_id', 'ids', 'kw'}] with kw as for
     extract.extract_lead_deep (deep_mode, model, budget_split). Unfinished, failed or expired requests are
-    run synchronously once. Returns {'errors': {lead_id: msg}, 'requests', 'batch_ok', 'sync', 'seconds'}."""
+    run synchronously once. Returns {'errors': {lead_id: msg}, 'requests', 'batch_ok', 'sync', 'seconds', 'batches'}."""
     client = client or core.openai_client()
     db.execute(DDL)
     t0 = clock()
@@ -162,15 +248,21 @@ def extract_stage(db, jobs: list[dict], stage: str, run_key: str, client=None, w
             cid = f'{lid}|deep|{stage}|{k}'
             meta[cid] = {'lead_id': lid, 'page_ids': g, 'deep_mode': kw.get('deep_mode'), 'model': kw.get('model')}
             reqs.append({'custom_id': cid, 'method': 'POST', 'url': '/v1/responses', 'body': extract.request_body(prep)})
-    out = {'errors': {}, 'requests': len(reqs), 'batch_ok': 0, 'sync': 0, 'seconds': 0.0}
+    out = {'errors': {}, 'requests': len(reqs), 'batch_ok': 0, 'sync': 0, 'seconds': 0.0, 'batches': 0}
     if not reqs:
         return out
     extract.BATCH_DIR.mkdir(parents=True, exist_ok=True)
-    path = extract.BATCH_DIR / f'deep-{run_key}-{stage}.jsonl'
-    path.write_text('\n'.join(json.dumps(r, ensure_ascii=False) for r in reqs) + '\n', encoding='utf-8')
-    path.with_suffix('.meta.json').write_text(json.dumps(meta, ensure_ascii=False))
-    job = submit(db, client, path, f'extract_deep_{stage}')
-    lines, _ = wait(db, client, job, wait_min, poll_s, sleep, clock)
+    chunks = split_parts([json.dumps(r, ensure_ascii=False) for r in reqs])
+    parts = {}
+    for n, ch in enumerate(chunks, 1):
+        pp = extract.BATCH_DIR / f"deep-{run_key}-{stage}{f'-p{n}' if len(chunks) > 1 else ''}.jsonl"
+        pp.write_text('\n'.join(ch) + '\n', encoding='utf-8')
+        cids = {json.loads(x)['custom_id'] for x in ch}
+        pp.with_suffix('.meta.json').write_text(json.dumps({c: m for c, m in meta.items() if c in cids}, ensure_ascii=False))
+        parts[pp] = None
+    out['batches'] = len(parts)
+    ran = run_parts(db, client, list(parts), f'extract_deep_{stage}', wait_min, poll_s, sleep, clock)
+    lines = [x for _, ls in ran.values() for x in ls]
     done = set()
     for rec in lines:
         cid, info = rec.get('custom_id', ''), meta.get(rec.get('custom_id', ''))
@@ -187,7 +279,8 @@ def extract_stage(db, jobs: list[dict], stage: str, run_key: str, client=None, w
         except Exception:  # noqa: BLE001 - this request goes to the synchronous retry
             continue
         done.add(cid)
-    db.execute("UPDATE batch_jobs SET status='ingested' WHERE id=?", (job,))
+    for job, _ in ran.values():
+        db.execute("UPDATE batch_jobs SET status='ingested' WHERE id=?", (job,))
     db.commit()
     out['batch_ok'] = len(done)
     redo = [c for c in meta if c not in done]
