@@ -18,6 +18,8 @@ from collections import Counter
 from dataclasses import dataclass, field
 from datetime import date, datetime
 
+from . import roles
+from .channels import role_from_title
 from .core import (BILLING, CONTRACT_SIGNAL, METER_SETUP, PHONE_TYPE, QUALIFIER, ROLES, SCOPE,
                    SEGMENTS, UNIT_TYPE, norm, phone_key)
 
@@ -919,16 +921,46 @@ def check_contact(item: dict, ctx: Ctx) -> dict:
         out['historical'] = 1
         out['notes'].append(f'page older than 5 years ({a.page.page_date})')
 
+    # Card window: on team grids name, role, phone and e-mail are often separate elements, so the title
+    # and the phone may sit in the next few blocks. Look at up to 3 following blocks, stopping at a block
+    # that names another contact or is long running text (PLAN 2.2 "same quote" = one contact card).
+    window = []
+    others = [n for n in ctx.names if n and name_key(n) != name_key(out['person'])]
+    for b in a.page.next_blocks(a.block_id, 3):
+        if any(name_in(b, o) for o in others) or len(b.split()) > 60:
+            break
+        window.append(b)
     context = [q, a.block, *reversed(a.page.prev_blocks(a.block_id))]   # nearest first
     rt = item.get('role_text')
     if rt:
-        if any(contains(t, rt) for t in context):
+        hit = next((t for t in [*context, *window] if contains(t, rt)), None)
+        if hit is not None:
             out['role_text'] = norm(rt)
-        else:
-            out['notes'].append('role text not on page near the name')
+        else:                                       # close wording: Geschäftsführung ~ Geschäftsführer, Leitung ~ Leiter
+            hit = next((t for t in [*context, *window] if roles.close_wording(rt, t)), None)
+            if hit is not None:
+                out['role_text'] = norm(roles.printed_form(rt, hit))
+                out['notes'].append(f'role text {norm(rt)!r} matched by stem on the page')
+            else:
+                out['notes'].append('role text not on page near the name')
+    if not out['role_text']:                        # the printed title right after / below the name
+        found = roles.find_title(out['person'], q, [a.block], window)
+        if found:
+            out['role_text'], out['role'] = norm(found), role_from_title(found)
+            out['notes'].append(f'role text {found!r} read from the page next to the name')
+    if out['role_text'] and not contains(q, out['role_text']):      # title printed below the name: the quote shows it
+        for i, wb in enumerate(window):
+            if contains(wb, out['role_text']) or roles.close_wording(out['role_text'], wb):
+                out['quote'] = q = norm(' · '.join([q, *window[:i + 1]]))
+                out['notes'].append('role text from the following blocks of the same card')
+                break
     if out['role'] != 'staff' and not out['role_text']:
         out['notes'].append(f'role {out["role"]} downgraded to staff: no role text near the name')
         out['role'] = 'staff'
+    r_, t_, notes_ = roles.clean_role(out['person'], out['role'], out['role_text'], ctx.lead.get('name') or '',
+                                      ctx.lead.get('city') or '')
+    out['notes'] += notes_
+    out['role'], out['role_text'] = r_, t_ or None
     if out['role'] != 'staff' and has(TRAINEE_WORDS, out['role_text'] or ''):
         out['notes'].append(f'role {out["role"]} downgraded to staff: trainee or apprentice')
         out['role'] = 'staff'
@@ -942,16 +974,6 @@ def check_contact(item: dict, ctx: Ctx) -> dict:
         out['mgmt_type'] = mt
     elif mt:
         out['notes'].append(f'mgmt_type {mt} not stated near the name')
-
-    # Card window: on team grids name, role, phone and e-mail are often separate elements, so the
-    # phone may sit in the next few blocks. Look at up to 3 following blocks, stopping at a block
-    # that names another contact or is long running text (PLAN 2.2 "same quote" = one contact card).
-    window = []
-    others = [n for n in ctx.names if n and name_key(n) != name_key(out['person'])]
-    for b in a.page.next_blocks(a.block_id, 3):
-        if any(name_in(b, o) for o in others) or len(b.split()) > 60:
-            break
-        window.append(b)
 
     def _widen(found_in):
         for i in range(len(window)):

@@ -201,10 +201,42 @@ def digits(s: str | None) -> str:
     return re.sub(r'\D', '', s or '')
 
 
+# real 049x area codes (Ostfriesland / Emsland): "+49 4921 ..." must not be read as a doubled country code
+_REAL_049 = re.compile(r'^(?:491|492\d|493[1-9]|494[1-9]|495\d|496[1-8]|497[1-7])')
+_SEPS = r'[\s\-\u2013/.]*'
+
+
+def normalize_phone(raw: str | None, postcode: str | None = None) -> str | None:
+    """Printed phone number repaired: doubled country code ('+4949 211 ...' -> '+49 211 ...', unless the lead's
+    postcode is in the 049x area-code region (26xxx / 49xxx) or, without a postcode, the rest is a real 049x number)
+    and a trunk 0 after the country code ('+49 0211', '+ 049 211', '+49 (0) 211' -> '+49 211').
+    A number that needs neither is returned unchanged."""
+    if not raw or not raw.strip():
+        return raw
+    s = re.sub(r'\(\s*0\s*\)', ' ', raw.strip())
+    m = re.match(r'^\+\s*0?49(?P<rest>.*)$', s, re.S)
+    if not m:
+        return raw
+    rest = m.group('rest')
+    changed = s != raw.strip() or bool(re.match(r'^\+\s*049', s))
+    if re.match(rf'^{_SEPS}0+{_SEPS}\d', rest):                       # trunk 0 after the country code
+        rest, changed = re.sub(rf'^{_SEPS}0+', '', rest), True
+    d = re.sub(r'\D', '', rest)
+    if d.startswith('49') and len(d) >= 8:                              # doubled country code
+        pc = re.sub(r'\D', '', postcode or '')
+        genuine = pc[:2] in ('26', '49') if len(pc) >= 2 else bool(_REAL_049.match(d))
+        if not genuine:
+            rest, changed = re.sub(rf'^{_SEPS}49', '', rest, count=1), True
+            rest = re.sub(rf'^{_SEPS}0+(?={_SEPS}\d)', '', rest)
+    return '+49' + (' ' if ' ' in raw.strip() else '') + rest.strip() if changed else raw
+
+
 def phone_key(p: str | None) -> str:
-    """Comparable phone key: German national digits, last 9+ digits."""
-    d = digits(p)
-    d = re.sub(r'^(0049|49)', '0', d)
+    """Comparable phone key: German national digits (country code and a trunk 0 after it dropped, a doubled '4949'
+    only when the rest is not a real 049x number)."""
+    if p and p.lstrip().startswith('+'):
+        p = normalize_phone(p)
+    d = re.sub(r'^(0049|49)0*', '0', digits(p))
     return d if len(d) >= 6 else ''
 
 

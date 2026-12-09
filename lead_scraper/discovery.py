@@ -432,7 +432,7 @@ def to_lead(rec: dict, city: City, batch: str) -> dict:
         'city': city.name,
         'state': city.state,
         'website': pick_website(rec.get('websites')),
-        'main_phone': phones[0] if phones else None,
+        'main_phone': core.normalize_phone(phones[0], a.get('postcode')) if phones else None,
         'general_email': emails[0] if emails else None,
         'lat': lat, 'lon': lon,
         'category': tax.get('primary') or rec.get('basic_category'),

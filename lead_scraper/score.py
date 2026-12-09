@@ -13,6 +13,7 @@ from datetime import date
 
 from .context import _city_key, entity_relation, hq_fact
 from .core import SEGMENTS, jdump, norm, now, phone_key, rows
+from .roles import CEO_TITLE, NON_TARGET
 
 # ---------------------------------------------------------------- labels (German, for sales)
 TYPE_LABEL = {'WEG': 'WEG', 'rental': 'Miete', 'own_stock': 'Eigenbestand', 'unbekannt': 'Allgemein'}
@@ -163,11 +164,12 @@ def _load_facts(db, lead_id: str) -> list[dict]:
 
 
 def _load_contacts(db, lead_id: str) -> list[dict]:
-    return rows(db, '''SELECT c.*, p.kind AS page_kind, p.page_date AS page_date, p.fetched_at AS fetched_at
+    got = rows(db, '''SELECT c.*, p.kind AS page_kind, p.page_date AS page_date, p.fetched_at AS fetched_at
                        FROM contacts c LEFT JOIN pages p ON p.id = c.page_id
                        WHERE c.lead_id = ? AND COALESCE(c.status, 'found') = 'found'
                          AND c.role IN ('building_manager', 'billing_staff', 'head_of_department', 'CEO_owner')
                        ORDER BY c.id''', (lead_id,))     # role 'staff' stays in the DB, never on the sheet / in Access
+    return [c for c in got if _role(c) != 'staff']       # HR / communication / IT heads count as staff too
 
 
 # ---------------------------------------------------------------- contract evaluation
@@ -189,6 +191,111 @@ def contract_eval(f: dict, today: date):
     if sig == 'tender':
         return 2, 'Ausschreibung'
     return None
+
+
+# ---------------------------------------------------------------- portfolio (KPI 1)
+WHOLE_GEO_RE = re.compile(r'deutschlandweit|bundesweit|insgesamt|gesamt|in ganz |ganz deutschland|überregional', re.I)
+MANAGE_RE = re.compile(r'verwalt|bewirtschaft|betreu|management', re.I)
+# Text around the number that describes a reference, one building/quarter, a service threshold or a sub-network.
+NOT_PORTFOLIO_RE = re.compile(
+    r'referenz|-viertel|\bviertel\b|im quartier|wärmenetz|fernwärme|glasfaser|angeschlossen|wohnprojekt|wohnanlage'
+    r'|auf einem [^.]*grundstück|entstanden|erstellt|realisiert|bauvorhaben|\bab (?:einer |einem )?(?:weg-?)?(?:mindest\w*|größe|etwa|ca\.?|circa|rund)?'
+    r'\s*\d[\d.]* (?:einheiten|wohnungen|we)\b|mindest(?:größe|bestand|anzahl)|ab einer \w*-?\s*mindest'
+    r'|\b(?:[1-9]|zwei|drei|vier|fünf) (?:\w+ ){0,2}(?:immobilien|häuser|gebäude|objekte)\b', re.I)
+NOT_PORTFOLIO_URL_RE = re.compile(r'referenz', re.I)
+FIRM_RE = re.compile(r'\b(?:wir|uns|unser\w*|derzeit|aktuell|insgesamt)\b', re.I)
+PARENT_RE = re.compile(r'teil (?:des|der|von)|konzern|tochter', re.I)   # a group number of a parent says nothing
+PLAUS_MIN_UNITS = 50          # below this a firm with >=3 named contacts or a housing-company form is implausible
+PLAUS_MIN_CONTACTS = 3
+RECENT_MONTHS = 24            # candidates within this window of the newest one count as "recent"
+SPREAD = 3                    # recent candidates differing by more than this: the larger one wins
+GAP_RATIO = 10                # another company-wide candidate this much larger makes a small number implausible
+HOUSING_FORM_RE = re.compile(r'genossenschaft|\beg\b|wohnungsbau|wohnungsgesellschaft|wohnungsunternehmen|baugenossen', re.I)
+
+
+def _around_number(quote: str, n) -> str:
+    """The part of the quote around the number (long quotes carry several statements)."""
+    n = int(n)
+    for form in (fmt_int(n), str(n), f'{n // 1000}.{n % 1000:03d}' if n >= 1000 else ''):
+        i = quote.find(form) if form else -1
+        if i >= 0:
+            return quote[max(0, i - 110):i + len(form) + 90]
+    return quote[:200]
+
+
+def portfolio_kind(f: dict, lead: dict) -> str:
+    """'company' (valid whole-company number), 'excluded' (reference/building/threshold/sub-network) or 'other'
+    (region/group number that is not the company's total)."""
+    v = f['v']
+    if not isinstance(v.get('number'), (int, float)) or v['number'] <= 0:
+        return 'excluded'
+    quote, geo = norm(f.get('quote')), norm(v.get('geography'))
+    firm_wide = MANAGE_RE.search(quote) and FIRM_RE.search(quote)       # "betreuen wir über 5.000 Einheiten"
+    if NOT_PORTFOLIO_RE.search(_around_number(quote, v['number'])) \
+            or (NOT_PORTFOLIO_URL_RE.search(f.get('url') or '') and not firm_wide) \
+            or re.search(r'viertel|quartier|straße|str\.', geo, re.I):
+        return 'excluded'
+    if v.get('scope') == 'company':
+        return 'company'
+    if v.get('scope') == 'region' and MANAGE_RE.search(quote):      # group scope = another entity: never a candidate
+        city = _city_key(lead.get('city'))
+        if not geo or WHOLE_GEO_RE.search(geo) or (city and city in _city_key(geo) and WHOLE_GEO_RE.search(quote)):
+            return 'company'
+    return 'other'
+
+
+def choose_portfolio(facts: list[dict], lead: dict, contacts: list[dict]) -> dict:
+    """Portfolio size (KPI 1) for Fit, Wohnungen and call notes (PLAN 2.4).
+
+    1. Candidates: valid facts with scope company, plus region facts about managing/operating (verwalten,
+       betreuen, bewirtschaften) whose geography is the whole firm (none, deutschlandweit, bundesweit, insgesamt,
+       the firm's own city + 'insgesamt'). Group facts describe another entity and never count. References, single buildings or quarters,
+       service thresholds ("ab 30 Einheiten") and sub-networks ("Wärmenetz") are excluded even if tagged company.
+    2. Choice: newest candidate; but if the candidates within 24 months of the newest differ by more than 3x,
+       the largest of them wins (a small recent number is usually one project, not the firm).
+    3. Plausibility: the choice is not used (no Wohnungen, no Fit points) and a research gap is added when it is
+       under 50 units for a firm with >=3 named contacts or a housing-company form (eG, Wohnungsbau ...), or when
+       another company-wide or group number is >=10x larger."""
+    kinds = {id(f): portfolio_kind(f, lead) for f in facts}
+    cands = sorted((f for f in facts if kinds[id(f)] == 'company'), key=lambda f: (fact_date(f), f['id']), reverse=True)
+    other = [f for f in facts if kinds[id(f)] == 'other']
+    out = {'portfolio_candidates': cands, 'portfolio_other': other, 'portfolio': None, 'units': None,
+           'portfolio_flag': None}
+    if not cands:
+        return out
+    chosen = cands[0]
+    newest = fact_date(chosen)
+    if newest:
+        d0 = end_date(newest)
+        recent = [f for f in cands if not fact_date(f) or d0 is None
+                  or end_date(fact_date(f)) >= add_months(d0, -RECENT_MONTHS)]
+    else:
+        recent = cands
+    big = max(recent, key=lambda f: (f['v']['number'], fact_date(f)))
+    if big['v']['number'] > SPREAD * min(f['v']['number'] for f in recent):
+        chosen = big
+    n = chosen['v']['number']
+    named = len({norm(c.get('person')).casefold() for c in contacts if norm(c.get('person'))})
+    # company-wide candidates and group numbers: a chosen number 10x below them is probably one office or arm
+    larger = max((f['v']['number'] for f in cands + [x for x in facts if x['v'].get('scope') == 'group'
+                                                      and kinds[id(x)] != 'excluded'
+                                                      and not PARENT_RE.search(norm(x.get('quote')))]), default=0)
+    reason = None
+    if n < PLAUS_MIN_UNITS and named >= PLAUS_MIN_CONTACTS:
+        reason = f'bei {named} benannten Kontakten'
+    elif n < PLAUS_MIN_UNITS and HOUSING_FORM_RE.search(f"{lead.get('legal_form') or ''} {lead.get('name') or ''}"):
+        reason = 'bei Wohnungsunternehmen/Genossenschaft'
+    elif larger >= GAP_RATIO * n:
+        reason = f'bei weiterer Angabe von {fmt_int(larger)} (Konzern/Gesamt)'
+    if reason:
+        out['portfolio_flag'] = f"Wohnungen unplausibel: {units_text(chosen['v'])} {reason}"
+        out['portfolio_flagged'] = chosen
+        out['portfolio_candidates'] = []
+        return out
+    out['portfolio_candidates'] = [chosen] + [f for f in cands if f is not chosen]
+    out['portfolio'] = chosen
+    out['units'] = int(n)
+    return out
 
 
 # ---------------------------------------------------------------- analysis
@@ -222,18 +329,14 @@ def analyse(db, lead_id: str, today: date | None = None) -> dict:
     segs = {f['v'].get('segment') for f in valid.get(2, [])}
     an['segments'] = [s for s in SEGMENTS if s in segs]
 
-    # Portfolio: company scope only, most recent first (PLAN 2.4)
-    company = [f for f in valid.get(1, []) if f['v'].get('scope') == 'company'
-               and isinstance(f['v'].get('number'), (int, float))]
-    company.sort(key=lambda f: (fact_date(f), f['id']), reverse=True)
-    an['portfolio_candidates'] = company
-    an['portfolio'] = company[0] if company else None
-    an['units'] = int(company[0]['v']['number']) if company else None
+    # Portfolio: company-wide number, see choose_portfolio (PLAN 2.4)
+    contacts = _load_contacts(db, lead_id)
+    an.update(choose_portfolio(valid.get(1, []), lead, contacts))
 
     _fit(an)
     chans = rows(db, "SELECT * FROM channels WHERE lead_id=? AND kind='email' AND label='direct' "
                      "AND status='confirmed'", (lead_id,))
-    _access(an, _load_contacts(db, lead_id), chans)
+    _access(an, contacts, chans)
     an['status'] = {k: kpi_status(an, k) for k in range(1, 12)}
     _gaps(an)
     an['dir_member'] = bool(rows(db, "SELECT 1 FROM facts WHERE lead_id=? AND pass='directory' LIMIT 1", (lead_id,)))
@@ -352,6 +455,22 @@ def is_caretaker(c: dict) -> bool:
     return c.get('role') != 'CEO_owner' and bool(CARETAKER_RE.search(c.get('role_text') or ''))
 
 
+def _role(c: dict) -> str:
+    """The role that counts: HR / communication / PR / marketing / IT heads are staff, never decision makers."""
+    role = c.get('role') or ''
+    if role in DECISION_ROLES and not c.get('same_as_owner'):
+        t = c.get('role_text') or ''
+        if NON_TARGET.search(t) and not CEO_TITLE.search(t):
+            return 'staff'
+    return role
+
+
+def is_decision(c: dict) -> bool:
+    """Decision maker for ranking: CEO/owner, head of department, building manager (also an owner who manages).
+    Billing staff, caretakers and other staff are not; they rank below every decision maker."""
+    return bool(norm(c.get('person'))) and _closeness(c) >= ROLE_POINTS['building_manager']
+
+
 def _closeness(c: dict) -> int:
     if not norm(c.get('person')):
         return 0
@@ -359,7 +478,7 @@ def _closeness(c: dict) -> int:
         return CARETAKER_POINTS
     if c.get('same_as_owner'):
         return ROLE_POINTS['CEO_owner']
-    return ROLE_POINTS.get(c.get('role') or '', OTHER_STAFF_POINTS)
+    return ROLE_POINTS.get(_role(c), OTHER_STAFF_POINTS)
 
 
 def _personal_phone(c: dict, lead: dict) -> bool:
@@ -378,7 +497,7 @@ def _direct_email(c: dict, channels: list[dict]) -> bool:
 def _role_label(c: dict) -> str:
     if is_caretaker(c):
         return 'Hauswart/Hausmeister'
-    lab = ROLE_LABEL.get(c.get('role') or '', 'Mitarbeiter')
+    lab = ROLE_LABEL.get(_role(c), 'Mitarbeiter')
     if c.get('same_as_owner') and c.get('role') != 'building_manager':
         lab = 'Inhaber/GF (zugleich Verwalter)' if c.get('role') in (None, '', 'CEO_owner') else f'{lab} (zugleich Verwalter)'
     return lab
@@ -412,7 +531,8 @@ def _access(an: dict, contacts: list[dict], channels: list[dict] | None = None) 
         label = f'{TYPE_LABEL[t]}: {_role_label(c)}' + (f', zuständig {resp}' if resp else '') + f', {chan_lab}'
         date_ = _iso(c.get('page_date')) or _iso(c.get('fetched_at')) or _iso(c.get('created_at'))
         return {'contact_id': c['id'], 'access': close + chan, 'closeness': close, 'channel': chan,
-                'label': label, 'personal': personal, '_key': (close + chan, bool(resp), personal, date_),
+                'label': label, 'personal': personal,
+                '_key': (is_decision(c), close + chan, bool(resp), personal, date_),   # decision makers always first
                 '_contact': c}
 
     def empty_entry(t):
@@ -420,7 +540,7 @@ def _access(an: dict, contacts: list[dict], channels: list[dict] | None = None) 
         lab = 'Zentrale' if phone_key(lead.get('main_phone')) else 'E-Mail allgemein' if office else 'kein Kontaktweg'
         return {'contact_id': None, 'access': chan, 'closeness': 0, 'channel': chan,
                 'label': f'{TYPE_LABEL[t]}: keine Person, {lab}', 'personal': False,
-                '_key': (chan, False, False, ''), '_contact': None}
+                '_key': (False, chan, False, False, ''), '_contact': None}
 
     by_type: dict[str, dict] = {}
     contact_access: dict[str, int] = {}
@@ -444,7 +564,7 @@ def _access(an: dict, contacts: list[dict], channels: list[dict] | None = None) 
     an['access_label'] = best['label']
     bc = best['_contact']
     an['building_manager_found'] = bool(bc and not is_caretaker(bc)
-                                        and (bc.get('role') == 'building_manager' or bc.get('same_as_owner')))
+                                        and (_role(bc) == 'building_manager' or bc.get('same_as_owner')))
     an['contacts'] = contacts
 
 
@@ -479,6 +599,8 @@ def _gaps(an: dict) -> None:
             gaps.append(GAP_CONTRACT_RENEWED if kpi == 7 and an['contract_past_only'] else GAP_LABEL[kpi])
     if not an['building_manager_found']:
         gaps.append(GAP_BUILDING_MANAGER)
+    if an.get('portfolio_flag'):
+        gaps.append(an['portfolio_flag'])
     an['gaps'] = gaps
     an['research_gaps'] = ('Fragen: ' + ', '.join(gaps)) if gaps else ''
 

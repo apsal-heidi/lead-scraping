@@ -183,11 +183,20 @@ Notes on Fit:
   - Months are counted from the scoring run.
   - A year-only date counts as 31 Dec of that year.
   - A past end date counts as `not_published`, and the research gaps say "ask: contract renewed?".
-- **Portfolio band:**
-  - Uses `company`-scope numbers only. Group and region totals are shown but not scored.
-  - `approx` and `at_least` use the stated number.
-  - `mixed` and `unspecified` unit types count.
-  - With several company-scope numbers, the most recent one is used.
+- **Portfolio band** (rule revised 9 Dec 2026 after the validation run):
+  - Counts only a company-wide number: `company`-scope facts, plus `region` facts about managing the
+    whole firm ("deutschlandweit", "bundesweit", "insgesamt", no geography) with a management verb.
+    Group totals (another entity) are shown but not scored.
+  - Never counted, even when tagged `company`: references and single projects, one building, street
+    or quarter ("3 Immobilien im Agnes-Viertel mit 40 Einheiten"), service thresholds ("ab 30
+    Einheiten"), sub-networks (Wärmenetz, Glasfaser), built/realised units.
+  - `approx` and `at_least` use the stated number. `mixed` and `unspecified` unit types count.
+  - The most recent candidate wins, but when candidates from the last 24 months differ by more than
+    3x, the largest wins.
+  - **Plausibility check:** a chosen number is flagged, not shown, scores no Fit and is added to the
+    research gaps ("Wohnungen unplausibel: …") when it is under 50 for a firm with at least 3 named
+    contacts or a cooperative / Wohnungsbau legal form, or when another company-wide or group number
+    is at least 10x larger.
 - Meters read in person are urgent: meters must be remote-readable from 1 Jan 2027, a month after
   this plan.
 - **No points for KPIs 12–15 or the broker flag** (decided 7 Dec 2026). They appear as fields,
@@ -243,6 +252,7 @@ showing whether one was found. **Access does not depend on company size.**
 | **Building manager** of that type | WEG-Verwalter, Objektbetreuer WEG | Mietverwalter, Objektbetreuer | Objektbetreuer, Bestandsbetreuer, Kundenbetreuer, Hausbewirtschafter | 45 |
 | **Billing staff** | Abrechnung, Hausgeld | Betriebs-/Nebenkostenabrechnung | Betriebskosten, Heizkostenabrechnung | 30 |
 | **Caretaker** (Hauswart, Hausmeister, Hausbetreuer, Haustechniker) and **other staff** | | | | 10, whatever role the extraction gave |
+| **Non-target departments** (9 Dec 2026): HR / Personal / Talent / Recruiting, Kommunikation / PR / Presse / Marketing / Social Media, IT / EDV / Digital | | | | 10 (other staff), even with Leitung / Head of / Director in the title |
 | No named person | | | | 0 |
 
 | Channel | Points |
@@ -263,6 +273,18 @@ Notes on Access:
 - **Per type:** each management type the lead runs gets its own best contact and Access score.
   Sales picks the contact for the product they pitch. The lead's overall Access is the highest of
   these.
+- **Decision makers rank first** (9 Dec 2026): when choosing the best contact and ordering Weitere
+  Kontakte, decision roles (owner/CEO/Vorstand, head of department, building manager) always rank
+  above non-decision roles (billing staff, caretaker, other staff); within each group the Access
+  points decide. The Access number itself stays decision power + channel, so a direct line alone
+  never puts a non-decision contact above a Geschäftsführer, while a head of WEG with a direct
+  line still beats a CEO reachable only through the office line.
+- **Role text** (9 Dec 2026): the printed designation is read next to, below or before the name
+  (close wording counts: Geschäftsführung = Geschäftsführer). Impressum labels are not roles:
+  "Vertreten durch" / "Vertretungsberechtigt" / "Inh." alone mean owner/CEO, a label plus a title
+  keeps the title. Qualifications alone (Dipl.-…, Immobilienkauffrau (IHK), Architekt) and
+  company names are not roles. A person whose surname is the firm's name (and first name, when the
+  firm name has one) counts as owner when no other role is printed.
 - **Tie-break between equal contacts:** responsibility for named buildings published, then the
   personal number, then the most recent page date.
 - **Label for sales**, e.g. "WEG: building manager, responsible for Altona/Ottensen, personal

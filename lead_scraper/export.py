@@ -14,7 +14,8 @@ from datetime import date
 from pathlib import Path
 
 from .core import DATA, KPI_NAMES, SEGMENTS, domain, norm, phone_key, rows
-from .score import (ROLE_LABEL, _closeness, TIER_ORDER, TYPE_LABEL, _personal_phone, is_in_house, analyse, context_source, fact_date,
+from .roles import clean_role
+from .score import (ROLE_LABEL, _closeness, is_decision, TIER_ORDER, TYPE_LABEL, _personal_phone, is_in_house, analyse, context_source, fact_date,
                     fmt_int, fmt_month, score_lead, units_text)
 
 EXPORTS = DATA / 'exports'
@@ -112,7 +113,9 @@ def _source_urls(an: dict, limit: int = 3) -> list[str]:
 
 
 def _role_text(c: dict) -> str:
-    return norm(c.get('role_text')) or ROLE_LABEL.get(c.get('role') or '', 'Mitarbeiter')
+    """Designation as shown: Impressum labels, bare qualifications and company names are cleaned away."""
+    role, text, _ = clean_role(c.get('person') or '', c.get('role') or 'staff', c.get('role_text'))
+    return text or ROLE_LABEL.get(role if c.get('role') else '', 'Mitarbeiter')
 
 
 # ---------------------------------------------------------------- sales view
@@ -169,7 +172,7 @@ def other_contacts_list(an: dict, k: int = MAX_OTHER_CONTACTS) -> list[dict]:
     seen = {norm(best.get('person')).lower()}
     acc = an.get('contact_access') or {}
     cands = sorted((c for c in an.get('contacts') or [] if norm(c.get('person'))),
-                   key=lambda c: (-_closeness(c), -acc.get(c['id'], 0), bool(c.get('historical')), c['id']))
+                   key=lambda c: (not is_decision(c), -_closeness(c), -acc.get(c['id'], 0), bool(c.get('historical')), c['id']))
     out = []
     for c in cands:
         if norm(c['person']).lower() in seen:
@@ -369,8 +372,12 @@ def kpi_cell(an: dict, kpi: int) -> tuple[str, str, str]:
     if not facts:
         return '', status, ''
     if kpi == 1:
-        f = an['portfolio'] or sorted(facts, key=fact_date, reverse=True)[0]
-        facts = [f]
+        # chosen company-wide number, else a region/group number (shown with its scope); references, thresholds
+        # and implausible numbers are not shown (PLAN 2.4)
+        shown = [an['portfolio']] if an['portfolio'] else sorted(an.get('portfolio_other') or [], key=fact_date, reverse=True)
+        if not shown:
+            return '', 'not_published', ''
+        facts = shown[:1]
     main = an['scored'].get(kpi) or sorted(facts, key=fact_date, reverse=True)[0]
     seen, vals = set(), []
     for f in [main] + [x for x in facts if x is not main]:

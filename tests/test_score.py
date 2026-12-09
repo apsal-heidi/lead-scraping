@@ -66,9 +66,9 @@ class Fx:
     def billing(self, b, provider=None, **kw):
         return self.fact(8, {'billing': b, 'provider': provider}, **kw)
 
-    def units(self, n, qualifier='exact', scope='company', unit_type='residential', **kw):
+    def units(self, n, qualifier='exact', scope='company', unit_type='residential', geography=None, **kw):
         return self.fact(1, {'number': n, 'qualifier': qualifier, 'unit_type': unit_type, 'scope': scope,
-                             'geography': None}, **kw)
+                             'geography': geography}, **kw)
 
     def provider(self, p, **kw):
         return self.fact(6, {'provider': p}, **kw)
@@ -421,12 +421,48 @@ def test_access_scale_order(tmp_path):
     assert one('building_manager', '0171 5555555', role_text='Hausmeister') == 50
 
 
-def test_access_tie_prefers_personal_channel(fx):
+def test_decision_maker_beats_non_decision_even_with_direct_line(fx):
     fx.seg()
-    fx.contact('Chef Muster', 'CEO_owner')                                       # 60 + office 10
-    bil = fx.contact('Bea Billing', 'billing_staff', phone='0171 5555555', phone_type='mobile')   # 30 + 40
+    ceo = fx.contact('Chef Muster', 'CEO_owner')                                  # 60 + office 10 = 70
+    fx.contact('Bea Billing', 'billing_staff', phone='0171 5555555', phone_type='mobile')   # 30 + 40 = 70
     an = fx.an()
-    assert an['access'] == 70 and an['best']['contact_id'] == bil               # tie: personal channel wins
+    assert an['access'] == 70 and an['best']['contact_id'] == ceo               # tie in points: decision maker first
+
+
+def test_decision_maker_ranks_above_higher_scoring_non_decision(fx):
+    fx.seg()
+    bm = fx.contact('Bernd Verwalter', 'building_manager')                       # 45 + 10 = 55
+    fx.contact('Bea Billing', 'billing_staff', phone='0171 5555555', phone_type='mobile')   # 30 + 40 = 70
+    an = fx.an()
+    assert an['best']['contact_id'] == bm and an['access'] == 55                 # Access number stays points
+
+
+def test_head_of_weg_with_direct_line_beats_ceo_office_only(fx):
+    fx.seg()
+    fx.contact('Chef Muster', 'CEO_owner')                                       # 70
+    head = fx.contact('Hella Head', 'head_of_department', phone='0171 5555555', phone_type='mobile')   # 90
+    an = fx.an()
+    assert an['best']['contact_id'] == head and an['access'] == 90
+
+
+def test_non_decision_never_above_decision_in_other_contacts(fx):
+    from lead_scraper.export import other_contacts_list
+    fx.seg()
+    best = fx.contact('Hella Head', 'head_of_department', phone='0171 5555555', phone_type='mobile')
+    ceo = fx.contact('Chef Muster', 'CEO_owner')
+    bil = fx.contact('Bea Billing', 'billing_staff', phone='0171 6666666', phone_type='mobile')
+    an = fx.an()
+    assert an['best']['contact_id'] == best
+    assert [c['id'] for c in other_contacts_list(an)] == [ceo, bil]
+
+
+@pytest.mark.parametrize('text', ['Talent Acquisition Manager', 'Head of Communication', 'Leitung Abteilung Kommunikation',
+                                  'Head of HR', 'Leiter IT-Administration', 'Leitung Marketing'])
+def test_non_target_department_is_never_a_decision_maker(fx, text):
+    fx.seg()
+    fx.contact('Max Muster', 'head_of_department', role_text=text, phone='0171 5555555', phone_type='mobile')
+    an = fx.an()
+    assert an['best_contact'] is None or an['access'] <= 10
 
 
 def test_access_direct_email_only_gives_40(fx):
@@ -686,3 +722,69 @@ def test_building_manager_found_for_owner_manager_not_caretaker(fx):
     fx.db.execute("DELETE FROM contacts")
     fx.contact('Chef Muster', 'CEO_owner')                              # plain owner: still a gap
     assert fx.an()['building_manager_found'] is False
+
+
+# ---------------------------------------------------------------- portfolio choice and plausibility (PLAN 2.4)
+def test_portfolio_reference_project_loses_to_company_wide_number(fx):
+    fx.units(40, qualifier='at_least', geography='Agnes-Viertel', evidence_date='2022-09-28',
+             quote='Mietverwaltung von 3 wunderschönen Immobilien im Agnes-Viertel mit über 40 Einheiten',
+             url='https://muster-hv.de/referenzen/')
+    fx.units(5000, qualifier='at_least', scope='region', geography='deutschlandweit', evidence_date='2026-05-15',
+             quote='Mitwirkung an der Verwaltung von über 5.000 Einheiten deutschlandweit')
+    an = fx.an()
+    assert an['units'] == 5000 and an['fit'] == 10 and not an['portfolio_flag']
+
+
+def test_portfolio_service_threshold_and_subnetwork_are_not_portfolio(fx):
+    fx.units(30, qualifier='approx', quote='Ab einer WEG-Mindestgröße von etwa 30 Einheiten können wir helfen.')
+    fx.units(4700, quote='An das Wärmenetz sind 4.700 Wohnungen der SAGA angeschlossen.')
+    an = fx.an()
+    assert an['units'] is None and an['fit'] == 0 and not an['portfolio_flag']
+
+
+def test_portfolio_not_management_wording_is_not_a_candidate(fx):
+    fx.units(471000, scope='region', geography='bundesweit', quote='Dabei bieten wir bundesweit 471.000 Wohnungen.')
+    fx.units(300, quote='Wir verwalten 300 Wohnungen.')
+    assert fx.an()['units'] == 300
+
+
+def test_portfolio_recent_candidates_far_apart_prefer_larger(fx):
+    fx.units(60, evidence_date='2026-06-01', quote='Wir verwalten 60 Wohnungen in Hamburg.')
+    fx.units(2500, evidence_date='2026-03-01', quote='Wir verwalten insgesamt 2.500 Wohnungen.')
+    assert fx.an()['units'] == 2500
+
+
+def test_portfolio_old_large_number_does_not_override_recent(fx):
+    fx.units(300, evidence_date='2026-06-01')
+    fx.units(2500, evidence_date='2020-03-01', quote='Wir verwalten 2.500 Wohnungen.')
+    an = fx.an()
+    assert an['units'] == 300 and an['portfolio_flag'] is None      # only 8x apart
+
+
+def test_portfolio_tiny_number_with_many_contacts_flagged(fx):
+    fx.units(30, qualifier='approx', quote='Wir verwalten etwa 30 Wohnungen.')
+    for name in ('Anna Schulz', 'Bernd Voss', 'Cem Arslan'):
+        fx.contact(name, 'head_of_department')
+    an = fx.an()
+    assert an['units'] is None and an['portfolio'] is None and an['fit'] == 0
+    assert 'Wohnungen unplausibel: ca. 30' in an['research_gaps']
+
+
+def test_portfolio_tiny_number_genossenschaft_flagged(fx):
+    fx.db.execute("UPDATE leads SET legal_form='eG' WHERE id='L1'")
+    fx.units(31, quote='Wir verwalten 31 Wohnungen.')
+    assert 'Wohnungen unplausibel' in fx.an()['research_gaps']
+
+
+def test_portfolio_much_larger_candidate_flags_small_old_one(fx):
+    fx.units(120, evidence_date='2026-06-01', quote='Wir verwalten 120 Wohnungen.')
+    fx.units(5000, evidence_date='2020-01-01', quote='Wir verwalten 5.000 Wohnungen.')
+    an = fx.an()
+    assert an['units'] is None and 'Wohnungen unplausibel' in an['research_gaps']
+
+
+def test_portfolio_single_normal_candidate_unchanged(fx):
+    fx.units(850, quote='Wir verwalten 850 Wohnungen.')
+    an = fx.an()
+    assert an['units'] == 850 and an['fit'] == 7 and not an['portfolio_flag']
+    assert 'unplausibel' not in an['research_gaps']

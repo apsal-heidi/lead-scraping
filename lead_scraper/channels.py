@@ -36,7 +36,9 @@ THIRD_PARTY_BLOCK = re.compile(
     r'verbraucherschlichtung|streitbeilegung|webdesign|web-design|realisierung|programmierung|umsetzung:|'
     r'gestaltung:|design by|hosting|bildnachweis|fotos?:|foto-?credit|haftpflichtversicherung|'
     r'berufsaufsicht|rechtsanwaltskammer|industrie- und handelskammer|\bihk\b|betriebsstätte|'
-    r'zuständige aufsicht|aufsichtsbehörde', re.I)
+    r'zuständige aufsicht|aufsichtsbehörde|informationsfreiheit|poststelle|'
+    r'beauftragte[rn]?\s+f(?:ü|ue)r\s+(?:den\s+)?datenschutz|handelskammer|berufskammer|architektenkammer|'
+    r'ingenieurkammer', re.I)
 THIRD_PARTY_DOMAIN = re.compile(r'(?:^|\.)(?:bund\.de|bfdi\.bund\.de|datenschutz[\w-]*\.\w+|ldi\.nrw\.de|'
                                 r'hmbbfdi\.de|lda\.bayern\.de|ihk\.de|ec\.europa\.eu|example\.\w+|'
                                 r'sentry\.io|wixpress\.com|domain\.\w+|mustermann\.\w+|muster\.\w+)$', re.I)
@@ -52,9 +54,22 @@ MOBILE_RX = re.compile(r'^01[567]\d')
 MAIN_PHONE_NOISE = re.compile(r'^(?:0{4,}|1{6,})')
 
 
+# a phone number that is really somebody else's / not an office line (see _hit_flags)
+LOCAL_TRADE = re.compile(r'schl[uü]sseldienst|sanit[aä]r|elektro|dachdecker|maler|glaser|klempner|installateur|'
+                         r'sch[aä]dling|aufzug|fahrstuhl|reinigung|telekom|stadtwerke|rauchwarn|fachunternehmen|'
+                         r'restaurant|catering|versicherung|it-partner|webagentur|internetagentur|netdesign', re.I)
+EMERGENCY = re.compile(r'notdienst|notf[aä]ll|notruf|st[oö]rung|havarie|bereitschaftsdienst|pannendienst|entst[oö]rung|'
+                       r'au[sß]erhalb (?:unserer|der) (?:gesch|b[uü]ro)', re.I)
+EMERGENCY_PAGE = re.compile(r'notfall|notdienst|notruf|st[oö]rung|stoerung|havarie', re.I)
+PRIVACY_PAGE = re.compile(r'datenschutz|privacy|dsgvo|privatsph', re.I)
+_DATE_RX = re.compile(r'\b\d{1,2}\s*\.\s*\d{1,2}\s*\.\s*(?:\d{4}|\d{2})\b')
+
+
 def clean_phone(raw: str) -> str:
-    """Printed number without outer parentheses and the '(0)' of '+49 (0) 221'."""
-    s = re.sub(r'\(\s*0\s*\)', ' ', raw)
+    """Printed number without outer parentheses, the '(0)' of '+49 (0) 221', a trunk 0 after '+49' and a doubled
+    '+4949' (see core.normalize_phone)."""
+    s = core.normalize_phone(raw) or raw
+    s = re.sub(r'\(\s*0\s*\)', ' ', s)
     s = s.strip().strip('()').strip()
     s = re.sub(r'\s+', ' ', s)
     return s.strip(' -–/.')
@@ -65,7 +80,56 @@ def pkey(raw: str) -> str:
 
 
 def _valid_key(k: str) -> bool:
-    return 6 <= len(k) <= 13 and k.startswith('0') and not MAIN_PHONE_NOISE.match(k)
+    return 7 <= len(k) <= 13 and k.startswith('0') and not MAIN_PHONE_NOISE.match(k)
+
+
+def valid_raw(raw: str) -> bool:
+    """A printed number: no date ('01.04.2023') and an area code (starts with 0 or +, '4910469' / '97 42 12' are not)."""
+    r = (raw or '').strip().lstrip('( ')
+    return bool(r) and not _DATE_RX.search(r) and r[0] in '0+' and _valid_key(pkey(raw))
+
+
+def sane_phone(raw: str | None) -> bool:
+    """Stored value is a phone number at all (repair): no date, starts with 0 or +, and a German number has an area
+    code and at least 7 digits. Foreign '+43 ...' numbers and overlong ones pass; valid_raw is the stricter scan test."""
+    r = (raw or '').strip().lstrip('( ')
+    if not r or _DATE_RX.search(r) or r[0] not in '0+':
+        return False
+    k = core.phone_key(raw)
+    german = r.startswith('+49') or (r[0] == '0' and not r.startswith('00')) or r.startswith('+ 49') or r.startswith('+049')
+    return len(k) >= 7 and k.startswith('0') if german else len(core.digits(raw)) >= 7
+
+
+def _near(k: str, keys) -> bool:
+    """Same switchboard: the keys share all but their last three digits (at least six)."""
+    for o in keys:
+        n = max(6, min(len(k), len(o)) - 3)
+        if o and k[:n] == o[:n]:
+            return True
+    return False
+
+
+def _foreign_contact(text: str, site: str) -> bool:
+    """The block shows an e-mail address or URL of a domain other than the lead's own."""
+    doms = [reg_domain(e.split('@', 1)[1]) for e in find_emails(text)] + [reg_domain(m.group(1).lower()) for m in _URL_RX.finditer(text)]
+    return any(d != site for d in doms)
+
+
+def _hit_flags(text: str, start: int, prev_end: int, prev: str, end: int = 0, named: bool = False) -> tuple[str, str]:
+    """('third'|'emergency'|'', why) for the number printed at `start`: the words between the previous number (or up to 100
+    characters) and this one, the short block before it, and an authority / DPO address in the same block."""
+    seg = text[max(prev_end, start - 100):start]
+    if m := LOCAL_TRADE.search(seg):
+        return 'trade', f'other business named next to the number ("{m.group(0)}")'
+    after = text[end:end + 160] if end else ''
+    nxt = PHONE_RX.search(after)
+    after = after[:nxt.start()] if nxt else after       # up to the next number: "Tel. 040 345-110 · ... Notdienstzentrale"
+    if not named and (m := EMERGENCY.search(prev + ' ' + seg + ' ' + after)):
+        return 'emergency', f'emergency / fault line ("{m.group(0)}"), not the switchboard'
+    for e in find_emails(text):
+        if THIRD_PARTY_DOMAIN.search(e.split('@', 1)[1]):
+            return 'third', f'authority / data-protection address in the block ({e})'
+    return '', ''
 
 
 # --- e-mails
@@ -328,23 +392,30 @@ def _occurrences(db, lead: dict, ppl: list[dict]) -> tuple[list[dict], list[dict
                     'quote': text[:300], 'text': text, 'persons': persons, 'ambiguous': ambiguous, 'company': company,
                     'block_i': i}
             fax_keys, phone_hits = set(), []
+            last_end = 0
             for m in PHONE_RX.finditer(text):
-                k = pkey(m.group('num'))
-                if not _valid_key(k):
-                    continue
+                raw_num, begin, last_end0 = m.group('num'), m.start(), last_end
+                last_end = m.end()
+                if not valid_raw(raw_num):
+                    continue                            # a date, or a number without area code
+                k = pkey(raw_num)
                 lab = m.group('lab').lower()
                 if 'fax' in lab or lab in ('f',):
                     fax_keys.add(k)
                 else:
-                    phone_hits.append((k, clean_phone(m.group('num')), lab))
-            have = {k for k, _, _ in phone_hits}
+                    phone_hits.append((k, clean_phone(raw_num), lab) + _hit_flags(text, begin, last_end0, prev, m.end(), who_here))
+            have = {h[0] for h in phone_hits}
             for m in TARGET_RX.finditer(text):          # (tel: target) appended to a link text
                 k = pkey(m.group(1))
-                if _valid_key(k) and k not in have and k not in fax_keys:
-                    phone_hits.append((k, clean_phone(m.group(1)), 'tel'))
+                if valid_raw(m.group(1)) and k not in have and k not in fax_keys:
+                    phone_hits.append((k, clean_phone(m.group(1)), 'tel') + _hit_flags(text, m.start(), 0, prev, m.end(), who_here))
                     have.add(k)
-            for k, val, lab in phone_hits:
-                phones.append({**base, 'key': k, 'value': val, 'lab': lab})
+            path = p['url'].split('://', 1)[-1].split('/', 1)[-1]
+            for k, val, lab, flag, fwhy in phone_hits:
+                phones.append({**base, 'key': k, 'value': val, 'lab': lab, 'flag': flag, 'flag_why': fwhy,
+                               'dp': p['kind'] == 'privacy' or bool(PRIVACY_PAGE.search(path)),
+                               'pdf': p['kind'] == 'pdf' or path.lower().endswith('.pdf'),
+                               'emerg_page': bool(EMERGENCY_PAGE.search(path))})
             for e in find_emails(text):
                 dom = reg_domain(e.split('@', 1)[1])
                 if THIRD_PARTY_DOMAIN.search(e.split('@', 1)[1]):
@@ -382,11 +453,38 @@ def classify_scan(db, lead: dict) -> list[dict]:
     roots |= {_root(o['key']) for o in phones if o['kind'] in OFFICE_KINDS + ('home',) and not o['third_block']}
     pages_of: dict[str, set] = {}
     for o in phones:
-        pages_of.setdefault(o['key'], set()).add(o['page_id'])
+        if not (o['service_page'] or o['dp'] or o['flag']):
+            pages_of.setdefault(o['key'], set()).add(o['page_id'])
     roots |= {_root(k) for k, pg in pages_of.items() if len(pg) >= 2 and not all(o['third_block'] for o in by_key[k])}
     roots.discard('')
+    site = reg_domain(core.domain(lead.get('website')))
+    own_keys = ({main_key} if main_key else set()) | {o['key'] for o in phones if o['kind'] in OFFICE_KINDS + ('home',)
+                                                      and not (o['third_block'] or o['flag'] or o['dp'] or o['emerg_page'])}
+
+    def third_why(o: dict, k: str) -> str:
+        """Why this occurrence is no office line of the lead ('' = it may be one)."""
+        near = _near(k, own_keys)
+        if o['flag'] == 'trade' and near:
+            return ''                                   # an own staff member's title ("Installateurmeister ...")
+        if o['flag']:
+            return o['flag_why']
+        near = _near(k, own_keys)
+        if o['dp'] and not o['company'] and not near:
+            return "number on a privacy page outside the company's own switchboard (data-protection officer / authority)"
+        if o['pdf'] and not o['company'] and not near and not o['persons'] and _foreign_contact(o['text'], site):
+            return "number in a PDF next to another business's e-mail / URL, outside the company's own switchboard"
+        return ''
+    for k, occ in by_key.items():       # third-party and emergency numbers
+        if k == main_key or k in own_keys:
+            continue
+        whys = [third_why(o, k) for o in occ]
+        explicit = [(o, w) for o, w in zip(occ, whys) if o['flag'] and w]
+        if explicit:                                    # printed once as a fault line / authority number: not an office line
+            res[k] = ('third_party', None, explicit[0][0], explicit[0][1])
+        elif all(whys):
+            res[k] = ('third_party', None, occ[0], whys[0])
     for k, occ in by_key.items():       # numbers that only appear in another company's block / a service list
-        if k == main_key:
+        if k == main_key or k in res:
             continue
         if all(o['third_block'] or (o['service_page'] and _root(k) not in roots) for o in occ):
             o3 = next((o for o in _rank(occ) if o['third_block']), _rank(occ)[0])
@@ -478,7 +576,8 @@ _SEP = r'[\s·|–—,;:•/]+'
 
 ROLE_TABLE = (      # first match wins; designations that are not decision-relevant fall through to staff
     ('staff', r'assistenz|assistent|sekretariat|empfang|auszubild|azubi|werkstudent|praktikant|marketing|vertrieb|'
-              r'finanzierung|recruiting|personal|social media|presse|kommunikation|rezeption|sachbearbeit'),
+              r'finanzierung|recruiting|personal|social media|presse|kommunikation|rezeption|sachbearbeit|'
+              r'human resources|\bhr\b|talent|communication|\bpr\b|\bit\b|\bedv\b|digital|informationstechn|oeffentlichkeits'),
     ('CEO_owner', r'gesch(?:ae|a)ftsf(?:ue|u)hr|inhaber|vorstand|prokurist|managing director|\bceo\b|co-ceo|chief|gesellschafter'),
     ('head_of_department', r'leiter|leiterin|leitung|head of|bereichsleit|abteilungsleit|prokura|\blead\b|director'),
     ('building_manager', r'objektbetreu|objektverwalt|weg-?verwalt|mietverwalt|hausverwalt|property manag|verwalter|'

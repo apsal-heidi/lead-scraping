@@ -250,7 +250,11 @@ def test_person_name_must_be_in_quote_and_role_downgrade():
     assert r['reason'] == 'person name not in quote'
     r = check_contact(contact('Bernd Meier', 'p1:b2', 'Herr Bernd Meier, Buchhaltung', role='building_manager',
                               role_text='Verwalter'), c)
-    assert r['reason'] is None and r['role'] == 'staff'
+    assert r['reason'] is None and r['role'] == 'billing_staff' and r['role_text'] == 'Buchhaltung'   # printed title read
+    c3 = ctx(page('p1', kind='team', url='https://x.de/team', b0='Herr Bernd Meier'))
+    r = check_contact(contact('Bernd Meier', 'p1:b0', 'Herr Bernd Meier', role='building_manager',
+                              role_text='Verwalter'), c3)                      # model role text nowhere near: staff
+    assert r['reason'] is None and r['role'] == 'staff' and r['role_text'] is None
     # role text from the heading block just above is accepted
     r = check_contact(contact('Anna Schmidt', 'p1:b1', 'Frau Anna Schmidt', role_text='Objektbetreuung Altona'), c)
     assert r['role'] == 'building_manager' and r['role_text'] == 'Objektbetreuung Altona'
@@ -441,3 +445,102 @@ def test_fuzzy_accepts_small_inflection_but_not_wrong_numbers():
 def test_erp_impower_and_alco_known():
     assert canon_erp('Impower') == 'Impower' and canon_erp('ALCO') == 'Alco'
     assert canon_erp('casavi') is None                      # tenant portal, not an ERP
+
+
+# ------------------------------------------------------------------ role text (hidden decision makers, Impressum labels)
+def _role(person, role, text, quote, *blocks, company='Muster Hausverwaltung'):
+    c = ctx(page('p1', kind='team', url='https://x.de/team', b0=quote, **{f'b{i + 1}': b for i, b in enumerate(blocks)}))
+    c.lead['name'] = company
+    c.lead['city'] = 'Hamburg'
+    return check_contact(contact(person, 'p1:b0', quote, role=role, role_text=text), c)
+
+
+def test_role_text_in_the_quote_itself_and_in_the_next_block():
+    r = _role('Andreas Bute', 'CEO_owner', 'Geschäftsführer', 'Andreas Bute · Geschäftsführung · a.bute@x.de')
+    assert r['role'] == 'CEO_owner' and r['role_text'] == 'Geschäftsführung'          # close wording, page spelling
+    r = _role('Tjark Harms', 'CEO_owner', 'Geschäftsführer', 'Tjark Harms', 'Geschäftsführer', 'Tel. 040 1234')
+    assert r['role'] == 'CEO_owner' and r['role_text'] == 'Geschäftsführer' and 'Geschäftsführer' in r['quote']
+    # no model role text at all: the printed title below the name is read by code
+    r = _role('Tjark Harms', 'staff', None, 'Tjark Harms', 'Geschäftsführer')
+    assert r['role'] == 'CEO_owner' and r['role_text'] == 'Geschäftsführer'
+    # the title below belongs to the next person: not taken
+    c = ctx(page('p1', kind='team', url='https://x.de/team', b0='Tjark Harms', b1='Anna Meier', b2='Geschäftsführerin'))
+    c.names = ['Tjark Harms', 'Anna Meier']
+    r = check_contact(contact('Tjark Harms', 'p1:b0', 'Tjark Harms', role='CEO_owner', role_text='Geschäftsführer'), c)
+    assert r['role'] == 'staff' and r['role_text'] is None
+
+
+def test_impressum_labels_are_not_roles():
+    from lead_scraper.roles import clean_role
+    assert clean_role('Tim Friedrichs', 'CEO_owner', 'Vertreten durch', 'Friedrichs Hausverwaltung')[:2] == \
+        ('CEO_owner', 'Geschäftsführung (Impressum)')
+    assert clean_role('Max Mann', 'CEO_owner', 'Vertretungsberechtigter Vorstand', 'X AG')[:2] == ('CEO_owner', 'Vorstand')
+    assert clean_role('Max Mann', 'CEO_owner', 'vertretungsberechtigt: Geschäftsführer', 'X GmbH')[:2] == ('CEO_owner', 'Geschäftsführer')
+    assert clean_role('Max Mann', 'CEO_owner', 'Inh.', 'X GmbH')[:2] == ('CEO_owner', 'Inhaber')
+    assert clean_role('Max Mann', 'CEO_owner', 'Inhaber/in', 'X GmbH')[:2] == ('CEO_owner', 'Inhaber')
+    # "Verantwortlich" alone: owner only when the surname is in the company name
+    assert clean_role('Julia Piepke', 'CEO_owner', 'Verantwortlicher', 'Hausverwaltung Piepke')[0] == 'CEO_owner'
+    assert clean_role('Max Mann', 'CEO_owner', 'Redaktionell verantwortlich gemäß § 18 MStV', 'X GmbH')[:2] == ('staff', '')
+
+
+def test_qualifications_and_company_names_are_not_roles():
+    from lead_scraper.roles import clean_role
+    for t in ('zertifizierten Immobilienkauffrau', 'Dipl.-Ing. Architekt', 'Immobilienkauffrau (IHK)', 'M.A.', 'B.Sc.'):
+        assert clean_role('Dajana Kischkat', 'building_manager', t, 'Haus&Haus Immobilien GmbH')[:2] == ('staff', ''), t
+    assert clean_role('Max Mann', 'building_manager', 'Immobilienkaufmann, Verwaltung', 'X')[1] != ''
+    assert clean_role('Anna Weg', 'CEO_owner', 'Kiefer & Zehner Gruppe', 'Hausverwaltung Berger GmbH')[:2] == ('staff', '')
+    # surname in the company name, no other role: owner-manager
+    assert clean_role('Philipp Kiefer', 'CEO_owner', 'Kiefer & Zehner Gruppe', 'Kiefer & Zehner Liegenschaften AG')[0] == 'CEO_owner'
+    assert clean_role('Guido Madsack', 'staff', None, 'Madsack Hausverwaltung & Grundbesitz GmbH')[0] == 'CEO_owner'
+    # common words that are surnames and place names do not make an owner
+    assert clean_role('Tom Hamburg', 'staff', None, 'Hausverwaltung Hamburg GmbH')[0] == 'staff'
+    assert clean_role('Tom Berger', 'staff', None, 'Hausverwaltung Hamburg GmbH', 'Hamburg')[0] == 'staff'
+
+
+def test_non_target_departments_are_staff():
+    from lead_scraper.roles import clean_role
+    for t in ('Talent Acquisition Manager', 'Head of Communication', 'Leitung Abteilung Kommunikation', 'Head of HR',
+              'Leiter IT', 'Leiterin Personal', 'Leitung Marketing und Social Media'):
+        assert clean_role('A B', 'head_of_department', t, 'X GmbH')[0] == 'staff', t
+    assert clean_role('A B', 'head_of_department', 'Leiter Hausverwaltung', 'X GmbH')[0] == 'head_of_department'
+    assert clean_role('A B', 'CEO_owner', 'Geschäftsführer', 'X GmbH')[0] == 'CEO_owner'
+
+
+def test_repair_is_code_only_and_idempotent(tmp_path):
+    import sqlite3
+    from lead_scraper import core, roles
+    db = sqlite3.connect(tmp_path / 'r.sqlite')
+    db.row_factory = sqlite3.Row
+    db.executescript("""CREATE TABLE leads(id TEXT, name TEXT, city TEXT);
+        CREATE TABLE pages(id TEXT, blocks_json TEXT);
+        CREATE TABLE contacts(id TEXT, lead_id TEXT, person TEXT, role TEXT, role_text TEXT, page_id TEXT,
+                              block_id TEXT, quote TEXT);""")
+    db.execute("INSERT INTO leads VALUES('L','Pott & Harms Immobilien GmbH','Hamburg')")
+    db.execute("INSERT INTO pages VALUES('P', ?)", ('[{"id":"b0","text":"Tjark Harms"},{"id":"b1","text":"Geschäftsführer"}]',))
+    db.execute("INSERT INTO contacts VALUES('c1','L','Tjark Harms','staff',NULL,'P','b0','Tjark Harms')")
+    db.execute("INSERT INTO contacts VALUES('c2','L','Max Mann','CEO_owner','Vertreten durch',NULL,NULL,'x')")
+    db.commit()
+    st = roles.repair(db, log=lambda s: None)
+    assert st['contacts'] == 2 and st['leads'] == {'L'}
+    got = {r['id']: (r['role'], r['role_text']) for r in db.execute('SELECT * FROM contacts')}
+    assert got['c1'] == ('CEO_owner', 'Geschäftsführer') and got['c2'] == ('CEO_owner', 'Geschäftsführung (Impressum)')
+    assert roles.repair(db, log=lambda s: None)['contacts'] == 0
+
+
+def test_surname_rule_respects_a_first_name_in_the_company_name():
+    from lead_scraper.roles import clean_role
+    co = 'Axel Schneider Immobilien'
+    assert clean_role('Axel Schneider', 'staff', None, co)[:2] == ('CEO_owner', 'Inhaber (Name im Firmennamen)')
+    assert clean_role('Philipp Schneider', 'staff', None, co)[:2] == ('staff', '')          # family / staff
+    assert clean_role('Philipp Schneider', 'billing_staff', 'Buchhaltung', co)[:2] == ('billing_staff', 'Buchhaltung')
+    assert clean_role('Tobias Urbach', 'staff', None, 'Wohnungsunternehmen Theo Urbach')[0] == 'staff'
+    assert clean_role('Theo Urbach', 'staff', None, 'Wohnungsunternehmen Theo Urbach')[0] == 'CEO_owner'
+    assert clean_role('Bianca Werner', 'staff', None, 'Rheinland Immobilienverwaltung Bianca Werner')[0] == 'CEO_owner'
+    # surname only in the company name: every person with it, as before
+    assert clean_role('Philipp Elfenthal', 'staff', None, 'Hausverwaltung Elfenthal')[0] == 'CEO_owner'
+    assert clean_role('Anna Dücker', 'staff', None, 'Dr. Dücker Hausverwaltung')[0] == 'CEO_owner'
+    assert clean_role('Philipp Kiefer', 'staff', None, 'Kiefer & Zehner Liegenschaften AG')[0] == 'CEO_owner'
+    assert clean_role('Max Zehner', 'staff', None, 'Kiefer & Zehner Liegenschaften AG')[0] == 'CEO_owner'
+    # qualification + own name is cleaned; the surname rule keeps the owner (Eu in "Eu + Werth")
+    assert clean_role('Thomas Eu', 'CEO_owner', 'Dipl.-Ing. Architekt Thomas Eu', 'Eu + Werth Immobilienbewertung')[0] == 'CEO_owner'
+    assert clean_role('Thomas Eu', 'CEO_owner', 'Dipl.-Ing. Architekt Thomas Eu', 'Eu + Werth Immobilienbewertung')[1] != 'Dipl.-Ing. Architekt Thomas Eu'
