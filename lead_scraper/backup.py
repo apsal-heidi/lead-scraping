@@ -46,12 +46,17 @@ def _rclone_bin() -> str | None:
     return str(cand) if cand.exists() else None
 
 
+# IPv4 only + I/O timeout: under WSL2 the IPv6 path to Google stalls at 100% of an upload and rclone re-sends the
+# file again and again (10 Dec 2026). LS_RCLONE_FLAGS replaces these flags (empty = none).
+RCLONE_NET = os.environ.get("LS_RCLONE_FLAGS", "--bind 0.0.0.0 --timeout 60s --contimeout 15s").split()
+
+
 def _rclone(args: list[str], timeout: int = 1800) -> subprocess.CompletedProcess:
     exe = _rclone_bin()
     if not exe:
         raise BackupError("rclone is not installed (expected in PATH or ~/.local/bin)")
     try:
-        return subprocess.run([exe, *args], capture_output=True, text=True, timeout=timeout)
+        return subprocess.run([exe, *args, *RCLONE_NET], capture_output=True, text=True, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired) as e:
         raise BackupError(f"rclone could not run: {e}") from e
 
