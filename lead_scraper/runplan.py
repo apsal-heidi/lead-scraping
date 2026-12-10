@@ -80,10 +80,11 @@ USAGE_STEP = (('search.discovery', 'fill'), ('classify_names', 'classify'), ('ex
               ('search.find_website', 'qualify'), ('extract_deep', 'deep'), ('search.gap', 'deep'),
               ('search.linkedin', 'deep'), ('reviews', 'deep'))
 
-# USD per active lead of a new city (data/reports/fullrun-review-resources-20261210.md, 3.2): qualify = website search
-# for leads without a site 0.0151 + again for dead sites 0.0054 + Qualify extraction 0.0017; deep = 35% of leads x 0.05.
-# Fill is per city (postcodes x 2 searches) and stays on the measured value. Re-measure after the rehearsal.
-COST_MODEL = {'qualify': 0.0222, 'classify': 0.00003, 'deep': 0.0175}
+# USD per active lead of a new city, measured in the rehearsal (Köln + Düsseldorf, 10 Dec 2026, ~2,430 active leads;
+# data/reports/rehearsal-20261210.md) with the searches that were free there (cached from the pilots: 323 website
+# searches, 167 gap searches) added back: qualify = website search 0.0179 + Qualify extraction (batch) 0.0003;
+# deep = 28% of leads x 0.051. Fill is per city (FILL_MAX_CALLS searches) and stays on the measured value.
+COST_MODEL = {'qualify': 0.0182, 'classify': 0.00003, 'deep': 0.0143}
 
 CONTROL_DDL = '''
 CREATE TABLE IF NOT EXISTS run_state (
@@ -1209,7 +1210,9 @@ def main(argv=None) -> int:
     p.add_argument('--budget-usd', type=float)
     p.add_argument('--batch-budget-usd', type=float)
     p.add_argument('--no-publish', action='store_true')
-    p.add_argument('--batches-custom', metavar='NAME=slug,slug', help='ad-hoc batch of existing city slugs, e.g. rehearsal=koeln,duesseldorf')
+    p.add_argument('--batches-custom', metavar='NAME=slug,slug', action='append',
+                   help='ad-hoc batch of existing city slugs, e.g. rehearsal=koeln,duesseldorf; repeat for several batches '
+                        '(they run in plan order, LS_INFLIGHT at a time)')
     p.add_argument('--from-step', help='skip the steps before this one (e.g. qualify: no re-discovery of the cities)')
     p.add_argument('--out', help='final-export: output directory (default data/exports/final-<date>/)')
     p.add_argument('--states', help='final-export: comma list of Bundesländer')
@@ -1260,10 +1263,12 @@ def main(argv=None) -> int:
                     inflight=int(os.environ.get('LS_INFLIGHT', INFLIGHT_DEFAULT)))
     custom = None
     if a.batches_custom:
-        name, slugs = parse_custom(a.batches_custom)
-        custom = [custom_batch(db, name, slugs)]
-        if not a.dry_run:
-            ctl_set(db, f'custom:{name}', ','.join(slugs))
+        custom = []
+        for spec in a.batches_custom:
+            name, slugs = parse_custom(spec)
+            custom.append(custom_batch(db, name, slugs))
+            if not a.dry_run:
+                ctl_set(db, f'custom:{name}', ','.join(slugs))
     if a.dry_run:
         runner.run(a.wave, a.batches, a.until_step, dry_run=True, custom=custom)
         return 0
