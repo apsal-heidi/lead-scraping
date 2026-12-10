@@ -462,3 +462,51 @@ def test_qualify_unreachable_sites_are_never_searched_or_replaced(deep_db, monke
     monkeypatch.setattr(search, 'find_website', lambda db, lead: called.append(lead['id']) or [])
     r = pipeline.step_qualify(deep_db, 'b1', workers=2)
     assert called == [] and r['dead_sites'] == 0 and r['dead_site_replaced'] == 0
+
+
+def test_qualify_prefetch_in_workers_main_thread_reads_cache(deep_db, monkeypatch):
+    from lead_scraper import crawl, sitelink
+    search, _ = _par_setup(deep_db, monkeypatch)
+    cache, calls, lock = {}, [], threading.Lock()   # url -> body; calls = (thread id, url, was_network)
+
+    class FakeFetcher:
+        def fetch(self, url, max_bytes=0):
+            with lock:
+                hit = url in cache
+            if not hit:
+                time.sleep(0.05)
+                with lock:
+                    cache[url] = 'body'
+            calls.append((threading.get_ident(), url, not hit))
+            return url
+
+    stored, linked = [], []
+    monkeypatch.setattr(crawl, 'get_fetcher', lambda refresh=False: FakeFetcher())
+
+    def fake_fetch_urls(db, lead, urls, kind='search', **kw):
+        f = crawl.get_fetcher()
+        for u in urls:
+            f.fetch(u)
+        stored.append((lead['id'], list(urls)))
+        return {}
+    monkeypatch.setattr(crawl, 'fetch_urls', fake_fetch_urls)
+    monkeypatch.setattr(sitelink, 'link', lambda db, batch, **k: linked.append((batch, k['only_ids'])) or {})
+    monkeypatch.setattr(search, 'find_website', lambda db, lead: [
+        {'url': f"https://x{i}.de/{lead['id']}", 'kind': 'x', 'confidence': 'low', 'seen': True} for i in range(6)])
+    main = threading.get_ident()
+    pipeline.step_qualify(deep_db, 'b1', workers=4)
+    assert len(stored) == 6 and all(len(u) == 4 for _, u in stored)       # same pages as before: top-4 per lead
+    assert all(b == 'b1' for b, _ in linked) and len(linked) == 6          # batch slug, not None
+    net = [c for c in calls if c[2]]
+    assert len(net) == 24 and all(t != main for t, _, _ in net)             # network only in worker threads
+    assert all(c[2] is False for c in calls if c[0] == main)                # main thread: cache hits only
+    assert any(c[0] == main for c in calls)
+
+
+def test_search_parallel_post_runs_in_worker_and_default_unchanged(deep_db):
+    leads = [{'id': f'L{i}'} for i in range(4)]
+    ids = []
+    out = pipeline._search_parallel(deep_db, leads, lambda c, l: l['id'], 2, None, set(),
+                                    post=lambda c, l, r: ids.append(threading.get_ident()))
+    assert sorted(r for _, r in out) == ['L0', 'L1', 'L2', 'L3'] and threading.get_ident() not in ids
+    assert len(pipeline._search_parallel(deep_db, leads, lambda c, l: 1, 2, None, set())) == 4

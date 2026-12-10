@@ -295,22 +295,30 @@ def _attempt(db, lead, step, fn, guard, held):
     return out
 
 
-def _search_parallel(db, leads, search_fn, workers, guard, held):
+def _search_parallel(db, leads, search_fn, workers, guard, held, post=None):
     """Run search_fn(conn, lead) for each lead in worker threads (window of `workers` in flight, guard.can_start
     checked before each submit). Each call gets its own sqlite connection (threads must not share db).
-    Returns [(lead, result)] for successes, in completion order; failures are recorded and the lead held."""
+    Returns [(lead, result)] for successes, in completion order; failures are recorded and the lead held.
+    post(conn, lead, result), if given, runs in the worker right after the search (network prefetch only: the
+    worker connection must not be written to; the main thread stays the only writer)."""
     import sqlite3
     from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
     path = next((r[2] for r in db.execute('PRAGMA database_list') if r[1] == 'main'), '')
 
     def work(lead):
         if not path:                    # in-memory db: cannot open a second connection
-            return search_fn(db, lead)
+            res = search_fn(db, lead)
+            if post is not None:
+                post(db, lead, res)
+            return res
         conn = sqlite3.connect(path, timeout=120)
         conn.row_factory = sqlite3.Row
         conn.execute('PRAGMA busy_timeout=120000')
         try:
-            return search_fn(conn, lead)
+            res = search_fn(conn, lead)
+            if post is not None:
+                post(conn, lead, res)
+            return res
         finally:
             conn.close()
     done_ok, pending = [], {}
@@ -361,6 +369,19 @@ def step_qualify(db, batch, limit=None, workers=8, only=None, guard=None, retry_
     todo = [l for l in _leads(db, batch, status='not_started', limit=limit, skip=gave)
             if only is None or l['id'] in only]
 
+    def prefetch(conn, lead, results):
+        # worker thread, network only: warm the HTTP cache so the main thread's fetch_urls reads from disk.
+        # Same shared Fetcher as crawl_many (thread-local sessions, per-host locks, robots, net monitor).
+        if not results or search.best_website(results):
+            return
+        try:
+            f = crawl.get_fetcher(False)
+            for u in [r['url'] for r in results[:4]]:
+                if u:
+                    f.fetch(u, max_bytes=crawl.MAX_PDF_BYTES if crawl.is_pdf_url(u) else crawl.MAX_HTML_BYTES)
+        except Exception:  # noqa: BLE001 - best effort; the main thread fetches (and records) on its own
+            pass
+
     def find_site(lead, results):
         site = search.best_website(results)
         if site:
@@ -368,10 +389,10 @@ def step_qualify(db, batch, limit=None, workers=8, only=None, guard=None, retry_
             db.commit()
         elif results:
             crawl.fetch_urls(db, lead, [r['url'] for r in results[:4]], kind='search')
-            sitelink.link(db, None, only_ids=[lead['id']])     # below-high result: website only if a page confirms the firm
+            sitelink.link(db, batch, only_ids=[lead['id']])     # below-high result: website only if a page confirms the firm
     # step 1: find a website for leads without one (searches in parallel, results applied on this thread)
     for lead, results in _search_parallel(db, [l for l in todo if not l['website']], search.find_website,
-                                          workers, guard, held):
+                                          workers, guard, held, post=prefetch):
         _attempt(db, lead, 'qualify', lambda lead=lead, results=results: find_site(lead, results), None, held)
     todo = [l for l in _leads(db, batch, status='not_started', limit=limit, skip=gave)
             if (only is None or l['id'] in only) and l['id'] not in held]
@@ -399,7 +420,7 @@ def step_qualify(db, batch, limit=None, workers=8, only=None, guard=None, retry_
         elif results:
             crawl.fetch_urls(db, lead, [r['url'] for r in results[:4]], kind='search')
     for lead, results in _search_parallel(db, [l for l in todo if l['id'] in dead], search.find_website,
-                                          workers, guard, held):
+                                          workers, guard, held, post=prefetch):
         _attempt(db, lead, 'qualify', lambda lead=lead, results=results: replace_site(lead, results), None, held)
     if to_crawl:
         for r in crawl.crawl_many(db, to_crawl, workers=crawl_workers) or []:
