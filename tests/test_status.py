@@ -82,6 +82,14 @@ def test_privacy_scan_no_false_hit_on_city_substring(db):
     assert status.privacy_scan(json.dumps({'c': 'Frankfurt am Main'}), db) == []
 
 
+
+def test_privacy_scan_ignores_json_keys(db):
+    add_leads(db, 'x', 1)
+    db.execute("UPDATE leads SET name='Value' WHERE id='x-000'")
+    db.commit()
+    assert status.privacy_scan(json.dumps({'stop_rules': [{'value': 0.03, 'limit': 0.05}]}), db) == []
+    assert status.privacy_scan(json.dumps({'x': 'Value'}), db)                 # as a value it is still a hit
+
 def test_write_refuses_on_hit(db, tmp_path, monkeypatch):
     populated(db)
     monkeypatch.setattr(status, 'build', lambda *a, **k: {'oops': 'Muster Hausverwaltung Schmidt GmbH'})

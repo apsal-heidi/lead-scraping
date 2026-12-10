@@ -343,8 +343,24 @@ _STATIC_ALLOW_MIN_LEN = 5
 
 def privacy_scan(text: str, db) -> list[str]:
     """Hits of firm data in the JSON text: lead names, contact persons, phones, e-mails, URLs, lead ids.
-    Empty list = clean. Names equal to a city / state name are not hits (the JSON legitimately has those)."""
-    low = text.lower()
+    Empty list = clean. Names equal to a city / state name are not hits (the JSON legitimately has those).
+    Only JSON values are scanned for names, not keys (a lead literally named "Value" hit the key "value", 10 Dec 2026)."""
+    try:
+        vals: list[str] = []
+
+        def _walk(x):
+            if isinstance(x, dict):
+                for v in x.values():
+                    _walk(v)
+            elif isinstance(x, list):
+                for v in x:
+                    _walk(v)
+            elif x is not None and not isinstance(x, bool):
+                vals.append(str(x))
+        _walk(json.loads(text))
+        low = '\n'.join(vals).lower()
+    except ValueError:
+        low = text.lower()
     hits: list[str] = []
     # the run id (random hex, our own) is not a lead id
     for m in _ID_RX.finditer(re.sub(r'("run": ?\{"id": ?")[0-9a-f]{20}', r'\1', text)):
