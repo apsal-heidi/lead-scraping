@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Lead Scraper — Germany run</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top" id="top">
+  <div class="top-row">
+    <h1>Lead Scraper <span class="muted">— Germany run</span></h1>
+    <span id="state-pill" class="pill s-unknown">Loading…</span>
+  </div>
+  <p id="run-message" class="msg"></p>
+  <dl class="meta" id="meta"></dl>
+  <div id="banners" role="status" aria-live="polite"></div>
+</header>
+
+<main id="main">
+  <section aria-labelledby="h-kpi">
+    <h2 id="h-kpi" class="sr">Key numbers</h2>
+    <div class="kpis" id="kpis"></div>
+  </section>
+
+  <section class="card" aria-labelledby="h-prog">
+    <h2 id="h-prog">Progress</h2>
+    <div id="progress"></div>
+  </section>
+
+  <section class="card" aria-labelledby="h-step">
+    <h2 id="h-step">Current batch <span class="muted" id="step-batch"></span></h2>
+    <ol class="stepper" id="stepper"></ol>
+  </section>
+
+  <section aria-labelledby="h-charts">
+    <h2 id="h-charts" class="sr">Charts</h2>
+    <div class="grid2">
+      <div class="card"><h3>Cumulative leads</h3><div class="chart" id="ch-leads"></div></div>
+      <div class="card"><h3>Cumulative cost (USD)</h3><div class="chart" id="ch-cost"></div></div>
+      <div class="card"><h3>Tier mix</h3><div id="ch-tiers"></div></div>
+      <div class="card"><h3>Lead status</h3><div id="ch-status"></div></div>
+      <div class="card"><h3>Cost by step</h3><div id="ch-step"></div></div>
+      <div class="card"><h3>Cost by model</h3><div id="ch-model"></div></div>
+    </div>
+  </section>
+
+  <section class="card" aria-labelledby="h-b">
+    <h2 id="h-b">Batches</h2>
+    <div class="tablewrap"><table id="tbl-batches" class="data"></table></div>
+  </section>
+
+  <section class="card" aria-labelledby="h-c">
+    <h2 id="h-c">Cities by state</h2>
+    <div id="states" class="states"></div>
+  </section>
+
+  <section class="card" aria-labelledby="h-cities">
+    <h2 id="h-cities">Cities <span class="muted" id="cities-count"></span></h2>
+    <div class="filters">
+      <label class="sr" for="q">Search cities</label>
+      <input id="q" type="search" placeholder="Search city or state" autocomplete="off">
+      <label class="sr" for="fstate">State</label>
+      <select id="fstate"><option value="">All states</option></select>
+      <label class="sr" for="fstatus">Status</label>
+      <select id="fstatus"><option value="">Any status</option></select>
+    </div>
+    <div class="tablewrap"><table id="tbl-cities" class="data"></table></div>
+    <button id="more" class="btn" hidden>Show more</button>
+  </section>
+
+  <div class="grid2">
+    <section class="card" aria-labelledby="h-rules"><h2 id="h-rules">Stop rules</h2><ul class="rules" id="rules"></ul></section>
+    <section class="card" aria-labelledby="h-err"><h2 id="h-err">Errors</h2><div id="errors"></div></section>
+  </div>
+</main>
+
+<footer>
+  <p>Aggregates only, no company data. The page refreshes every 60 s; the data is pushed about every ~10 min.</p>
+</footer>
+<div id="tip" class="tip" hidden></div>
+<script src="app.js"></script>
+</body>
+</html>
