@@ -7,7 +7,7 @@ not yet searched may still get a website). Run after Qualify, after Deep and bef
 Leads excluded for any other reason are never touched."""
 from __future__ import annotations
 
-from lead_scraper import core, sitelink
+from lead_scraper import core, portals, sitelink
 
 REASON = 'no_information'
 
@@ -17,9 +17,10 @@ def find(db, lead_ids) -> set[str]:
     ids = set(lead_ids)
     if not ids:
         return set()
-    have = {r['id'] for r in core.rows(
-        db, "SELECT id FROM leads WHERE TRIM(COALESCE(website,''))!='' OR TRIM(COALESCE(main_phone,''))!='' "
-            "OR TRIM(COALESCE(general_email,''))!=''")}
+    # a city / county / regional portal link is a cited listing, not the firm's website (portals.is_city_portal, M3)
+    have = {r['id'] for r in core.rows(db, 'SELECT id, website, main_phone, general_email FROM leads')
+            if (r['main_phone'] or '').strip() or (r['general_email'] or '').strip()
+            or ((r['website'] or '').strip() and not portals.is_city_portal(r['website']))}
     # a stored page counts only when it sits on a domain that confirms the firm (sitelink): search pages of random
     # hosts (news, references, authorities) do not make a lead reachable
     page_ids = {r['lead_id'] for r in core.rows(db, 'SELECT DISTINCT lead_id FROM pages')} & (ids - have)

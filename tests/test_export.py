@@ -384,3 +384,66 @@ def test_kpi_columns_sit_after_wohnungen():
 
 def _kpi_row(fx, lead):
     return dict(zip(SALES_COLS, export.sales_row(export._view(fx.db, lead, TODAY))))
+
+
+# ---------------------------------------------------------------- final export per Bundesland (M12 + R1)
+def _final_fx(fx):
+    from lead_scraper import geo
+    geo.ensure(fx.db)
+    fx.db.execute("INSERT INTO municipalities(ags,name,slug,state,county_ags,county,population,wave,batch_no,ord) "
+                  "VALUES('02000000','Hamburg','b1','Hamburg','02000','Hamburg',1800000,1,1,1)")
+    fx.lead('X1', name='Duplikat GmbH', excluded='duplicate of L1', cluster_id='L1')
+    fx.lead('X2', name='Büro Nord', excluded='office of L1', cluster_id='L1')
+    fx.lead('X3', name='Zweig GmbH', excluded='branch_of', cluster_id='L2', exclusion_evidence='branch of lead L2 (Binnen)')
+    fx.lead('X4', name='Leer GmbH', excluded='no_information', exclusion_evidence='no website, phone or e-mail')
+    fx.lead('Y1', name='Woanders Verwaltung', batch='nirgends', state='Bayern')
+    fx.lead('Y2', name='Irgendwo', batch='nirgends', state=None, excluded='closed')
+    fx.db.commit()
+
+
+def test_state_partition_and_excluded_labels(fx):
+    _final_fx(fx)
+    parts = export.partition(fx.db)
+    assert set(parts) == {'Hamburg', 'Bayern', 'Unbekannt'} and len(parts['Hamburg']['ids']) == 4
+    names = {r[0]: r[1] for r in fx.db.execute('SELECT id,name FROM leads')}
+    rows_ = export.excluded_rows(parts['Hamburg']['excluded'], names, export.state_map(fx.db))
+    by = {r[11]: r for r in rows_[1:]}
+    assert by['X1'][6] == 'Dublette von Alster Verwaltung' and by['X1'][7] == 'duplicate of' and by['X1'][10] == 'L1'
+    assert by['X2'][6] == 'Büro / Niederlassung von Alster Verwaltung'
+    assert by['X3'][6] == 'Zweigstelle von Binnen Immobilien'
+    assert by['X4'][6].startswith('Keine Information') and by['X4'][8] == 'no website, phone or e-mail'
+
+
+def test_final_export_writes_all_leads_and_tiers_per_state(fx, tmp_path):
+    import openpyxl
+    _final_fx(fx)
+    out = tmp_path / 'final'
+    logs = []
+    rep = export.final_export(fx.db, out, today=TODAY, monday=None, log=logs.append)
+    assert rep['states']['Hamburg']['leads'] == 4 and rep['states']['Bayern']['leads'] == 1
+    nx = rep['states']['Hamburg']['excluded']
+    assert nx >= 4 and rep['totals']['leads'] == 5
+    assert sum(rep['states']['Hamburg']['tiers'].values()) == 4 and (out / 'counts.csv').exists()
+    wb = openpyxl.load_workbook(out / 'hamburg.xlsx')
+    assert wb.sheetnames == ['Sales', 'Contacts', 'Evidence', 'Full', 'Excluded', 'Erklärung']
+    assert wb['Sales'].max_row == 5 and wb['Excluded'].max_row == nx + 1
+    sales = [c.value for c in wb['Sales'][1]]
+    assert sales[:3] == ['Tier', 'Firma', 'monday'] and 'Alle Kontakte' in sales
+    assert wb['Contacts']['B1'].value == 'Firma'
+    for tab in ('sales', 'contacts', 'evidence', 'full', 'excluded', 'erklaerung'):
+        assert (out / f'hamburg-{tab}.csv').exists()
+    assert (out / 'unbekannt.xlsx').exists() and any('Hamburg' in l for l in logs)
+
+
+def test_final_export_dry_run_writes_nothing_and_states_filter(fx, tmp_path):
+    _final_fx(fx)
+    out = tmp_path / 'final'
+    rep = export.final_export(fx.db, out, states=['hamburg'], dry_run=True, log=lambda *a: None)
+    assert not out.exists() and rep['states']['Hamburg']['cells_estimated'] > 0 and 'Bayern' not in rep['states']
+
+
+def test_sheets_limits_warn():
+    from lead_scraper import xlsx
+    assert xlsx.sheet_limits({'T': [['a'], ['x' * 60000]]}) and not xlsx.sheet_limits({'T': [['a'], ['b']]})
+    big = {'T': [['c'] * 1000] * 10_001}
+    assert any('10,000,000' in w for w in xlsx.sheet_limits(big))

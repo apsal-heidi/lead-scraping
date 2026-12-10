@@ -813,3 +813,82 @@ def test_large_team_page_sent_whole_with_bigger_budget():
     lead = {'name': 'M', 'website': 'x', 'main_phone': '1', 'city': 'H'}
     text, _ = extract.build_input(lead, [team], select=True)
     assert 'Mitarbeiter 299,' in text and len(text) > 30000      # the whole page, past the 20k-token budget
+
+
+def test_new_batch_sends_only_missing_leads_after_drain(db, monkeypatch, tmp_path):
+    """M8: old open job for A,B,C is ingested by drain_open; the new batch for A,B,C,D contains only D."""
+    from lead_scraper import batchrun
+    ids = _batch_leads(db, monkeypatch, tmp_path, n=4)
+    old_ids, c = ids[:3], FakeBatchClient(EMPTY, statuses=('completed',))
+    batchrun.ensure_table(db)
+    opath = extract.build_batch_requests(db, old_ids, 'qualify', path=extract.BATCH_DIR / 'extract-qualify-OLD.jsonl')
+    j = batchrun.submit(db, c, opath, 'extract_qualify')
+    db.execute('UPDATE batch_jobs SET meta_path=? WHERE id=?', (str(opath.with_suffix('.meta.json')), j))
+    db.commit()
+    res = batchrun.extract_batch(db, ids, client=c, poll_s=0, sleep=lambda s: None, today=TODAY)
+    sent_new = [json.loads(x)['custom_id'].split('|')[0] for x in c.uploads[1].splitlines()]
+    assert len(c.uploads) == 2 and sent_new == ['L3']
+    assert {r['lead_id'] for r in res} == set(ids) and not any(r.get('error') for r in res)
+    assert len(core.rows(db, "SELECT * FROM usage WHERE step='extract_qualify_batch'")) == 4   # paid once each
+
+
+# ------------------------------------------------------------------ M10: Deep checkpoints per stage
+def _spy_stages(monkeypatch, fail_stage=None, _real=[]):
+    from lead_scraper import batchrun
+    if not _real:
+        _real.append(batchrun.extract_stage)
+    calls, real = [], _real[0]
+
+    def spy(db, jobs, stage, run_key, **kw):
+        calls.append((stage, run_key, sorted(j['lead_id'] for j in jobs)))
+        if stage == fail_stage:
+            raise RuntimeError('crash')
+        return real(db, jobs, stage, run_key, **kw)
+    monkeypatch.setattr(batchrun, 'extract_stage', spy)
+    return calls
+
+
+def test_deep_resume_after_round1_starts_at_round2_without_resend(tmp_path, monkeypatch):
+    pipeline, d, leads, dbp = _staged_setup(tmp_path, monkeypatch)
+    kw = {'batch_kw': {'poll_s': 0, 'sleep': lambda s: None}}
+    calls = _spy_stages(monkeypatch, fail_stage='round2')
+    c = FakeBatchClient(EMPTY, statuses=('completed',))
+    with pytest.raises(RuntimeError):
+        pipeline.deep_staged(d, leads, workers=2, client=_wrap(c, FakeClient(EMPTY)), **kw)
+    assert [x[0] for x in calls] == ['topic', 'round1', 'round2']
+    done = {(r['lead_id'], r['stage']) for r in core.rows(d, 'SELECT lead_id, stage FROM deep_progress')}
+    assert done == {(l, s) for l in ('S0', 'S1') for s in ('topic', 'round1')}
+    uploads = len(c.uploads)
+    calls.clear()
+    # resume: the stage that crashed is run again, topic and round 1 are not touched
+    calls2 = _spy_stages(monkeypatch)
+    res, secs = pipeline.deep_staged(core.connect(dbp), leads, workers=2, client=_wrap(c, FakeClient(EMPTY)), **kw)
+    assert [x[0] for x in calls2] == ['round2'] and all('error' not in r for r in res)
+    assert len(c.uploads) == uploads + 1 and secs['resumed_leads'] == 2
+    d2 = core.connect(dbp)
+    assert {r['research_status'] for r in core.rows(d2, 'SELECT research_status FROM leads')} == {'deep_done'}
+
+
+def test_deep_lead_done_mid_run_stays_done(tmp_path, monkeypatch):
+    pipeline, d, leads, dbp = _staged_setup(tmp_path, monkeypatch)
+    real = pipeline._deep_finish
+
+    def fin(db, lead, st):
+        if lead['id'] == 'S1':
+            raise RuntimeError('finish crash')
+        return real(db, lead, st)
+    monkeypatch.setattr(pipeline, '_deep_finish', fin)
+    c = FakeBatchClient(EMPTY, statuses=('completed',))
+    kw = {'batch_kw': {'poll_s': 0, 'sleep': lambda s: None}}
+    res, _ = pipeline.deep_staged(d, leads, workers=2, client=_wrap(c, FakeClient(EMPTY)), **kw)
+    assert 'error' in res[1] and 'error' not in res[0]
+    d2 = core.connect(dbp)
+    st = {r['id']: r['research_status'] for r in core.rows(d2, 'SELECT id, research_status FROM leads')}
+    assert st['S0'] == 'deep_done'                                   # S0 done right away, not at the end of the run
+    stages = {(r['lead_id'], r['stage']) for r in core.rows(d2, 'SELECT lead_id, stage FROM deep_progress')}
+    assert ('S0', 'finish') in stages and ('S1', 'finish') not in stages and ('S1', 'round2') in stages
+    monkeypatch.setattr(pipeline, '_deep_finish', real)
+    calls = _spy_stages(monkeypatch)
+    res, _ = pipeline.deep_staged(d2, [l for l in leads if l['id'] == 'S1'], workers=2, client=_wrap(c, FakeClient(EMPTY)), **kw)
+    assert calls == [] and 'error' not in res[0]                    # only the finish stage ran
+    assert {r['research_status'] for r in core.rows(core.connect(dbp), 'SELECT research_status FROM leads')} == {'deep_done'}

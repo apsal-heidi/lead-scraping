@@ -289,3 +289,23 @@ def test_reconcile_marks_stale_job(db):
     st = {r['id']: r['status'] for r in core.rows(db, 'SELECT id,status FROM batch_jobs')}
     assert st == {'batch_old': 'expired', 'batch_run': 'in_progress'}
     assert [j['id'] for j in batchrun.open_jobs(db)] == ['batch_run']
+
+
+def test_stage_new_batch_sends_only_custom_ids_without_result(db, monkeypatch, tmp_path):
+    """M8: an old open stage job (L0-L2) is ingested; the new stage batch (L0-L3) contains only L3."""
+    c = Fake()
+    out, _ = _stage(db, monkeypatch, tmp_path, c, n=3, max_req=100)            # run_key 'rk': L0-L2 done...
+    # ...simulate "still open" old job: same content under another run key, status reset to open
+    old = tmp_path / 'b' / 'deep-oldkey-topic.jsonl'
+    (tmp_path / 'b' / 'deep-rk-topic.jsonl').rename(old)
+    (tmp_path / 'b' / 'deep-rk-topic.meta.json').rename(old.with_suffix('.meta.json'))
+    db.execute("UPDATE batch_jobs SET status='in_progress', usage_logged=0, input_path=?, meta_path=?, input_hash='x'",
+               (str(old), str(old.with_suffix('.meta.json'))))
+    db.commit()
+    c2 = Fake()
+    c2.inputs['batch1'] = c.inputs['batch1']
+    c2.uploads = list(c.uploads)
+    out2, sync = _stage(db, monkeypatch, tmp_path, c2, n=4, max_req=100)
+    new = [x for k, x in c2.inputs.items() if k != 'batch1' or len(c2.inputs) == 1]
+    sent = [json.loads(l)['custom_id'] for x in new for l in x.splitlines()]
+    assert sent == ['L3|deep|topic|0'] and out2['requests'] == 1 and not sync

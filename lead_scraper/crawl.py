@@ -29,6 +29,7 @@ cells / parts of a small contact card, and " | " for wide column gaps in PDF lay
 from __future__ import annotations
 
 import atexit
+import gzip
 import importlib.util
 import json
 import os
@@ -234,10 +235,189 @@ class FetchResult:
     fetched_at: str = ''
     from_cache: bool = False
     detail: str = ''
+    cache_path: Path | None = None    # body file in the page cache (so a stored PDF's original can be dropped)
 
     @property
     def ok(self) -> bool:
         return self.error is None and 200 <= self.status < 300
+
+
+# ============================================================== connection check on demand (M7)
+
+NET_ERRORS = frozenset({'dns', 'timeout', 'connection'})       # network-level failures (not tls/http)
+DEFAULT_NET_CHECK_URLS = ('http://connectivitycheck.gstatic.com/generate_204',
+                          'http://www.msftconnecttest.com/connecttest.txt',
+                          'https://1.1.1.1/')
+NET_STREAK = 10          # failed fetches in a row ...
+NET_WINDOW = 40          # ... or more than half of the last 40
+NET_CACHE_S = 60.0       # a check result is valid for 60 s
+NET_RECHECK_S = 60.0     # offline: look again every minute
+
+
+class OfflineTimeout(RuntimeError):
+    """The connection stayed down for LS_OFFLINE_MAX_MIN minutes: the run stops cleanly (resume later)."""
+
+
+def net_check_urls() -> list[str]:
+    """Connectivity endpoints; LS_NET_CHECK_URLS (comma separated; set but empty = checks off, always online)."""
+    env = os.environ.get('LS_NET_CHECK_URLS')
+    if env is not None:
+        return [u.strip() for u in env.split(',') if u.strip()]
+    return list(DEFAULT_NET_CHECK_URLS)
+
+
+def offline_max_min() -> float:
+    try:
+        return float(os.environ.get('LS_OFFLINE_MAX_MIN', '30'))
+    except ValueError:
+        return 30.0
+
+
+def _net_expect(url: str, status: int, body: str) -> bool:
+    if 'generate_204' in url:
+        return status == 204
+    if 'connecttest' in url:
+        return body.strip().startswith('Microsoft Connect Test')
+    return 200 <= status < 400
+
+
+def _net_probe(url: str) -> tuple[int, str]:
+    r = requests.get(url, timeout=5, allow_redirects=False, headers={'User-Agent': core.UA}, stream=True)
+    try:
+        return r.status_code, r.raw.read(200, decode_content=True).decode('utf-8', 'replace')
+    finally:
+        r.close()
+
+
+class NetMonitor:
+    """On-demand connectivity check shared by all crawl threads of one Fetcher.
+
+    record() is told every real network fetch. ensure_online() is called before a DNS error is believed
+    and after a failure streak: it probes the endpoints (cached 60 s). If all are down, every worker is
+    paused (gate()), the probe repeats every 60 s, workers continue when it is back, and the leads whose
+    fetches failed meanwhile are queued for a re-read (pop_requeue()). After offline_max_min the run
+    stops with OfflineTimeout. probe/clock/sleep are injectable for tests."""
+
+    def __init__(self, urls=None, probe=None, clock=time.monotonic, sleep=time.sleep,
+                 max_min: float | None = None, cache_s: float = NET_CACHE_S, recheck_s: float = NET_RECHECK_S):
+        self._urls = urls
+        self.probe = probe or _net_probe
+        self.clock, self.sleep = clock, sleep
+        self.max_min = max_min
+        self.cache_s, self.recheck_s = cache_s, recheck_s
+        self._lock = threading.Lock()
+        self._online = threading.Event()
+        self._online.set()
+        self._driver = False
+        self._aborted: str | None = None
+        self._checked_at: float | None = None
+        self._window: list[bool] = []                 # True = failed, last NET_WINDOW fetches
+        self._streak = 0
+        self._last_success = clock()
+        self._fails: list[tuple[float, object]] = []  # (time, lead id) of network failures
+        self._requeue: set = set()
+        self._local = threading.local()
+        self.checks = 0                               # probe rounds run (for reports and tests)
+        self.offline_events = 0
+
+    def set_lead(self, lead_id) -> None:
+        self._local.lead = lead_id
+
+    def urls(self) -> list[str]:
+        return list(self._urls) if self._urls is not None else net_check_urls()
+
+    def _probe_all(self) -> bool:
+        urls = self.urls()
+        if not urls:
+            return True
+        self.checks += 1
+        for u in urls:
+            try:
+                status, body = self.probe(u)
+            except Exception:  # noqa: BLE001 - an unreachable endpoint is just "not passed"
+                continue
+            if _net_expect(u, status, body):
+                return True
+        return False
+
+    def gate(self) -> None:
+        """Called before every request: blocks while the connection is down; raises when it stayed down too long."""
+        while not self._online.is_set():
+            self._online.wait(0.05)
+        if self._aborted:
+            raise OfflineTimeout(self._aborted)
+
+    def record(self, ok: bool) -> bool:
+        """Note one fetch. True when the failure streak (10 in a row / >50% of the last 40) is reached."""
+        with self._lock:
+            self._window.append(not ok)
+            del self._window[:-NET_WINDOW]
+            if ok:
+                self._streak = 0
+                self._last_success = self.clock()
+                return False
+            self._streak += 1
+            lead = getattr(self._local, 'lead', None)
+            if lead is not None:
+                self._fails.append((self.clock(), lead))
+                del self._fails[:-2000]
+            return self._streak >= NET_STREAK or (len(self._window) >= NET_WINDOW and sum(self._window) * 2 > len(self._window))
+
+    def ensure_online(self) -> str:
+        """'online' (connection fine; the failure is real) or 'recovered' (it was down and is back: retry).
+        Raises OfflineTimeout after the maximum offline time."""
+        if self._aborted:
+            raise OfflineTimeout(self._aborted)
+        with self._lock:
+            if not self._online.is_set() or self._driver:
+                drive = False
+            else:
+                fresh = self._checked_at is not None and self.clock() - self._checked_at < self.cache_s
+                if fresh:
+                    return 'online'
+                if self._probe_all():
+                    self._checked_at = self.clock()
+                    self._streak = 0
+                    self._window.clear()
+                    return 'online'
+                self._driver = drive = True
+                self._online.clear()
+                self.offline_events += 1
+                t0 = self.clock()
+                since = self._last_success
+                self._requeue |= {lead for ts, lead in self._fails if ts >= since}
+        if not drive:
+            self.gate()
+            return 'recovered'
+        limit = (offline_max_min() if self.max_min is None else self.max_min) * 60
+        print(f'[net] connection down, crawl paused; checking every {self.recheck_s:.0f} s '
+              f'(stop after {limit / 60:.0f} min)', file=sys.stderr, flush=True)
+        try:
+            while True:
+                self.sleep(self.recheck_s)
+                if self._probe_all():
+                    break
+                if self.clock() - t0 >= limit:
+                    self._aborted = (f'offline for {limit / 60:.0f} minutes: crawl stopped cleanly, '
+                                     f'run `resume` when the connection is back')
+                    raise OfflineTimeout(self._aborted)
+        finally:
+            with self._lock:
+                self._driver = False
+                if not self._aborted:
+                    self._checked_at = self.clock()
+                    self._streak = 0
+                    self._window.clear()
+                    self._last_success = self.clock()
+            self._online.set()
+        print('[net] connection back, crawl continues', file=sys.stderr, flush=True)
+        return 'recovered'
+
+    def pop_requeue(self) -> set:
+        """Lead ids whose fetches failed while the connection was down (clears the set)."""
+        with self._lock:
+            out, self._requeue = self._requeue, set()
+            return out
 
 
 class HostThrottle:
@@ -284,11 +464,118 @@ def _classify_exc(e: Exception) -> str:
     return 'connection'
 
 
+# ============================================================== page cache files (gzip; plain files from before still read)
+
+def gz_path(body_p: Path) -> Path:
+    return body_p.with_name(body_p.name + '.gz')
+
+
+def read_cached_body(body_p: Path) -> tuple[bytes, bool]:
+    """(body, file found). Reads <hash>.gz, else the old plain <hash>."""
+    gp = gz_path(body_p)
+    if gp.exists():
+        with gzip.open(gp, 'rb') as fh:
+            return fh.read(), True
+    if body_p.exists():
+        return body_p.read_bytes(), True
+    return b'', False
+
+
+def drop_cached(body_p: Path | None) -> None:
+    """Delete a cache entry (body and meta) so that a later read fetches it again."""
+    if body_p is None:
+        return
+    for p in (body_p, gz_path(body_p), body_p.with_name(body_p.name + '.json')):
+        try:
+            p.unlink()
+        except OSError:
+            pass
+
+
+def cache_max_gb() -> float:
+    try:
+        return float(os.environ.get('LS_CACHE_MAX_GB', '3'))
+    except ValueError:
+        return 3.0
+
+
+def _dir_size(d: Path) -> int:
+    with os.scandir(d) as it:
+        return sum(e.stat().st_size for e in it if e.is_file())
+
+
+def prune_cache_size(cache_dir: Path | str | None = None, max_gb: float | None = None, apply: bool = True) -> dict:
+    """Delete the oldest page-cache entries (body + meta, by meta mtime) until the directory is under the cap.
+    Only the http page cache: search, serper, places, osm and directories caches are never touched."""
+    d = Path(cache_dir or CACHE_DIR)
+    cap = int((cache_max_gb() if max_gb is None else max_gb) * 1e9)
+    if not d.exists():
+        return {'dir': str(d), 'cap_gb': cap / 1e9, 'before_mb': 0, 'after_mb': 0, 'deleted_entries': 0}
+    groups: dict[str, list[tuple[Path, int, float]]] = {}
+    total = 0
+    with os.scandir(d) as it:
+        for e in it:
+            if not e.is_file() or e.name.endswith('.tmp'):
+                continue
+            st = e.stat()
+            h = e.name.split('.', 1)[0]
+            groups.setdefault(h, []).append((Path(e.path), st.st_size, st.st_mtime))
+            total += st.st_size
+    before = total
+    deleted = 0
+    if total > cap:
+        for h, files in sorted(groups.items(), key=lambda kv: max(m for _, _, m in kv[1])):
+            if total <= cap:
+                break
+            for p, size, _ in files:
+                total -= size
+                if apply:
+                    try:
+                        p.unlink()
+                    except OSError:
+                        pass
+            deleted += 1
+    return {'dir': str(d), 'cap_gb': cap / 1e9, 'before_mb': round(before / 1e6, 1), 'after_mb': round(total / 1e6, 1),
+            'deleted_entries': deleted, 'applied': apply}
+
+
+def compress_cache(cache_dir: Path | str | None = None) -> dict:
+    """One-off migration: gzip the plain body files of the page cache in place, file by file (streamed; the
+    original is removed right after its .gz is complete, so disk never needs double space)."""
+    d = Path(cache_dir or CACHE_DIR)
+    out = {'dir': str(d), 'files': 0, 'before_mb': 0.0, 'after_mb': 0.0, 'errors': 0}
+    if not d.exists():
+        return out
+    before = _dir_size(d)
+    todo = []
+    with os.scandir(d) as it:
+        for e in it:
+            if e.is_file() and '.' not in e.name:       # plain body files are bare hashes
+                todo.append(Path(e.path))
+    for p in todo:
+        gp, tmp = gz_path(p), p.with_name(p.name + '.gz.tmp')
+        try:
+            st = p.stat()
+            with open(p, 'rb') as src, gzip.GzipFile(tmp, 'wb', 6, mtime=0) as dst:
+                shutil.copyfileobj(src, dst, 1 << 20)
+            os.utime(tmp, (st.st_atime, st.st_mtime))
+            os.replace(tmp, gp)
+            p.unlink()
+            out['files'] += 1
+        except OSError:
+            out['errors'] += 1
+            tmp.unlink(missing_ok=True)
+    out['before_mb'] = round(before / 1e6, 1)
+    out['after_mb'] = round(_dir_size(d) / 1e6, 1)
+    return out
+
+
 class Fetcher:
     """Polite cached HTTP fetcher shared by all crawl threads."""
 
     def __init__(self, cache_dir: Path | str | None = None, refresh: bool = False,
-                 session_factory=None, delay: float = HOST_DELAY, renderer=None, browser: bool | None = None):
+                 session_factory=None, delay: float = HOST_DELAY, renderer=None, browser: bool | None = None,
+                 net: NetMonitor | None = None):
         """renderer(url, allow) -> (final_url, status, html) renders one page (default: the shared
         headless Chromium); allow(url) says whether the browser may load a document URL.
         browser=False (or LS_BROWSER=0 when None) turns the browser fallback off."""
@@ -296,6 +583,7 @@ class Fetcher:
         self.browser = browser_enabled() if browser is None else browser
         self._renderer = renderer
         self.refresh = refresh
+        self.net = net or NetMonitor()
         self.delay = delay
         self.throttle = HostThrottle(delay)
         self._local = threading.local()
@@ -331,12 +619,13 @@ class Fetcher:
             meta = json.loads(meta_p.read_text())
             if max_age is not None and time.time() - meta.get('cached_ts', 0) > max_age:
                 return None
-            body = body_p.read_bytes() if body_p.exists() else b''
-        except (OSError, ValueError):
+            body, found = read_cached_body(body_p)
+        except (OSError, ValueError, EOFError):
             return None
         return FetchResult(url=url, final_url=meta.get('final_url') or url, status=meta.get('status', 0),
                            content_type=meta.get('content_type', ''), body=body, error=meta.get('error'),
-                           fetched_at=meta.get('fetched_at', ''), from_cache=True, detail=meta.get('detail', ''))
+                           fetched_at=meta.get('fetched_at', ''), from_cache=True, detail=meta.get('detail', ''),
+                           cache_path=body_p if found else None)
 
     def _cache_put(self, r: FetchResult, key: str | None = None) -> None:
         # Network-level failures (dns/tls/timeout/connection) are not cached so a later run retries.
@@ -344,7 +633,10 @@ class Fetcher:
             return
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         body_p, meta_p = self._cache_paths(key or r.url)
-        core.atomic_write(body_p, r.body)
+        core.atomic_write(gz_path(body_p), gzip.compress(r.body, 6, mtime=0))
+        if body_p.exists():
+            body_p.unlink(missing_ok=True)                # an older plain copy is replaced by the .gz
+        r.cache_path = body_p
         meta = {'url': r.url, 'final_url': r.final_url, 'status': r.status, 'content_type': r.content_type,
                 'error': r.error, 'fetched_at': r.fetched_at, 'cached_ts': time.time(), 'detail': r.detail}
         core.atomic_write(meta_p, json.dumps(meta))
@@ -406,7 +698,24 @@ class Fetcher:
 
     # ---------------------------------------------------------------- raw request
     def _raw_get(self, url: str, max_bytes: int, follow: bool = False) -> FetchResult:
-        """One GET (one retry on timeout/connection/5xx/429), throttled per host, size-capped."""
+        """One GET (one retry on timeout/connection/5xx/429), throttled per host, size-capped.
+
+        Network failures feed the connection monitor: a DNS error is only believed after a connectivity
+        check, and a failure streak triggers one. If the connection was down, the GET is repeated once
+        it is back (workers pause meanwhile)."""
+        net = self.net
+        for round_ in range(2):
+            net.gate()
+            res = self._get_with_retry(url, max_bytes, follow)
+            failed = res.error in NET_ERRORS
+            tripped = net.record(not failed)
+            if failed and (res.error == 'dns' or tripped) and round_ == 0:
+                if net.ensure_online() == 'recovered':
+                    continue
+            break
+        return res
+
+    def _get_with_retry(self, url: str, max_bytes: int, follow: bool) -> FetchResult:
         host = urlsplit(url).hostname or ''
         last: FetchResult | None = None
         for attempt in range(2):
@@ -1490,6 +1799,7 @@ class Page:
     frames: list[str] = field(default_factory=list)
     needs_render: bool = False        # plain HTML is JS-only (or a thin script-heavy home page)
     rendered: bool = False            # blocks come from the headless-browser render
+    pdf_cache: Path | None = None     # cached original of a PDF; deleted once the text blocks are stored
 
     @property
     def content_hash(self) -> str:
@@ -1511,7 +1821,7 @@ def build_page(res: FetchResult, kind: str, keep_footer: bool = False) -> tuple[
         blocks = text_to_blocks(text)
         pd, src = page_dating(kind, text, pdf_body=res.body)
         return Page(url=res.final_url, kind=kind, status=res.status, fetched_at=res.fetched_at, blocks=blocks,
-                    page_date=pd, page_date_source=src, is_pdf=True,
+                    page_date=pd, page_date_source=src, is_pdf=True, pdf_cache=res.cache_path,
                     title=method), (None if blocks else 'pdf_empty')
     if ct and not any(x in ct for x in ('html', 'xml', 'text/plain')):
         return None, 'non_html'
@@ -1617,38 +1927,6 @@ def is_parked_page(home: 'Page') -> bool:
         return False
     text = ' '.join(b['text'] for b in home.blocks) + ' ' + (home.title or '')
     return len(text) < 1500 and bool(_PARKED_RE.search(text))
-
-
-class CrawlAborted(RuntimeError):
-    """The pre-crawl canary failed: the network (not the leads' sites) is the problem. Nothing was marked dead."""
-
-
-def canary_urls() -> list[str]:
-    """Known-good URLs fetched before a crawl batch. LS_CANARY_URLS (comma separated; empty = off)."""
-    env = os.environ.get('LS_CANARY_URLS')
-    if env is not None:
-        return [u.strip() for u in env.split(',') if u.strip()]
-    return list(CANARY_URLS)
-
-
-CANARY_URLS = ('https://www.destatis.de/robots.txt', 'https://www.bundesregierung.de/robots.txt')
-
-
-def canary_check(f: 'Fetcher', urls: list[str] | None = None) -> dict:
-    """Fetch each canary URL bypassing the cache. Raises CrawlAborted when none answers 200."""
-    urls = canary_urls() if urls is None else list(urls)
-    if not urls:
-        return {'ok': True, 'checked': 0}
-    res = {}
-    for u in urls:
-        try:
-            r = f.fetch(u, refresh=True)
-            res[u] = 'ok' if r.ok else (r.error or f'http_{r.status}')
-        except Exception as e:  # noqa: BLE001
-            res[u] = f'{type(e).__name__}'
-    if not any(v == 'ok' for v in res.values()):
-        raise CrawlAborted(f'canary check failed, network or DNS is down, crawl aborted before marking any site dead: {res}')
-    return {'ok': True, 'checked': len(urls), 'results': res}
 
 
 class _Crawl:
@@ -1910,6 +2188,10 @@ def store_pages(db: sqlite3.Connection, lead_id: str, pages: list[Page]) -> int:
                ON CONFLICT(id) DO UPDATE SET kind=excluded.kind, fetched_at=excluded.fetched_at,
                  status=excluded.status, content_hash=excluded.content_hash, page_date=excluded.page_date,
                  page_date_source=excluded.page_date_source, blocks_json=excluded.blocks_json''', rows_)
+    for p in pages:
+        if p.is_pdf and p.pdf_cache is not None and p.blocks:
+            drop_cached(p.pdf_cache)       # the text is stored now; a later re-read fetches the PDF again
+            p.pdf_cache = None
     return len(rows_)
 
 
@@ -1985,27 +2267,31 @@ def fetch_urls(db: sqlite3.Connection, lead, urls: list[str], kind: str = 'searc
 
 
 def crawl_many(db: sqlite3.Connection, leads, workers: int = 8, max_pages: int = 10, refresh: bool = False,
-               fetcher: Fetcher | None = None, progress=None, canary: list[str] | None = None) -> list[dict]:
+               fetcher: Fetcher | None = None, progress=None) -> list[dict]:
     """Crawl many leads in a thread pool. Leads sharing a registrable domain run in one task, so a host
     is never fetched in parallel (the per-host lock enforces this anyway). Only this (calling) thread
     writes to SQLite, one short transaction per lead. A summary is saved to the runs table.
     The shared headless browser (started only if a page needed it) is closed at the end.
-    Before crawling, a canary check fetches known-good URLs (canary_urls(), or `canary`; with a custom
-    `fetcher` only when `canary` is given): if none answers, CrawlAborted is raised and no lead is touched.
+    Connection check on demand (fetcher.net, see NetMonitor): when the connection is down all workers
+    pause and continue when it is back; leads whose fetches failed meanwhile are re-read at the end so
+    they are not marked dead or unreachable. After LS_OFFLINE_MAX_MIN minutes offline OfflineTimeout is
+    raised (finished leads are stored; `resume` continues later). Afterwards the page cache is pruned
+    to LS_CACHE_MAX_GB.
     Memory: tasks are submitted in a sliding window and each future (with its pages) is dropped as soon as
     its result is stored; only the light reports are kept."""
     f = fetcher or get_fetcher(refresh)
-    if canary is not None or fetcher is None:
-        canary_check(f, canary)
-    groups: dict[str, list] = defaultdict(list)
-    for ld in leads:
-        groups[regdom(_lead_get(ld, 'website') or '') or f"_nosite_{_lead_get(ld, 'id')}"].append(ld)
+    net = getattr(f, 'net', None)
+    by_id = {_lead_get(ld, 'id'): ld for ld in leads}
 
     def work(group):
         out = []
         for ld in group:
+            if net is not None:
+                net.set_lead(_lead_get(ld, 'id'))
             try:
                 out.append(crawl_lead_pages(ld, max_pages=max_pages, fetcher=f))
+            except OfflineTimeout:
+                raise
             except Exception as e:  # noqa: BLE001 - one bad site must not stop the batch
                 out.append(([], {'lead_id': _lead_get(ld, 'id'), 'website': _lead_get(ld, 'website'),
                                  'error': f'{type(e).__name__}: {e}', 'pages': {}, 'pages_total': 0,
@@ -2015,7 +2301,11 @@ def crawl_many(db: sqlite3.Connection, leads, workers: int = 8, max_pages: int =
 
     started = core.now()
     reports: list[dict] = []
-    try:
+
+    def run_groups(batch_leads) -> None:
+        groups: dict[str, list] = defaultdict(list)
+        for ld in batch_leads:
+            groups[regdom(_lead_get(ld, 'website') or '') or f"_nosite_{_lead_get(ld, 'id')}"].append(ld)
         with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
             todo = iter(list(groups.values()))
             window = max(2, workers * 2)
@@ -2039,8 +2329,23 @@ def crawl_many(db: sqlite3.Connection, leads, workers: int = 8, max_pages: int =
                             progress(rep)
                     results = pages = None      # drop the pages
                 done = fut = None
+
+    try:
+        run_groups(leads)
+        for _ in range(3):                      # re-read leads that failed while the connection was down
+            ids = net.pop_requeue() if net is not None else set()
+            again = [r['lead_id'] for r in reports if r['lead_id'] in ids and r['lead_id'] in by_id
+                     and (r.get('dead_site') or r.get('unreachable') or NET_ERRORS & set(r.get('failure_counts', {})))]
+            if not again:
+                break
+            reports[:] = [r for r in reports if r['lead_id'] not in again]
+            run_groups([by_id[i] for i in again])
     finally:
         close_browser()
+        try:
+            prune_cache_size(f.cache_dir if isinstance(getattr(f, 'cache_dir', None), Path) else None)
+        except OSError:
+            pass
     summary = {'leads': len(reports), 'pages': sum(r['pages_total'] for r in reports),
                'blocks': sum(r['blocks_total'] for r in reports),
                'dead_sites': sum(bool(r.get('dead_site')) for r in reports),

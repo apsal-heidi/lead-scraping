@@ -59,6 +59,15 @@ CITY_AREAS = {'hamburg': '["ISO3166-2"="DE-HH"]["boundary"="administrative"]',
                  for k, ags in (('duesseldorf', '05111000'), ('koeln', '05315000'),
                                 ('hilden', '05158016'), ('langenfeld', '05158020'))}}
 AREA_MARKER = 'in_city_area'
+AGS_TAG = 'de:amtlicher_gemeindeschluessel'
+
+
+def area_filter(ags: str) -> str:
+    """Overpass area selector by official key (M2, Germany-wide): a municipality is an exact 8-digit key, a county
+    (Kreis, 5 digits) matches the 5-digit key and its kreisfreie-Stadt form (5 digits + 000)."""
+    if len(ags) == 8:
+        return f'["boundary"="administrative"]["{AGS_TAG}"="{ags}"]'
+    return f'["boundary"="administrative"]["{AGS_TAG}"~"^{ags}(000)?$"]'
 
 
 class OverpassError(RuntimeError):
@@ -189,8 +198,18 @@ def to_lead(el: dict, city: disc.City, batch: str, timestamp: str | None = None)
     }
 
 
-def in_city(tags: dict, oid: str, city: disc.City, area_ids: set[str] | None) -> bool:
-    """discovery's address rule; without postcode and city, inside the city boundary area."""
+def element_ags(el: dict, b=None) -> str | None:
+    """Municipality of an OSM element by point-in-polygon on its position (node lat/lon or way/relation centre)."""
+    from lead_scraper import geo
+    pos = el if 'lat' in el else (el.get('center') or {})
+    return (b or geo.boundaries()).locate(pos.get('lon'), pos.get('lat'))
+
+
+def in_city(tags: dict, oid: str, city: disc.City, area_ids: set[str] | None, el: dict | None = None) -> bool:
+    """discovery's address rule; without postcode and city, inside the city boundary area.
+    A generic city (city.ags): inside the OSM boundary area of the query, or inside the BKG polygon."""
+    if city.ags:
+        return (area_ids is not None and oid in area_ids) or (el is not None and element_ags(el) == city.ags)
     a = address(tags)
     if not (a['locality'] or a['postcode']) and area_ids is not None:
         return oid in area_ids
@@ -220,7 +239,7 @@ def select(data: dict, city: disc.City, batch: str) -> tuple[list[dict], dict]:
             continue
         seen.add(osm_id(el))
         counts['relevant'] += 1
-        if not in_city(tags, osm_id(el), city, area_ids):
+        if not in_city(tags, osm_id(el), city, area_ids, el):
             counts['not_in_city'] += 1
             continue
         leads.append(to_lead(el, city, batch, ts))
@@ -277,6 +296,62 @@ def process(db, data: dict, city: disc.City, batch: str) -> dict:
             'excluded': sum(1 for e in excl.values() if e) - dup,
             'inserted': loaded['inserted'], 'stale_removed': len(loaded['stale']),
             'kept_rows_enriched': enriched}
+
+
+def run_area(db, ags_or_county: str, refresh: bool = False, cache_dir: Path | None = None,
+             waves: tuple[int, ...] = (3,)) -> dict:
+    """Germany-wide OSM discovery (M2), driven by the municipalities table.
+
+    8-digit AGS (waves 1-2): one Overpass query for the municipality (bbox of its polygon + OSM boundary area by
+    de:amtlicher_gemeindeschluessel), loaded into batch = municipality slug.
+    5-digit county AGS (wave 3): ONE query for the whole county (bbox of its polygons, no area part); every element is
+    assigned to a municipality by point-in-polygon and loaded into that municipality's batch. Only municipalities
+    of the county whose plan wave is in `waves` get leads (wave 1-2 municipalities of the county were done by their own
+    query); returns the sum of the counts plus per-municipality 'by_municipality'."""
+    from lead_scraper import geo
+    key = str(ags_or_county).strip()
+    if len(key) == 8:
+        city = disc.city_for_ags(db, key)
+        started = core.now()
+        data = fetch(city.bbox, area_filter(key), refresh=refresh, cache_dir=cache_dir)
+        rep = process(db, data, city, city.key)
+        _log_run(db, city.key, started, {'ags': key, 'bbox': city.bbox, **rep})
+        return rep
+    if len(key) != 5 or not key.isdigit():
+        raise ValueError(f'expected an 8-digit municipality or 5-digit county AGS, got {key!r}')
+    b = geo.boundaries()
+    started = core.now()
+    targets = [m for m in core.rows(db, 'SELECT ags FROM municipalities WHERE county_ags=? ORDER BY ord', (key,))
+               if int((geo.municipality(db, m['ags']) or {}).get('wave') or 0) in waves]
+    bbox = b.bbox(key)
+    data = fetch(bbox, None, refresh=refresh, cache_dir=cache_dir)
+    els, _ = split_marker(data)
+    owner = dict(zip((osm_id(e) for e in els), (element_ags(e, b) for e in els)))   # one vectorised-by-element pass
+    total = {'fetched': len(els), 'municipalities': 0, 'new_leads': 0, 'merged': 0, 'excluded': 0, 'inserted': 0,
+             'stale_removed': 0, 'kept_rows_enriched': 0, 'relevant': 0, 'in_city': 0, 'not_in_city': 0}
+    by_muni: dict[str, dict] = {}
+    for m in targets:
+        ags = m['ags']
+        mine = [e for e in els if owner.get(osm_id(e)) == ags]
+        city = disc.city_for_ags(db, ags)
+        if not mine and not core.rows(db, "SELECT 1 FROM leads WHERE batch=? AND source='osm' LIMIT 1", (city.key,)):
+            continue
+        rep = process(db, {'elements': mine, 'osm3s': data.get('osm3s')}, city, city.key)
+        by_muni[ags] = rep
+        total['municipalities'] += 1
+        for k in total:
+            if k in rep:
+                total[k] += rep[k]
+    total['fetched'] = len(els)
+    total['outside_targets'] = sum(1 for e in els if owner.get(osm_id(e)) not in {m['ags'] for m in targets})
+    _log_run(db, f'county-{key}', started, {'county': key, 'bbox': bbox, **total})
+    return {**total, 'by_municipality': by_muni}
+
+
+def _log_run(db, tag: str, started: str, report: dict) -> None:
+    db.execute('INSERT OR REPLACE INTO runs(id, step, started_at, finished_at, report_json) VALUES(?,?,?,?,?)',
+               (core.ident('osm', tag, started), 'osm', started, core.now(), core.jdump({'batch': tag, **report})))
+    db.commit()
 
 
 def run(db, batch: str, refresh: bool = False, cache_dir: Path | None = None) -> dict:

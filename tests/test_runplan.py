@@ -21,6 +21,11 @@ def munis(n1=25, n2=45):
     return out
 
 
+@pytest.fixture(autouse=True)
+def _target(monkeypatch):
+    monkeypatch.setattr(geo, 'BATCH_TARGET', 14_500)     # synthetic wave-1 cities: 10 per batch
+
+
 @pytest.fixture
 def db(tmp_path):
     d = core.connect(tmp_path / 't.sqlite')
@@ -35,10 +40,10 @@ def order(db):
 def test_plan_waves_and_batches(db):
     geo.build_plan(db, munis())
     w = {r[0]: r[1:] for r in db.execute('SELECT wave, count(*), count(DISTINCT batch_no) FROM municipalities GROUP BY wave')}
-    assert w[1] == (25, 3) and w[2] == (45, 3)           # 10 per wave-1 batch, 20 per wave-2 batch
-    assert w[3][1] == 3                                    # one batch per county
+    assert w[1] == (25, 3) and w[2] == (45, 1)           # cut by estimated leads: 10 per wave-1 batch, wave 2 in one
+    assert w[3] == (6, 1)                                  # three small counties fit one batch of ~4,000 estimated leads
     b3 = [b for b in geo.batches(db, 3)]
-    assert [len(b['cities']) for b in b3] == [2, 1, 3]     # 9000 (tie, lower county AGS first), 9000, 2500
+    assert [len(b['cities']) for b in b3] == [6]
 
 
 def test_wave3_counties_by_population(db):
@@ -260,7 +265,7 @@ def test_done_cities_skipped(db, tmp_path):
     f = Fake(db)
     r = runplan.Runner(db, run_dir=tmp_path / 'run', adapters=f.adapters(), out=lambda *a: None)
     r.run(wave=1, batches=1, until_step='discover')
-    assert 'hamburg' not in [c[2] for c in f.calls] and len(f.calls) == 9
+    assert 'hamburg' not in [c[2] for c in f.calls] and len(f.calls) == 10   # done city sits in its own batch
 
 
 def test_dry_run_changes_nothing(db, tmp_path):
@@ -313,3 +318,128 @@ def test_smoke_step_runs_all_steps_and_checks_failure_rate(db, tmp_path):
 def test_step_constant_marks_scope():
     assert [s.name for s in runplan.STEPS if s.scope == 'city'] == ['discover', 'osm', 'directories', 'fill', 'classify']
     assert runplan.STEP_NAMES[5:9] == ('qualify', 'channels', 'guard1', 'deep')
+
+
+# ---------------------------------------------------------------- R2: batches cut by estimated lead count
+def _unit(pop, state='S', done=False):
+    return {'est': geo.est_leads(pop), 'state': state, 'done': done}
+
+
+def test_cut_units_target_overflow_and_own_batch():
+    # 1.6 leads per 1,000: 1.5M = 2,400; 4M = 6,400 (own batch)
+    units = [_unit(4_000_000), _unit(1_000_000), _unit(1_000_000), _unit(1_000_000), _unit(100_000)]
+    assert geo.cut_units(units, 4000) == [1, 2, 2, 3, 3]
+    assert geo.cut_units([_unit(10_000)] * 3, 4000) == [1, 1, 1]
+
+
+def test_cut_units_state_change_closes_when_full_and_done_never_mixes():
+    full = [_unit(1_700_000, 'A'), _unit(100_000, 'B')]            # 2,720 (68%) + B: below 75%, mixes
+    assert geo.cut_units(full, 4000) == [1, 1]
+    full = [_unit(1_900_000, 'A'), _unit(100_000, 'B')]            # 3,040 (76%): B starts a new batch
+    assert geo.cut_units(full, 4000) == [1, 2]
+    assert geo.cut_units([_unit(10_000, done=True), _unit(10_000)], 4000) == [1, 2]
+
+
+def test_build_rows_default_target_hamburg_berlin():
+    m = munis(3, 0)
+    m[0]['population'] = 3_700_000
+    rows = geo.build_rows(m, target=4000)
+    assert [r['batch_no'] for r in rows if r['wave'] == 1] == [1, 2, 2]     # Berlin (~5.9k) alone, the other two together
+
+
+def test_recut_only_not_started_and_stable(db):
+    geo.build_plan(db, munis())
+    b1 = [b for b in geo.batches(db, 1)]
+    assert len(b1) == 3
+    # w1-b01 has started; b02 and b03 have not
+    runplan.sync_batch(db, b1[0])
+    db.execute("UPDATE run_state SET status='done' WHERE batch_key='w1-b01' AND step='discover'")
+    db.commit()
+    keep = {c['ags']: (c['batch_no'], c['ord']) for c in b1[0]['cities']}
+    rep = geo.recut_batches(db, target=1, per_1000=1.0)          # same signature as stored? no: new -> re-cut
+    assert rep['changed'] and rep['version'] == 2
+    after = geo.batches(db, 1)
+    assert [(c['ags'], c['batch_no'], c['ord']) for c in after[0]['cities']] == [(a, *v) for a, v in keep.items()]
+    assert all(len(b['cities']) == 1 for b in after[1:]) and after[1]['batch_no'] > 3   # new numbers, none reused
+    assert [b['key'] for b in after[1:]][0] not in {b['key'] for b in b1}
+    h = geo.plan_hash(db)
+    assert geo.recut_batches(db, target=1, per_1000=1.0) == {'changed': False} and geo.plan_hash(db) == h
+    assert geo.recut_batches(db, target=1, per_1000=1.0, force=True)['changed'] is False   # same cut: no change, no bump
+    assert geo.build_plan(db, munis())['recut']['changed']                 # back to the default target: re-cut again
+    assert geo.build_plan(db, munis())['recut'] == {'changed': False}      # same file, same settings: stable
+
+
+def test_done_batches_never_recut(db):
+    m = munis(3, 0)
+    m[0].update(ags='02000000', name='Hamburg')
+    geo.build_plan(db, m)
+    d = [c for c in geo.batches(db, 1)[0]['cities']]
+    assert d[0]['done'] == 1
+    geo.recut_batches(db, target=1, per_1000=1.0)
+    assert geo.batches(db, 1)[0]['cities'][0]['ags'] == '02000000'
+
+
+# ---------------------------------------------------------------- M12 / workers / M11
+def test_no_per_batch_export_step():
+    assert 'export' not in runplan.STEP_NAMES and 'export' not in runplan.SMOKE_STEPS
+    assert 'score' in runplan.STEP_NAMES and 'audit' in runplan.STEP_NAMES and 'report' in runplan.STEP_NAMES
+
+
+def test_old_export_rows_do_not_block_batch_done(db, tmp_path):
+    f, r = setup_runner(db, tmp_path)
+    b = geo.batches(db, 1)[0]
+    runplan.sync_batch(db, b)
+    db.execute("INSERT INTO run_state(batch_key,ags,step,status) VALUES(?,?,?,'pending')", (b['key'], '', 'export'))
+    db.execute("UPDATE run_state SET status='done' WHERE step!='export'")
+    db.commit()
+    assert runplan.batch_status(db, b) == 'done'
+
+
+def test_workers_per_step_are_passed(db, tmp_path, monkeypatch):
+    seen = {}
+    import inspect
+    from lead_scraper import pipeline
+    q_params = set(inspect.signature(pipeline.step_qualify).parameters)
+    d_params = set(inspect.signature(pipeline.step_deep).parameters)
+    monkeypatch.setattr(pipeline, 'step_qualify', lambda db_, b, **kw: seen.setdefault('qualify', kw) or {})
+    monkeypatch.setattr(pipeline, 'step_deep', lambda db_, b, **kw: seen.setdefault('deep', kw) or {})
+    ctx = runplan.Ctx(db, 'k', [{'slug': 'a', 'ags': '1'}])
+    runplan.ad_qualify(ctx)
+    runplan.ad_deep(ctx)
+    assert runplan.WORKERS == {'find_website': 32, 'crawl': 16, 'deep': 24, 'sync': 4}
+    assert seen['qualify']['workers'] == 32 and seen['qualify']['crawl_workers'] == 16 and seen['qualify']['sync_workers'] == 4
+    assert seen['deep']['workers'] == 24 and seen['deep']['sync_workers'] == 4
+    assert {'workers', 'crawl_workers', 'sync_workers'} <= q_params and {'workers', 'sync_workers'} <= d_params
+
+
+def test_custom_batch_of_existing_slugs_runs_open_and_dry_run(db, tmp_path):
+    m = munis()
+    m[0].update(ags='05315000', name='Köln')
+    m[1].update(ags='05111000', name='Düsseldorf')
+    geo.build_plan(db, m)
+    add_leads(db, 'koeln', 3)
+    db.execute("UPDATE leads SET research_status='deep_done' WHERE id='koeln-000'")
+    db.commit()
+    cb = runplan.custom_batch(db, 'rehearsal', ['koeln', 'duesseldorf'])
+    assert [c['slug'] for c in runplan.open_cities(cb)] == ['koeln', 'duesseldorf']      # done cities are open here
+    with pytest.raises(ValueError):
+        runplan.custom_batch(db, 'x', ['nirgendwo'])
+    lines = []
+    r = runplan.Runner(db, run_dir=tmp_path / 'run', out=lines.append, from_step='qualify')
+    res = r.run(dry_run=True, custom=[cb])
+    assert res['dry_run'] and any('custom' in l for l in lines) and not any(' discover ' in l for l in lines)
+    assert db.execute('SELECT count(*) FROM run_state').fetchone()[0] == 0
+    f = Fake(db)
+    r2 = runplan.Runner(db, run_dir=tmp_path / 'run2', adapters=f.adapters(), out=lambda *a: None, from_step='qualify')
+    assert r2.run(custom=[cb])['state'] == 'ok'
+    assert {c[1] for c in f.calls}.isdisjoint({'discover', 'osm', 'directories', 'fill', 'classify'})
+    assert all(c[0] == 'rehearsal' for c in f.calls) and 'qualify' in {c[1] for c in f.calls}
+
+
+def test_final_export_command_is_wired(db, monkeypatch, tmp_path):
+    from lead_scraper import export
+    got = {}
+    monkeypatch.setattr(export, 'final_export', lambda db_, out, states, **kw: got.update(out=out, states=states, **kw))
+    monkeypatch.setattr(core, 'connect', lambda *a, **k: db)
+    assert runplan.main(['final-export', '--out', str(tmp_path / 'o'), '--states', 'hamburg,bayern', '--dry-run']) == 0
+    assert got['states'] == ['hamburg', 'bayern'] and got['dry_run'] is True

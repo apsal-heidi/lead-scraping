@@ -343,6 +343,10 @@ def site_guess(db, lead_id: str) -> str:
 
 def sales_rows(db, batch: str | None = None, lead_ids=None, today: date | None = None) -> list[list]:
     views = sorted((_view(db, r['id'], today) for r in _leads(db, batch, lead_ids)), key=_sort_key)
+    return sales_from_views(db, views)
+
+
+def sales_from_views(db, views: list[dict]) -> list[list]:
     for an in views:
         if not an['lead'].get('website'):
             an['lead'] = {**an['lead'], 'website': site_guess(db, an['lead']['id'])}
@@ -521,6 +525,10 @@ def _needles(kpi: int, v: dict) -> list[str]:
 def full_rows(db, batch: str | None = None, today: date | None = None, lead_ids=None):
     """-> (leads rows, contacts rows, evidence rows), each header first."""
     views = sorted((_view(db, r['id'], today) for r in _leads(db, batch, lead_ids)), key=_sort_key)
+    return full_from_views(views)
+
+
+def full_from_views(views: list[dict]):
     leads = [list(FULL_HEADER)] + [full_row(an) for an in views]
     contacts, evidence = [list(CONTACTS_HEADER)], [list(EVIDENCE_HEADER)]
     for an in views:
@@ -612,3 +620,259 @@ def select_test_leads(db, batch: str | None, n: int = 40, today: date | None = N
         picked[t] += extra
         short -= len(extra)
     return picked['A'] + picked['B'] + picked['C']
+
+
+# ---------------------------------------------------------------- final export, one file set per Bundesland (M12 + R1)
+BUNDESLAENDER = ('Baden-Württemberg', 'Bayern', 'Berlin', 'Brandenburg', 'Bremen', 'Hamburg', 'Hessen',
+                 'Mecklenburg-Vorpommern', 'Niedersachsen', 'Nordrhein-Westfalen', 'Rheinland-Pfalz', 'Saarland',
+                 'Sachsen', 'Sachsen-Anhalt', 'Schleswig-Holstein', 'Thüringen')
+UNKNOWN_STATE = 'Unbekannt'
+TIERS = ('A', 'B', 'C', 'D')
+EXCLUDED_HEADER = ['Firma', 'Bezirk/PLZ', 'Bundesland', 'Website', 'Telefon', 'E-Mail', 'Grund', 'Grund (Code)',
+                   'Details', 'Gehört zu Firma', 'Gehört zu Lead-ID', 'lead_id']
+REASON_DE = {
+    'no_information': 'Keine Information: keine Website, kein Telefon, keine E-Mail',
+    'closed': 'Dauerhaft geschlossen',
+    'broker': 'Makler', 'broker_name': 'Makler (nach Firmenname)', 'broker_only': 'Nur Maklertätigkeit (laut Website)',
+    'not_property_manager': 'Keine Hausverwaltung (laut Website)',
+    'not_property_manager_name': 'Keine Hausverwaltung (nach Firmenname)',
+    'commercial_only': 'Nur Gewerbeverwaltung', 'cleaning': 'Reinigungs- / Gebäudedienst',
+    'metering_service': 'Messdienstleister',
+}
+REF_PREFIX = (('duplicate of ', 'Dublette von'), ('office of ', 'Büro / Niederlassung von'), ('branch of ', 'Zweigstelle von'))
+
+
+def state_map(db) -> dict[str, str]:
+    """leads.batch (city slug) -> Bundesland from the municipalities table."""
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='municipalities'").fetchone():
+        return {}
+    return {r[0]: r[1] for r in db.execute('SELECT slug, state FROM municipalities') if r[1]}
+
+
+def lead_state(lead: dict, smap: dict[str, str]) -> str:
+    """Bundesland: municipality of the lead's batch, else the lead's own address state, else 'Unbekannt'."""
+    st = smap.get(lead.get('batch') or '')
+    if st:
+        return st
+    own = norm(lead.get('state')).casefold()
+    return next((b for b in BUNDESLAENDER if b.casefold() == own), UNKNOWN_STATE)
+
+
+def exclusion_parts(code: str, cluster_id: str | None) -> tuple[str, str | None]:
+    """(label prefix or full label, referenced lead id) for an excluded value."""
+    code = code or ''
+    for pre, label in REF_PREFIX:
+        if code.startswith(pre):
+            return label, code[len(pre):].strip() or cluster_id
+    if code == 'branch_of':
+        return 'Zweigstelle von', cluster_id
+    return REASON_DE.get(code, code), None
+
+
+def reason_code(code: str) -> str:
+    """'duplicate of <id>' -> 'duplicate of' (for counting and the Code column)."""
+    return code.split(' of ')[0] + ' of' if ' of ' in (code or '') else (code or '')
+
+
+def excluded_rows(leads: list[dict], names: dict[str, str], smap: dict[str, str]) -> list[list]:
+    out = []
+    for l in leads:
+        label, ref = exclusion_parts(l['excluded'], l.get('cluster_id'))
+        refname = names.get(ref or '', '')
+        text = f"{label} {refname or ref}".strip() if ref else label
+        out.append([l['name'], ' '.join(x for x in (norm(l.get('postcode')), norm(l.get('city'))) if x),
+                    lead_state(l, smap), l.get('website') or '', norm(l.get('main_phone')), norm(l.get('general_email')),
+                    text, reason_code(l['excluded']),
+                    l.get('exclusion_evidence') or '', refname, ref or '', l['id']])
+    out.sort(key=lambda r: (r[7], r[0] or '', r[11]))
+    return [list(EXCLUDED_HEADER)] + out
+
+
+def state_slug(state: str) -> str:
+    from lead_scraper.geo import slugify
+    return slugify(state)
+
+
+def partition(db) -> dict[str, dict]:
+    """{state: {'ids': non-excluded lead ids, 'excluded': [lead rows]}} over all leads."""
+    smap = state_map(db)
+    out: dict[str, dict] = {}
+    for l in rows(db, 'SELECT id, name, batch, state, postcode, city, website, main_phone, general_email, excluded, '
+                      'exclusion_evidence, cluster_id FROM leads'):
+        p = out.setdefault(lead_state(l, smap), {'ids': [], 'excluded': []})
+        (p['excluded'] if l['excluded'] else p['ids']).append(l if l['excluded'] else l['id'])
+    return out
+
+
+def _monday_index(path):
+    from lead_scraper import crm
+    p = Path(path) if path else None
+    if not p or not p.exists():
+        return None
+    return crm.index(crm.load_export(p))
+
+
+def monday_cell(db, lead: dict, idx) -> str:
+    from lead_scraper import crm
+    m = crm.match_lead(db, lead, idx) if idx else None
+    if not m:
+        return ''
+    item = m[0]
+    head = ' – '.join(x for x in (item['status'], item['owner']) if x)
+    return f"{head}\nmonday: {item['name']}"
+
+
+def state_tables(db, ids: list[str], excluded: list[dict], names: dict, smap: dict, today=None, monday_idx=None):
+    """Tabs of one Bundesland -> ({tab: rows}, {tab: {(row, col0): 'Contacts!A5:O9'}}). Layout as the sheet build of
+    10 Dec 2026: monday column after Firma, Firma in Contacts (grouped by lead in Sales order), 'Alle Kontakte' link."""
+    views = sorted((_view(db, i, today) for i in ids), key=_sort_key)
+    sales = sales_from_views(db, views)
+    leads, contacts, evidence = full_from_views(views)
+    order = {an['lead']['id']: n for n, an in enumerate(views)}
+    firm = {an['lead']['id']: an['lead']['name'] or '' for an in views}
+    body = sorted(contacts[1:], key=lambda r: order.get(r[0], 10 ** 6))
+    contacts = [contacts[0][:1] + ['Firma'] + contacts[0][1:]] + [r[:1] + [firm.get(r[0], '')] + r[1:] for r in body]
+    first, count = {}, {}
+    for i, r in enumerate(contacts[1:], 2):
+        first.setdefault(r[0], i)
+        count[r[0]] = count.get(r[0], 0) + 1
+    k = SALES_HEADER.index('Weitere Kontakte') + 1
+    new = [sales[0][:2] + ['monday'] + sales[0][2:]]
+    new[0].insert(k + 1, 'Alle Kontakte')
+    links = {}
+    for n, (r, an) in enumerate(zip(sales[1:], views), 2):
+        lid = an['lead']['id']
+        row = r[:2] + [monday_cell(db, an['lead'], monday_idx)] + r[2:]
+        c = count.get(lid, 0)
+        row.insert(k + 1, f'Alle {c} Kontakte →' if c else '')
+        if c:
+            links[(n, k + 1)] = f'Contacts!A{first[lid]}:{get_col(len(contacts[0]))}{first[lid] + c - 1}'
+        new.append(row)
+    tabs = {'Sales': new, 'Contacts': contacts, 'Evidence': evidence, 'Full': leads,
+            'Excluded': excluded_rows(excluded, names, smap)}
+    return tabs, {'Sales': links}
+
+
+def get_col(n: int) -> str:
+    from openpyxl.utils import get_column_letter
+    return get_column_letter(n)
+
+
+def csv_sales(tabs: dict) -> list[list]:
+    """CSV flavour of the Sales tab: the link column holds plain text."""
+    return tabs['Sales']
+
+
+def _stored_tiers(db) -> dict[str, str]:
+    return {r[0]: r[1] for r in db.execute('SELECT lead_id, tier FROM scores')}
+
+
+def estimate_cells(db, ids: list[str], n_excluded: int) -> int:
+    """Cells of a state workbook, estimated from the table sizes (no lead is analysed)."""
+    q = set(ids)
+    contacts = sum(1 for r in db.execute("SELECT lead_id FROM contacts WHERE person IS NOT NULL AND person!=''") if r[0] in q)
+    facts = sum(1 for r in db.execute("SELECT lead_id FROM facts WHERE status!='rejected'") if r[0] in q)
+    n = len(ids)
+    return (n * (len(SALES_HEADER) + 2) + n * len(FULL_HEADER) + contacts * (len(CONTACTS_HEADER) + 1)
+            + facts * len(EVIDENCE_HEADER) + n_excluded * len(EXCLUDED_HEADER))
+
+
+def final_export(db, out_dir: Path | str | None = None, states: list[str] | None = None, today: date | None = None,
+                 dry_run: bool = False, monday: Path | str | None = 'data/crm/monday-export.xlsx',
+                 sample: int | None = None, log=print) -> dict:
+    """One file set per Bundesland: <slug>.xlsx (Sales, Contacts, Evidence, Full, Excluded, Erklärung) and one CSV per
+    tab; counts per state and tier (counts.csv / counts.json). All leads, all tiers; `sample` = the old test mix of that
+    many leads per state. dry_run: plan, counts and size estimate only, nothing written, nothing scored."""
+    from lead_scraper import xlsx
+    out = Path(out_dir) if out_dir else EXPORTS / f'final-{(today or date.today()).isoformat()}'
+    parts = partition(db)
+    wanted = [s for s in BUNDESLAENDER + (UNKNOWN_STATE,) if (not states or s in states or state_slug(s) in states)]
+    smap = state_map(db)
+    names = {r[0]: r[1] for r in db.execute('SELECT id, name FROM leads')}
+    stored = _stored_tiers(db)
+    monday_idx = None if dry_run else _monday_index(monday)
+    report: dict = {'out_dir': str(out), 'dry_run': dry_run, 'states': {}, 'files': [], 'warnings': []}
+    for st in wanted:
+        p = parts.get(st, {'ids': [], 'excluded': []})
+        if not p['ids'] and not p['excluded']:
+            if st != UNKNOWN_STATE:
+                report['states'][st] = {'leads': 0, 'excluded': 0, 'tiers': {}, 'excluded_by_reason': {}}
+            continue
+        ids = p['ids']
+        if sample:
+            ids = select_test_leads(db, None, n=sample, lead_ids=ids)
+        slug = state_slug(st)
+        reasons: dict[str, int] = {}
+        for l in p['excluded']:
+            reasons[reason_code(l['excluded'])] = reasons.get(reason_code(l['excluded']), 0) + 1
+        info = {'leads': len(ids), 'excluded': len(p['excluded']), 'excluded_by_reason': reasons,
+                'files': [f'{slug}.xlsx'] + [f'{slug}-{t}.csv' for t in ('sales', 'contacts', 'evidence', 'full', 'excluded', 'erklaerung')]}
+        if dry_run:
+            info['tiers'] = {}
+            for i in ids:
+                t = stored.get(i) or 'ohne Score'
+                info['tiers'][t] = info['tiers'].get(t, 0) + 1
+            info['cells_estimated'] = estimate_cells(db, ids, len(p['excluded']))
+            if info['cells_estimated'] > xlsx.SHEETS_MAX_CELLS:
+                report['warnings'].append(f'{st}: ~{info["cells_estimated"]:,} cells exceed the Google Sheets limit of {xlsx.SHEETS_MAX_CELLS:,}')
+        else:
+            tabs, links = state_tables(db, ids, p['excluded'], names, smap, today, monday_idx)
+            info['tiers'] = {}
+            for r in tabs['Sales'][1:]:
+                info['tiers'][r[0]] = info['tiers'].get(r[0], 0) + 1
+            warns = xlsx.write_workbook(out / f'{slug}.xlsx', tabs, links)
+            from lead_scraper.erklaerung import ROWS as ER
+            for tab, data in {**tabs, 'erklaerung': [['Bereich', 'Spalte / Begriff', 'Bedeutung', 'Werte / Beispiel']] + [list(x) for x in ER]}.items():
+                _write_csv(out / f'{slug}-{tab.lower()}.csv', data)
+            info['warnings'] = [f'{st}: {w}' for w in warns]
+            report['warnings'] += info['warnings']
+        report['states'][st] = info
+        report['files'] += [str(out / f) for f in info['files']]
+    total = {t: sum(s['tiers'].get(t, 0) for s in report['states'].values()) for t in TIERS}
+    report['totals'] = {'leads': sum(s['leads'] for s in report['states'].values()),
+                        'excluded': sum(s['excluded'] for s in report['states'].values()), 'tiers': total}
+    log(f"{'DRY RUN  ' if dry_run else ''}final export -> {out}")
+    log(f"{'Bundesland':<26}{'Leads':>8}{'A':>6}{'B':>6}{'C':>6}{'D':>7}{'Excl.':>8}")
+    for st, s in report['states'].items():
+        t = s['tiers']
+        log(f"{st:<26}{s['leads']:>8}{t.get('A', 0):>6}{t.get('B', 0):>6}{t.get('C', 0):>6}{t.get('D', 0):>7}{s['excluded']:>8}"
+            + (f"  (+{t['ohne Score']} ohne Score)" if t.get('ohne Score') else ''))
+    tt = report['totals']
+    log(f"{'TOTAL':<26}{tt['leads']:>8}{tt['tiers']['A']:>6}{tt['tiers']['B']:>6}{tt['tiers']['C']:>6}{tt['tiers']['D']:>7}{tt['excluded']:>8}")
+    for st, s in report['states'].items():
+        if s['leads'] or s['excluded']:
+            log(f"  {st}: {', '.join(s['files'])}" + (f"  ~{s['cells_estimated']:,} cells" if 'cells_estimated' in s else ''))
+            log(f"    excluded: " + ', '.join(f'{k} {v}' for k, v in sorted(s['excluded_by_reason'].items(), key=lambda x: -x[1])))
+    for w in report['warnings']:
+        log(f'WARNING {w}')
+    if not dry_run:
+        out.mkdir(parents=True, exist_ok=True)
+        with open(out / 'counts.csv', 'w', newline='', encoding='utf-8') as fh:
+            w = csv.writer(fh)
+            w.writerow(['Bundesland', 'Leads', 'A', 'B', 'C', 'D', 'Ausgeschlossen'])
+            for st, s in report['states'].items():
+                w.writerow([st, s['leads'], *(s['tiers'].get(t, 0) for t in TIERS), s['excluded']])
+        (out / 'counts.json').write_text(json.dumps(report, ensure_ascii=False, indent=2, default=str), encoding='utf-8')
+    return report
+
+
+def main(argv=None) -> int:
+    import argparse
+    from lead_scraper import core
+    ap = argparse.ArgumentParser(prog='python -m lead_scraper.export')
+    sub = ap.add_subparsers(dest='cmd', required=True)
+    f = sub.add_parser('final', help='one xlsx + CSVs per Bundesland, all leads and tiers (run after the whole run)')
+    f.add_argument('--out', help='default data/exports/final-<date>/')
+    f.add_argument('--states', help='comma list of Bundesländer (names or slugs); default all 16')
+    f.add_argument('--sample', type=int, help='only the A/B/C test mix of this many leads per state (e.g. 40)')
+    f.add_argument('--monday', default='data/crm/monday-export.xlsx', help='monday export for the monday column (skipped if missing)')
+    f.add_argument('--dry-run', action='store_true', help='print file list, counts and size estimate; write nothing')
+    a = ap.parse_args(argv)
+    db = core.connect()
+    final_export(db, a.out, [s.strip() for s in a.states.split(',')] if a.states else None, dry_run=a.dry_run,
+                 monday=a.monday, sample=a.sample)
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

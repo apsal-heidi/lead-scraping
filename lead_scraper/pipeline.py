@@ -8,7 +8,7 @@
     python -m lead_scraper.pipeline deep --batch hamburg [--limit N]
         qualify/deep options: --dry-run (cost estimate) --budget-usd 50 --max-fail-pct 5 [--min-leads 10]
         --retry-failed (only leads recorded in lead_failures)
-    python -m lead_scraper.pipeline cache [--prune http --days 90 [--apply]]   # size report, dry-run prune
+    python -m lead_scraper.pipeline cache [--prune http --days 90 [--apply]] [--compress] [--prune-size]
     python -m lead_scraper.pipeline score --batch hamburg
     python -m lead_scraper.pipeline reviews --batch hamburg --test-leads 40 --max-requests 60 [--dry-run]
     python -m lead_scraper.pipeline export --batch hamburg
@@ -343,11 +343,16 @@ def _search_parallel(db, leads, search_fn, workers, guard, held):
     return done_ok
 
 
-def step_qualify(db, batch, limit=None, workers=8, only=None, guard=None, retry_failed=False):
+def step_qualify(db, batch, limit=None, workers=8, only=None, guard=None, retry_failed=False, crawl_workers=None,
+                 sync_workers=None):
     """Qualify pass (PLAN 5.1 steps 1-6c) for leads not yet qualified. A lead that raises is recorded in
     lead_failures and stays not_started, so the next run picks it up; retry_failed runs only those.
-    guard (core.Guard): budget / failure-rate stop for new leads (7 Dec 2026)."""
+    guard (core.Guard): budget / failure-rate stop for new leads (7 Dec 2026).
+    workers = website search threads; crawl_workers = crawler threads (default workers); sync_workers = threads of the
+    synchronous extraction fallback (default workers // 2)."""
     from lead_scraper import crawl, extract, search, sitelink
+    crawl_workers = crawl_workers or workers
+    sync_workers = sync_workers or max(1, workers // 2)
     if retry_failed:
         only = core.failed_ids(db, 'qualify') if only is None else only & core.failed_ids(db, 'qualify')
     held: set[str] = set()      # failed or not started because of the guard: nothing more happens to them
@@ -371,7 +376,7 @@ def step_qualify(db, batch, limit=None, workers=8, only=None, guard=None, retry_
     todo = [l for l in _leads(db, batch, status='not_started', limit=limit, skip=gave)
             if (only is None or l['id'] in only) and l['id'] not in held]
     # step 2: crawl own sites
-    reports = crawl.crawl_many(db, [l for l in todo if l['website']], workers=workers)
+    reports = crawl.crawl_many(db, [l for l in todo if l['website']], workers=crawl_workers)
     for r in reports or []:
         if r.get('error'):                  # crawler crashed on this lead (not a dead site)
             core.record_failure(db, r['lead_id'], 'qualify', r['error'])
@@ -397,7 +402,7 @@ def step_qualify(db, batch, limit=None, workers=8, only=None, guard=None, retry_
                                           workers, guard, held):
         _attempt(db, lead, 'qualify', lambda lead=lead, results=results: replace_site(lead, results), None, held)
     if to_crawl:
-        for r in crawl.crawl_many(db, to_crawl, workers=workers) or []:
+        for r in crawl.crawl_many(db, to_crawl, workers=crawl_workers) or []:
             if r.get('error'):
                 core.record_failure(db, r['lead_id'], 'qualify', r['error'])
                 held.add(r['lead_id'])
@@ -406,9 +411,9 @@ def step_qualify(db, batch, limit=None, workers=8, only=None, guard=None, retry_
     ids = [l['id'] for l in todo if core.rows(db, 'SELECT 1 FROM pages WHERE lead_id=? LIMIT 1', (l['id'],))]
     from lead_scraper import batchrun
     if batchrun.use_batch(len(ids)):         # Batch API: half price, results within the wait limit (8 Dec 2026)
-        ext = batchrun.extract_batch(db, ids, workers=max(1, workers // 2), guard=guard)
+        ext = batchrun.extract_batch(db, ids, workers=sync_workers, guard=guard)
     else:
-        ext = extract.extract_many(db, ids, workers=max(1, workers // 2), guard=guard)
+        ext = extract.extract_many(db, ids, workers=sync_workers, guard=guard)
     bad = {r['lead_id']: r['error'] for r in ext if r.get('error')}
     for lid, err in bad.items():
         core.record_failure(db, lid, 'qualify', err)
@@ -453,7 +458,8 @@ def step_qualify(db, batch, limit=None, workers=8, only=None, guard=None, retry_
     sisters = core.rows(db, f"SELECT id FROM leads WHERE {cond} AND source='broker_sister' "
                             "AND research_status='not_started'", bs)
     if only is None and sisters and not (guard and guard.reason):   # sister firms found just now: same step
-        out['broker_sisters'] = step_qualify(db, batch, None, workers, only={r['id'] for r in sisters}, guard=guard)
+        out['broker_sisters'] = step_qualify(db, batch, None, workers, only={r['id'] for r in sisters}, guard=guard,
+                                          crawl_workers=crawl_workers, sync_workers=sync_workers)
     return out
 
 
@@ -656,21 +662,97 @@ def _deep_parallel(db, leads, fn, workers):
     return batchrun._sync_pool(db, leads, fn, workers)
 
 
-def deep_staged(db, todo, workers=8, guard=None, client=None, batch_kw=None, today=None) -> tuple[list[dict], dict]:
+DEEP_STAGES = ('topic', 'round1', 'round2', 'round3', 'finish')
+_DP_DDL = """CREATE TABLE IF NOT EXISTS deep_progress (
+  lead_id TEXT NOT NULL, run_key TEXT, stage TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'done',
+  updated_at TEXT, state_json TEXT, PRIMARY KEY (lead_id, stage))"""
+
+
+def _dp_ensure(db) -> None:
+    with core.write_lock:
+        db.execute(_DP_DDL)
+        db.commit()
+
+
+def _st_dump(st: dict) -> str:
+    return json.dumps(st, ensure_ascii=False, default=lambda o: sorted(o) if isinstance(o, (set, frozenset)) else str(o))
+
+
+def _st_load(text: str) -> dict:
+    st = json.loads(text)
+    st['deep_read'] = set(st.get('deep_read') or [])
+    return st
+
+
+def _dp_mark(db, run_key: str, rows_) -> None:
+    """Record 'stage done' (with the lead's deep state) for [(lead_id, stage, st)]. Caller holds no write transaction."""
+    now = core.now()
+    with core.write_lock:
+        db.executemany("INSERT INTO deep_progress(lead_id,run_key,stage,status,updated_at,state_json) VALUES(?,?,?,'done',?,?) "
+                       "ON CONFLICT(lead_id,stage) DO UPDATE SET run_key=excluded.run_key, status='done', "
+                       "updated_at=excluded.updated_at, state_json=excluded.state_json",
+                       [(lid, run_key, stage, now, _st_dump(st)) for lid, stage, st in rows_])
+        db.commit()
+
+
+def _dp_clear(db, lead_ids) -> None:
+    lead_ids = list(lead_ids)
+    with core.write_lock:
+        for i in range(0, len(lead_ids), 500):
+            ch = lead_ids[i:i + 500]
+            db.execute(f"DELETE FROM deep_progress WHERE lead_id IN ({','.join('?' * len(ch))})", ch)
+        db.commit()
+
+
+def _dp_load(db, lead_ids) -> dict[str, dict[str, tuple[str, str]]]:
+    """{lead_id: {stage: (run_key, state_json)}} for the stages done."""
+    out: dict[str, dict] = {}
+    lead_ids = list(lead_ids)
+    for i in range(0, len(lead_ids), 500):
+        ch = lead_ids[i:i + 500]
+        for r in db.execute(f"SELECT lead_id, stage, run_key, state_json FROM deep_progress WHERE status='done' "
+                            f"AND lead_id IN ({','.join('?' * len(ch))})", ch):
+            out.setdefault(r[0], {})[r[1]] = (r[2], r[3])
+    return out
+
+
+def deep_staged(db, todo, workers=8, guard=None, client=None, batch_kw=None, today=None, restart=False,
+                sync_workers=None) -> tuple[list[dict], dict]:
     """Deep pass for many leads in stages, every extraction through the Batch API (web search stays
     synchronous): topic crawl (all leads) -> batch -> round 1 search + fetch -> batch -> round 2 -> batch ->
     per-lead LinkedIn / context / channels / status. Same steps as deep_lead, in the same order per lead.
     The guard is checked before every stage; leads not reached are skipped (they stay qualify_done).
-    Returns (results like deep_lead, {stage: seconds})."""
+
+    Checkpoints (M10, 10 Dec 2026): table deep_progress records per lead which stages are done (with the lead's
+    deep state). A rerun skips done stages per lead and resumes at the first unfinished one; a stage whose batch
+    was already sent is picked up by batchrun (same run_key -> same file stem), not sent again. A lead is
+    deep_done as soon as its own finish stage is done. A lead that already finished (rerun) or restart=True
+    starts again from the topic crawl. Returns (results like deep_lead, {stage: seconds})."""
+    import collections
     import hashlib
     import time
     from lead_scraper import batchrun, search
     batch_kw = batch_kw or {}
-    key = hashlib.sha1(','.join(sorted(l['id'] for l in todo)).encode()).hexdigest()[:12]
+    _dp_ensure(db)
+    ids_all = [l['id'] for l in todo]
+    prog = _dp_load(db, ids_all)
+    reset = [i for i, p in prog.items() if restart or 'finish' in p]
+    if reset:
+        _dp_clear(db, reset)
+        for i in reset:
+            prog.pop(i, None)
+    keys = collections.Counter(v[0] for p in prog.values() for v in p.values() if v[0])
+    key = keys.most_common(1)[0][0] if keys else hashlib.sha1(','.join(sorted(ids_all)).encode()).hexdigest()[:12]
     results: dict[str, dict] = {}
     secs: dict[str, float] = {}
     alive = list(todo)
     st: dict[str, dict] = {}
+    for lid, p in prog.items():          # resume: the state after the latest stage done
+        last = max(p, key=DEEP_STAGES.index)
+        st[lid] = _st_load(p[last][1])
+    resumed = {lid: [s for s in DEEP_STAGES if s in p] for lid, p in prog.items()}
+    if resumed:
+        secs['resumed_leads'] = len(resumed)
 
     def drop(lead, err):
         results[lead['id']] = {'id': lead['id'], 'error': err}
@@ -700,7 +782,7 @@ def deep_staged(db, todo, workers=8, guard=None, client=None, batch_kw=None, tod
         if not jobs:
             return
         t = time.monotonic()
-        r = batchrun.extract_stage(db, jobs, stage, key, client=client, workers=max(1, workers // 2),
+        r = batchrun.extract_stage(db, jobs, stage, key, client=client, workers=sync_workers or max(1, workers // 2),
                                    today=today, **batch_kw)
         secs[stage] = round(time.monotonic() - t, 1)
         secs[f'{stage}_requests'] = r['requests']
@@ -711,36 +793,53 @@ def deep_staged(db, todo, workers=8, guard=None, client=None, batch_kw=None, tod
                 alive.remove(lead)
                 drop(lead, f'extract {stage}: {err}')
 
-    if not stopped():
+    def mark(stage, leads):
+        _dp_mark(db, key, [(l['id'], stage, st[l['id']]) for l in leads if l in alive and l['id'] in st])
+
+    need = [l for l in alive if 'topic' not in prog.get(l['id'], {})]
+    if need and not stopped():
         t = time.monotonic()
-        for lead, r in keep(_deep_parallel(db, alive, _deep_begin, workers)):
+        for lead, r in keep(_deep_parallel(db, need, _deep_begin, workers)):
             st[lead['id']] = r
         secs['topic_crawl'] = round(time.monotonic() - t, 1)
-        extract_jobs('topic', [{'lead_id': l['id'], 'ids': a[0], 'kw': a[1]} for l in alive
+        extract_jobs('topic', [{'lead_id': l['id'], 'ids': a[0], 'kw': a[1]} for l in need if l in alive
                                if (a := _topic_args(st[l['id']]))])
-        for lead, _ in keep(_deep_parallel(db, alive, lambda c, l: _deep_after_topic(c, l, st[l['id']]), workers)):
+        for lead, _ in keep(_deep_parallel(db, [l for l in need if l in alive],
+                                           lambda c, l: _deep_after_topic(c, l, st[l['id']]), workers)):
             pass
-    searching = list(alive)
+        mark('topic', need)
+    searching = [l for l in alive if l['id'] in st and not st[l['id']].get('over')]
     for rd in search.GAP_ROUNDS:
         if not searching or stopped():
             break
-        t = time.monotonic()
         step = f"round{rd['round']}"
-        outs = keep(_deep_parallel(db, searching, lambda c, l, rd=rd: _deep_round(c, l, rd, st[l['id']]), workers))
-        secs[f'{step}_search'] = round(time.monotonic() - t, 1)
-        searching = [l for l, r in outs if r is not None]
-        args = {l['id']: r for l, r in outs if r is not None}
-        extract_jobs(step, [{'lead_id': l['id'], 'ids': args[l['id']][0], 'kw': args[l['id']][1]}
-                            for l in searching if l in alive and args[l['id']][0]])
-        searching = [l for l in searching if l in alive]
-        for lead, _ in keep(_deep_parallel(db, searching, lambda c, l: _deep_round_done(c, l, st[l['id']], args[l['id']][0]),
-                                           workers)):
-            pass
-        searching = [l for l in searching if l in alive]
-    if alive and not stopped():
+        cur = [l for l in searching if step not in prog.get(l['id'], {})]
+        if cur:
+            t = time.monotonic()
+            outs = keep(_deep_parallel(db, cur, lambda c, l, rd=rd: _deep_round(c, l, rd, st[l['id']]), workers))
+            secs[f'{step}_search'] = round(time.monotonic() - t, 1)
+            for l, r in outs:
+                if r is None:
+                    st[l['id']]['over'] = True
+            args = {l['id']: r for l, r in outs if r is not None}
+            extract_jobs(step, [{'lead_id': l['id'], 'ids': args[l['id']][0], 'kw': args[l['id']][1]}
+                                for l, r in outs if r is not None and l in alive and args[l['id']][0]])
+            active = [l for l, r in outs if r is not None and l in alive]
+            for lead, _ in keep(_deep_parallel(db, active, lambda c, l: _deep_round_done(c, l, st[l['id']], args[l['id']][0]),
+                                               workers)):
+                pass
+            mark(step, [l for l, _ in outs])
+        searching = [l for l in searching if l in alive and not st[l['id']].get('over')]
+    todo_fin = [l for l in alive if l['id'] in st]
+    if todo_fin and not stopped():
         t = time.monotonic()
-        for lead, r in keep(_deep_parallel(db, alive, lambda c, l: _deep_finish(c, l, st[l['id']]),
-                                          max(1, workers // 2))):       # same width as the sync path: SQLite writers
+
+        def fin(c, l):
+            r = _deep_finish(c, l, st[l['id']])          # sets deep_done for this lead right away
+            core.clear_failures(c, [l['id']], 'deep')
+            _dp_mark(c, key, [(l['id'], 'finish', st[l['id']])])
+            return r
+        for lead, r in keep(_deep_parallel(db, todo_fin, fin, max(1, workers // 2))):   # same width as the sync path: SQLite writers
             results[lead['id']] = r
             if guard is not None:
                 guard.record(True)
@@ -758,6 +857,15 @@ def _deep_guarded(lead, guard):
     return r
 
 
+def _deep_unfinished(db, batch, skip=None) -> list[dict]:
+    """Leads with checkpoints (deep_progress) but no finished 'finish' stage. extract.apply already sets deep_done after
+    the first Deep extraction, so after a crash these leads look done: they are taken into the pool again (M10)."""
+    _dp_ensure(db)
+    ids = {r[0] for r in db.execute("SELECT DISTINCT lead_id FROM deep_progress WHERE lead_id NOT IN "
+                                    "(SELECT lead_id FROM deep_progress WHERE stage='finish' AND status='done')")}
+    return [l for l in _leads(db, batch, status='deep_done', skip=skip) if l['id'] in ids]
+
+
 def deep_pool(db, batch, limit=None, order=None, rerun=False, skip=None):
     """Leads for the deep pass. Default: qualify_done in id order. order='priority' (8 Dec 2026): current
     tier A, B, C (tier D is never researched); within a tier Fit desc, Access desc, id. rerun adds deep_done leads (full rerun).
@@ -766,11 +874,14 @@ def deep_pool(db, batch, limit=None, order=None, rerun=False, skip=None):
         raise ValueError(f'unknown deep order {order!r}')
     stored_tier = {r['lead_id']: r['tier'] for r in core.rows(db, 'SELECT lead_id, tier FROM scores')}
     if order is None and not rerun:          # tier D needs no Deep research (8 Dec 2026): skipped when scored D
-        pool = [l for l in _leads(db, batch, status='qualify_done', skip=skip) if stored_tier.get(l['id']) != 'D']
+        pool = [l for l in _leads(db, batch, status='qualify_done', skip=skip) + _deep_unfinished(db, batch, skip)
+                if stored_tier.get(l['id']) != 'D']
         return pool[:int(limit)] if limit else pool
     pool = _leads(db, batch, status='qualify_done', skip=skip)
     if rerun:
         pool += _leads(db, batch, status='deep_done', skip=skip)
+    else:
+        pool += _deep_unfinished(db, batch, skip)
     if order == 'priority':
         from lead_scraper import score
         stored = {r['lead_id']: r for r in core.rows(db, 'SELECT lead_id, tier, fit, access FROM scores')}
@@ -799,7 +910,8 @@ def step_merge(db, batch, dry_run=False):
             **({'proposed': [{k: m[k] for k in ('loser', 'survivor', 'rule', 'key')} for m in r['merges']]} if dry_run else {})}
 
 
-def step_deep(db, batch, limit=None, workers=8, guard=None, retry_failed=False, order=None, rerun=False):
+def step_deep(db, batch, limit=None, workers=8, guard=None, retry_failed=False, order=None, rerun=False,
+              sync_workers=None):
     """Deep pass (PLAN 5.1 step 7) for qualified, non-excluded leads, in batch order. Errors are recorded
     in lead_failures (lead stays qualify_done, retried next run; retry_failed = only those)."""
     step_merge(db, batch)                  # merge point 2 of 3: duplicates are not deep-researched twice
@@ -813,7 +925,7 @@ def step_deep(db, batch, limit=None, workers=8, guard=None, retry_failed=False, 
     from lead_scraper import batchrun
     stages = None
     if batchrun.use_batch(len(todo)):          # every extraction through the Batch API (8 Dec 2026)
-        res, stages = deep_staged(db, todo, workers=workers, guard=guard)
+        res, stages = deep_staged(db, todo, workers=workers, guard=guard, sync_workers=sync_workers)
     else:
         with ThreadPoolExecutor(max(1, workers // 2)) as ex:
             res = list(ex.map(lambda l: _deep_guarded(l, guard), todo))
@@ -872,9 +984,17 @@ def estimate_cost(db, batch, step, limit=None, retry_failed=False, order=None, r
             'estimate_usd': round(usd, 2)}
 
 
-def step_cache(db, prune_kind=None, days=None, apply=False):
-    """Size report of data/ and data/cache; optional prune of one cache kind (dry run unless --apply)."""
-    out = core.cache_report()
+def step_cache(db, prune_kind=None, days=None, apply=False, compress=False, prune_size=False):
+    """Size report of data/ and data/cache; optional prune of one cache kind (dry run unless --apply).
+    compress: one-off gzip of the http page cache in place. prune_size: oldest http files out until under
+    LS_CACHE_MAX_GB (only the http page cache; search/serper/places/osm/directories are kept)."""
+    from lead_scraper import crawl
+    out = {}
+    if compress:
+        out['compress'] = crawl.compress_cache()
+    if prune_size:
+        out['prune_size'] = crawl.prune_cache_size()
+    out.update(core.cache_report())
     if prune_kind:
         out['prune'] = core.prune_cache(prune_kind, days or 90, apply)
     return out
@@ -1008,13 +1128,17 @@ def step_channels(db, batch, dry_run=False):
     return res
 
 
-def step_export(db, batch, n=40, tiers=None):
-    """CSVs: sales view = the sales-test leads only (sales columns), full view = every lead.
-    `tiers` (e.g. ['A', 'B']): sales view holds only those tiers, best first, instead of the A/B/C test mix."""
+def step_export(db, batch, n=None, tiers=None):
+    """CSVs: sales view and full view. Default (n=None): every lead, all tiers (10 Dec 2026). `n` (e.g. 40, "--sample 40"):
+    the A/B/C test mix of n leads in the sales view. `tiers` (e.g. ['A', 'B']): only those tiers, best first, up to n.
+    The final export per Bundesland is `python -m lead_scraper.export final`."""
     from lead_scraper import export
     guard = step_guard(db, batch)                        # a missed writer path is cleaned before it reaches the CSVs
     ids = _ids(db, batch)
-    test = top_tier_leads(db, batch, ids, tiers, n) if tiers else export.select_test_leads(db, batch, n=n, lead_ids=ids)
+    if n is None:
+        test = top_tier_leads(db, batch, ids, tiers or list(export.TIERS), 10 ** 9)
+    else:
+        test = top_tier_leads(db, batch, ids, tiers, n) if tiers else export.select_test_leads(db, batch, n=n, lead_ids=ids)
     tag = f"{_tag(batch)}-{SAMPLE.replace(',', '+')}" if SAMPLE else _tag(batch)
     sales = export.export_batch(db, batch, sales_lead_ids=test, lead_ids=ids, tag=tag)
     return {'sales_rows': len(sales) - 1, 'tag': tag, 'guard': guard, 'audit': step_audit(db, batch)}
@@ -1046,6 +1170,9 @@ def step_report(db, batch):
     return rep
 
 
+NO_BATCH_STEPS = ('discover', 'directories', 'cache')    # take a city argument or are not batch-scoped
+
+
 def _guard(a):
     if a.budget_usd is None and a.max_fail_pct is None:
         return None
@@ -1057,7 +1184,7 @@ def main(argv=None):
     p.add_argument('step', choices=['discover', 'osm', 'directories', 'fill', 'classify', 'sample', 'sample_m4b', 'qualify', 'deep', 'merge', 'site', 'context', 'score',
                                     'reviews', 'linkedin', 'channels', 'export', 'report', 'cache'])
     p.add_argument('city', nargs='?')
-    p.add_argument('--batch', default='hamburg')
+    p.add_argument('--batch', help='city batch (required for batch-scoped steps; no default)')
     p.add_argument('--sample', help='research sample tag (leads.sample)')
     p.add_argument('--size', type=int, default=150, help='sample: number of leads')
     p.add_argument('--tiers', help='export: only these tiers in the sales view, e.g. A,B')
@@ -1067,6 +1194,7 @@ def main(argv=None):
     p.add_argument('--limit', type=int)
     p.add_argument('--workers', type=int, default=8)
     p.add_argument('--test-leads', type=int, default=40)
+    p.add_argument('--mix', type=int, help='export: only an A/B/C test mix of this many leads (default: all leads, all tiers)')
     p.add_argument('--max-requests', type=int, default=60)
     p.add_argument('--dry-run', action='store_true')
     p.add_argument('--order', choices=['priority'], help='deep: tier A, B, C, D; Fit, Access within a tier')
@@ -1080,7 +1208,11 @@ def main(argv=None):
     p.add_argument('--apply', action='store_true', help='cache --prune: really delete (default dry run)')
     p.add_argument('--toy', action='store_true', help='discover: small bbox to validate the code')
     p.add_argument('--full', action='store_true', help='directories: complete member lists')
+    p.add_argument('--compress', action='store_true', help='cache: one-off gzip of the existing data/cache/http files')
+    p.add_argument('--prune-size', action='store_true', help='cache: delete oldest http cache files until under LS_CACHE_MAX_GB')
     a = p.parse_args(argv)
+    if a.batch is None and a.step not in NO_BATCH_STEPS:
+        p.error(f'--batch is required for step {a.step!r} (no default city), e.g. --batch hamburg')
     global SAMPLE
     SAMPLE = a.sample if a.step not in ('sample', 'sample_m4b') else None
     db = core.connect()
@@ -1110,7 +1242,7 @@ def main(argv=None):
     elif a.step == 'site':
         r = step_site(db, a.batch, a.dry_run, a.workers)
     elif a.step == 'cache':
-        r = step_cache(db, a.prune, a.days, a.apply)
+        r = step_cache(db, a.prune, a.days, a.apply, compress=a.compress, prune_size=a.prune_size)
     elif a.step == 'context':
         r = _each(lambda b: step_context(db, b), a.batch)
     elif a.step == 'score':
@@ -1122,7 +1254,7 @@ def main(argv=None):
     elif a.step == 'linkedin':
         r = step_linkedin(db, a.batch, a.tiers.split(',') if a.tiers else None, a.n or a.test_leads)
     elif a.step == 'export':
-        r = step_export(db, a.batch, a.n or a.test_leads, a.tiers.split(',') if a.tiers else None)
+        r = step_export(db, a.batch, a.mix or a.n, a.tiers.split(',') if a.tiers else None)   # default: all leads
     else:
         r = _each(lambda b: step_report(db, b), a.batch)
     print(json.dumps(r, ensure_ascii=False, indent=2, default=str) if not isinstance(r, int) else r)

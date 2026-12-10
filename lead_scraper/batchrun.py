@@ -208,10 +208,12 @@ def _ingest_job(db, job: str, out_base: Path, meta_path: Path, lines: list[dict]
 
 
 def drain_open(db, client, step: str, keep_stem: str | None = None, wait_min: float = WAIT_MIN, poll_s: float = POLL_S,
-               sleep=time.sleep, clock=time.monotonic, today=None, ingest: bool = True) -> list[str]:
+               sleep=time.sleep, clock=time.monotonic, today=None, ingest=True, collect: list | None = None) -> list[str]:
     """Before submitting: open jobs of the same step that are not part of this run (input file name does not
     start with keep_stem) are waited on (shared deadline) and, when their meta file exists, ingested; so a rerun
-    with a slightly different lead set neither orphans nor double-pays them. Returns the job ids handled."""
+    with a slightly different lead set neither orphans nor double-pays them. Returns the job ids handled.
+    ingest: True (qualify results), False (just close the jobs) or a callable (job, lines, meta_path) -> result
+    dicts. collect: the result dicts of ingested jobs are appended (callers then send only what is still missing)."""
     jobs = [j for j in open_jobs(db, step) if not (keep_stem and Path(j['input_path'] or '').name.startswith(keep_stem))]
     if not jobs:
         return []
@@ -220,7 +222,9 @@ def drain_open(db, client, step: str, keep_stem: str | None = None, wait_min: fl
         lines, complete = res[j['id']]
         mp = Path(j['meta_path']) if j.get('meta_path') else None
         if ingest and lines and mp and mp.exists():
-            _ingest_job(db, j['id'], Path(j['input_path']), mp, lines, today)
+            ing = ingest(j, lines, mp) if callable(ingest) else _ingest_job(db, j['id'], Path(j['input_path']), mp, lines, today)
+            if collect is not None:
+                collect.extend(ing or [])
         else:   # cannot ingest (no meta, or nothing came back): close it so it is not waited on again
             db.execute("UPDATE batch_jobs SET status='abandoned' WHERE id=? AND status NOT IN ('failed','expired','cancelled')",
                        (j['id'],))
@@ -272,14 +276,23 @@ def extract_batch(db, lead_ids, pass_: str = 'qualify', client=None, guard=None,
     """Extraction for many leads through the Batch API; same result list as extract.extract_many."""
     client = client or core.openai_client()
     ensure_table(db)
+    lead_ids = list(lead_ids)
     key = hashlib.sha1(','.join(sorted(lead_ids)).encode()).hexdigest()[:12]      # same leads, same file: resumable
+    results = []
+    old: list[dict] = []
+    drain_open(db, client, f'extract_{pass_}', keep_stem=f'extract-{pass_}-{key}', wait_min=wait_min, poll_s=poll_s,
+               sleep=sleep, clock=clock, today=today, collect=old)      # an in-flight job of another lead set is not orphaned
+    have = {r['lead_id'] for r in old if not r.get('error') and r.get('lead_id') in set(lead_ids)}
+    if have:                                    # drained results are final: send only the leads still missing (M8)
+        results += [r for r in old if not r.get('error') and r.get('lead_id') in have]
+        lead_ids = [l for l in lead_ids if l not in have]
+        if not lead_ids:
+            return results
+        key = hashlib.sha1(','.join(sorted(lead_ids)).encode()).hexdigest()[:12]
     path = extract.build_batch_requests(db, lead_ids, pass_, path=extract.BATCH_DIR / f'extract-{pass_}-{key}.jsonl')
     meta_path = path.with_suffix('.meta.json')
     metas = json.loads(meta_path.read_text()) if meta_path.exists() else {}
     sent = {m['lead_id'] for m in metas.values()}
-    results = []
-    drain_open(db, client, f'extract_{pass_}', keep_stem=path.stem, wait_min=wait_min, poll_s=poll_s,
-               sleep=sleep, clock=clock, today=today)      # an in-flight job of another lead set is not orphaned
     todo_sync: list[str] = []
     if sent:
         raw = path.read_text(encoding='utf-8').splitlines()
@@ -335,6 +348,31 @@ def _sync_pool(db, tasks, fn, workers: int):
         return list(ex.map(safe, tasks))
 
 
+def _apply_stage_lines(db, lines: list[dict], meta: dict, job: str, today=None) -> set[str]:
+    """Apply the Deep results of one batch job (usage logged once per job); returns the custom_ids that worked."""
+    skip = bool((db.execute('SELECT usage_logged FROM batch_jobs WHERE id=?', (job,)).fetchone() or (0,))[0])
+    done = set()
+    for rec in lines:
+        cid, info = rec.get('custom_id', ''), meta.get(rec.get('custom_id', ''))
+        resp = rec.get('response') or {}
+        if rec.get('error') or resp.get('status_code') != 200 or not info:
+            continue
+        try:
+            output, usage = extract.response_json_output(resp.get('body') or {})
+            prep = extract.prepare(db, info['lead_id'], info['page_ids'], 'deep', today,
+                                   deep_mode=info['deep_mode'], model=info['model'])
+            if not skip:
+                core.log_usage(db, 'extract_deep_batch', info['lead_id'],
+                               (resp.get('body') or {}).get('model') or info['model'], usage)
+            extract.apply(db, prep, output)
+        except Exception:  # noqa: BLE001 - this request goes to the synchronous retry
+            continue
+        done.add(cid)
+    db.execute("UPDATE batch_jobs SET usage_logged=1, status='ingested' WHERE id=?", (job,))
+    db.commit()
+    return done
+
+
 def extract_stage(db, jobs: list[dict], stage: str, run_key: str, client=None, workers: int = 4,
                   wait_min: float = WAIT_MIN, poll_s: float = POLL_S, sleep=time.sleep, clock=time.monotonic,
                   today=None) -> dict:
@@ -344,8 +382,13 @@ def extract_stage(db, jobs: list[dict], stage: str, run_key: str, client=None, w
     client = client or core.openai_client()
     ensure_table(db)
     t0 = clock()
+    def ingest_old(job, lines, meta_path):          # an old job of this stage: its results count (M8)
+        old_meta = json.loads(Path(meta_path).read_text())
+        return [{'custom_id': c} for c in _apply_stage_lines(db, lines, old_meta, job['id'], today)]
+    old: list[dict] = []
     drain_open(db, client, f'extract_deep_{stage}', keep_stem=f'deep-{run_key}-{stage}', wait_min=wait_min,
-               poll_s=poll_s, sleep=sleep, clock=clock, today=today, ingest=False)
+               poll_s=poll_s, sleep=sleep, clock=clock, today=today, ingest=ingest_old, collect=old)
+    have = {r['custom_id'] for r in old}
     reqs, meta = [], {}
     for j in jobs:
         kw, lid = j['kw'], j['lead_id']
@@ -357,6 +400,8 @@ def extract_stage(db, jobs: list[dict], stage: str, run_key: str, client=None, w
             if not prep.page_ids:
                 continue
             cid = f'{lid}|deep|{stage}|{k}'
+            if cid in have:                 # already has a result from an old batch: never sent twice
+                continue
             meta[cid] = {'lead_id': lid, 'page_ids': g, 'deep_mode': kw.get('deep_mode'), 'model': kw.get('model')}
             reqs.append({'custom_id': cid, 'method': 'POST', 'url': '/v1/responses', 'body': extract.request_body(prep)})
     out = {'errors': {}, 'requests': len(reqs), 'batch_ok': 0, 'sync': 0, 'seconds': 0.0, 'batches': 0}
@@ -372,28 +417,11 @@ def extract_stage(db, jobs: list[dict], stage: str, run_key: str, client=None, w
         pp.with_suffix('.meta.json').write_text(json.dumps({c: m for c, m in meta.items() if c in cids}, ensure_ascii=False))
         parts[pp] = None
     out['batches'] = len(parts)
-    ran = run_parts(db, client, list(parts), f'extract_deep_{stage}', wait_min, poll_s, sleep, clock)
+    ran = run_parts(db, client, list(parts), f'extract_deep_{stage}', wait_min, poll_s, sleep, clock,
+                    {pp: pp.with_suffix('.meta.json') for pp in parts})
     done = set()
     for job, lines in ran.values():
-        skip = bool((db.execute('SELECT usage_logged FROM batch_jobs WHERE id=?', (job,)).fetchone() or (0,))[0])
-        for rec in lines:
-            cid, info = rec.get('custom_id', ''), meta.get(rec.get('custom_id', ''))
-            resp = rec.get('response') or {}
-            if rec.get('error') or resp.get('status_code') != 200 or not info:
-                continue
-            try:
-                output, usage = extract.response_json_output(resp.get('body') or {})
-                prep = extract.prepare(db, info['lead_id'], info['page_ids'], 'deep', today,
-                                       deep_mode=info['deep_mode'], model=info['model'])
-                if not skip:
-                    core.log_usage(db, 'extract_deep_batch', info['lead_id'],
-                                   (resp.get('body') or {}).get('model') or info['model'], usage)
-                extract.apply(db, prep, output)
-            except Exception:  # noqa: BLE001 - this request goes to the synchronous retry
-                continue
-            done.add(cid)
-        db.execute("UPDATE batch_jobs SET usage_logged=1, status='ingested' WHERE id=?", (job,))
-    db.commit()
+        done |= _apply_stage_lines(db, lines, meta, job, today)
     out['batch_ok'] = len(done)
     redo = [c for c in meta if c not in done]
     out['sync'] = len(redo)

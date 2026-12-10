@@ -828,37 +828,6 @@ def test_robots_blocked_is_not_dead(tmp_path):
     assert rep['blocked'] and not rep['dead_site'] and rep['unreachable']
 
 
-def test_canary_failure_aborts_crawl_before_any_lead(tmp_path):
-    import requests
-    down = requests.exceptions.ConnectionError('Name or service not known')
-    cans = ['https://canary-a.test/robots.txt', 'https://canary-b.test/robots.txt']
-    f, calls = _fetcher(tmp_path, {c: down for c in cans})
-    db = core.connect(tmp_path / 't.sqlite')
-    with pytest.raises(C.CrawlAborted):
-        C.crawl_many(db, [{'id': 'A', 'website': H}], fetcher=f, canary=cans)
-    assert not any(H in c for c in calls) and db.execute('SELECT COUNT(*) FROM pages').fetchone()[0] == 0
-
-
-def test_canary_one_host_up_is_enough_and_bypasses_cache(tmp_path):
-    cans = ['https://canary-a.test/robots.txt', 'https://canary-b.test/robots.txt']
-    routes = _routes()
-    routes[cans[1]] = (200, b'User-agent: *\n', {'Content-Type': 'text/plain'})
-    f, calls = _fetcher(tmp_path, routes)
-    assert C.canary_check(f, cans)['results'][cans[1]] == 'ok'
-    n1 = calls.count(cans[1])
-    C.canary_check(f, cans)
-    assert calls.count(cans[1]) > n1                     # network hit again, not served from cache
-    reps = C.crawl_many(core.connect(tmp_path / 't.sqlite'), [{'id': 'A', 'website': H}], fetcher=f, canary=cans)
-    assert reps[0]['found']['impressum']
-
-
-def test_canary_urls_configurable(monkeypatch):
-    monkeypatch.setenv('LS_CANARY_URLS', 'https://x.test/robots.txt, https://y.test/robots.txt')
-    assert C.canary_urls() == ['https://x.test/robots.txt', 'https://y.test/robots.txt']
-    monkeypatch.setenv('LS_CANARY_URLS', '')
-    assert C.canary_urls() == []
-
-
 def test_crawl_many_drops_pages_after_each_group(tmp_path):
     import gc
     import weakref
@@ -875,7 +844,235 @@ def test_crawl_many_drops_pages_after_each_group(tmp_path):
     import unittest.mock as m
     with m.patch.object(C, 'crawl_lead_pages', spy):
         db = core.connect(tmp_path / 't.sqlite')
-        reps = C.crawl_many(db, leads, workers=2, fetcher=f, canary=[])
+        reps = C.crawl_many(db, leads, workers=2, fetcher=f)
     gc.collect()
     assert len(reps) == 31 and refs and all(r() is None for r in refs)
     assert all('unfetched_links' not in r for r in reps)
+
+
+# ------------------------------------------------------------------ M7 connection check on demand
+
+class FakeClock:
+    def __init__(self):
+        self.t = 0.0
+
+    def __call__(self):
+        return self.t
+
+    def sleep(self, s):
+        self.t += s
+
+
+def _monitor(clock, state, **kw):
+    """state['up'] switches the probe endpoints; probe calls are counted in state['probes']."""
+    def probe(url):
+        state['probes'] = state.get('probes', 0) + 1
+        if not state['up']:
+            raise OSError('down')
+        return (204, '') if 'generate_204' in url else (200, 'Microsoft Connect Test') if 'connecttest' in url else (200, '')
+    return C.NetMonitor(probe=probe, clock=clock, sleep=lambda s: (clock.sleep(s), state.get('on_sleep', lambda: None)()),
+                        urls=list(C.DEFAULT_NET_CHECK_URLS), **kw)
+
+
+def _net_fetcher(tmp_path, routes, net):
+    return C.Fetcher(cache_dir=tmp_path / 'http', session_factory=lambda: FakeSession(routes, []), delay=0,
+                     browser=False, net=net)
+
+
+def test_net_expectations_and_env(monkeypatch):
+    assert C._net_expect('http://connectivitycheck.gstatic.com/generate_204', 204, '')
+    assert not C._net_expect('http://connectivitycheck.gstatic.com/generate_204', 200, '')
+    assert C._net_expect('http://www.msftconnecttest.com/connecttest.txt', 200, 'Microsoft Connect Test')
+    assert not C._net_expect('http://www.msftconnecttest.com/connecttest.txt', 200, 'portal')
+    assert C._net_expect('https://1.1.1.1/', 301, '') and not C._net_expect('https://1.1.1.1/', 503, '')
+    monkeypatch.setenv('LS_NET_CHECK_URLS', 'https://a.test/, https://b.test/')
+    assert C.net_check_urls() == ['https://a.test/', 'https://b.test/']
+    monkeypatch.delenv('LS_NET_CHECK_URLS')
+    assert len(C.net_check_urls()) == 3
+
+
+def test_online_check_cached_60s_and_one_endpoint_enough():
+    clock, st = FakeClock(), {'up': True}
+    n = _monitor(clock, st)
+    assert n.ensure_online() == 'online' and st['probes'] == 1
+    assert n.ensure_online() == 'online' and st['probes'] == 1       # cached
+    clock.t += 61
+    assert n.ensure_online() == 'online' and st['probes'] == 2
+
+
+def test_dns_error_is_confirmed_before_dead_and_no_start_check(tmp_path):
+    import requests
+    clock, st = FakeClock(), {'up': True}
+    n = _monitor(clock, st)
+    routes = {u: requests.exceptions.ConnectionError('Name or service not known')
+              for h in ('https://hv-test.de', 'http://hv-test.de', 'https://www.hv-test.de', 'http://www.hv-test.de')
+              for u in (h + '/', h + '/robots.txt')}
+    f = _net_fetcher(tmp_path, routes, n)
+    db = core.connect(tmp_path / 't.sqlite')
+    rep = C.crawl_many(db, [{'id': 'A', 'website': H}], fetcher=f)
+    assert rep[0]['dead_site'] and st['probes'] == 1          # one check (cached), none at the start
+
+
+def test_offline_pauses_then_requeues_not_dead(tmp_path):
+    import requests
+    clock, st = FakeClock(), {'up': False}
+    st['on_sleep'] = lambda: st.update(up=clock.t >= 180)      # back after 3 minutes
+    n = _monitor(clock, st)
+    routes = _routes()
+    down = requests.exceptions.ConnectionError('Name or service not known')
+    real = dict(routes)
+    state = {'broken': True}
+
+    class Sess(FakeSession):
+        def get(self, url, **kw):
+            if state['broken'] and not st['up']:
+                raise down
+            return super().get(url, **kw)
+    f = C.Fetcher(cache_dir=tmp_path / 'http', session_factory=lambda: Sess(real, []), delay=0, browser=False, net=n)
+    db = core.connect(tmp_path / 't.sqlite')
+    reps = C.crawl_many(db, [{'id': 'A', 'website': H}], fetcher=f)
+    assert not reps[0]['dead_site'] and reps[0]['found']['impressum'] and clock.t >= 180
+    assert n.offline_events == 1
+
+
+def test_failure_streak_triggers_check_and_resumes(tmp_path):
+    import requests
+    clock, st = FakeClock(), {'up': True}
+    n = _monitor(clock, st)
+    down = requests.exceptions.ConnectionError('refused')
+
+    class Sess(FakeSession):
+        def get(self, url, **kw):
+            if 'bad' in url:
+                raise down
+            return super().get(url, **kw)
+    f = C.Fetcher(cache_dir=tmp_path / 'http', session_factory=lambda: Sess({}, []), delay=0, browser=False, net=n)
+    import unittest.mock as m
+    with m.patch.object(C.time, 'sleep', lambda s: None):
+        for i in range(C.NET_STREAK - 1):
+            f._raw_get(f'https://bad{i}.test/', 1000)
+        assert st.get('probes', 0) == 0                        # 9 failures: no check yet
+        f._raw_get('https://bad99.test/', 1000)
+    assert st['probes'] == 1                                   # 10th triggers one check, connection fine
+
+
+def test_streak_window_over_half_of_40():
+    clock, st = FakeClock(), {'up': True}
+    n = _monitor(clock, st)
+    tripped = False
+    for i in range(40):
+        tripped = n.record(i % 3 == 2) or tripped          # 2 of 3 fail, never 10 in a row
+    assert tripped
+
+
+def test_offline_too_long_stops_cleanly(tmp_path):
+    import requests
+    clock, st = FakeClock(), {'up': False}
+    n = _monitor(clock, st, max_min=30)
+    down = requests.exceptions.ConnectionError('Name or service not known')
+
+    class Sess(FakeSession):
+        def get(self, url, **kw):
+            raise down
+    f = C.Fetcher(cache_dir=tmp_path / 'http', session_factory=lambda: Sess({}, []), delay=0, browser=False, net=n)
+    db = core.connect(tmp_path / 't.sqlite')
+    with pytest.raises(C.OfflineTimeout, match='resume'):
+        C.crawl_many(db, [{'id': 'A', 'website': H}, {'id': 'B', 'website': 'https://other-test.de'}], workers=2, fetcher=f)
+    assert 30 * 60 <= clock.t <= 32 * 60
+    assert db.execute('SELECT COUNT(*) FROM pages').fetchone()[0] == 0
+
+
+# ------------------------------------------------------------------ storage: gzip cache, PDF drop, size cap
+
+def test_cache_written_gzipped_and_plain_still_read(tmp_path):
+    import gzip
+    f, calls = _fetcher(tmp_path, _routes())
+    r = f.fetch(f'{H}/impressum')
+    h = core.digest(C.normalize_url(f'{H}/impressum'))
+    assert (tmp_path / 'http' / f'{h}.gz').exists() and not (tmp_path / 'http' / h).exists()
+    assert gzip.decompress((tmp_path / 'http' / f'{h}.gz').read_bytes()) == r.body
+    n = len(calls)
+    assert f.fetch(f'{H}/impressum').body == r.body and len(calls) == n       # served from the .gz
+    # an old plain file is read as before
+    (tmp_path / 'http' / f'{h}.gz').unlink()
+    (tmp_path / 'http' / h).write_bytes(b'<html>old plain</html>')
+    assert f.fetch(f'{H}/impressum').body == b'<html>old plain</html>'
+
+
+def test_compress_cache_in_place_and_report(tmp_path):
+    f, _ = _fetcher(tmp_path, _routes())
+    r = f.fetch(f'{H}/impressum')
+    d = tmp_path / 'http'
+    h = core.digest(C.normalize_url(f'{H}/impressum'))
+    (d / f'{h}.gz').unlink()
+    (d / h).write_bytes(r.body * 50)                       # plain, compressible
+    rep = C.compress_cache(d)
+    assert rep['files'] == 1 and rep['after_mb'] <= rep['before_mb'] and not (d / h).exists() and (d / f'{h}.gz').exists()
+    assert f.fetch(f'{H}/impressum').body == r.body * 50
+    assert C.compress_cache(d)['files'] == 0               # idempotent
+
+
+def test_pdf_original_deleted_after_blocks_stored(tmp_path, monkeypatch):
+    monkeypatch.setattr(C, 'pdf_to_text', lambda body: ('Ein Absatz mit genug Text ueber 500 Einheiten.\n\nNoch einer.', 'pdftotext'))
+    routes = {f'{H}/files/a.pdf': (200, b'%PDF-1.4 fake', {'Content-Type': 'application/pdf'})}
+    f, calls = _fetcher(tmp_path, routes)
+    db = core.connect(tmp_path / 't.sqlite')
+    out = C.fetch_urls(db, {'id': 'L'}, [f'{H}/files/a.pdf'], fetcher=f)
+    assert db.execute("SELECT COUNT(*) FROM pages WHERE url LIKE '%a.pdf'").fetchone()[0] == 1
+    assert not [p for p in (tmp_path / 'http').glob(f'{core.digest(C.normalize_url(f"{H}/files/a.pdf"))}*')]
+    f.fetch(f'{H}/files/a.pdf')                            # a later re-read refetches
+    assert calls.count(f'{H}/files/a.pdf') == 2
+
+
+def test_prune_cache_size_oldest_first_http_only(tmp_path):
+    import os
+    d = tmp_path / 'cache' / 'http'
+    d.mkdir(parents=True)
+    other = tmp_path / 'cache' / 'search'
+    other.mkdir()
+    (other / 's.json').write_bytes(b'x' * 3000)
+    for i in range(5):
+        (d / f'h{i}.gz').write_bytes(b'x' * 1000)
+        (d / f'h{i}.json').write_text('{}')
+        os.utime(d / f'h{i}.gz', (1000 + i, 1000 + i))
+        os.utime(d / f'h{i}.json', (1000 + i, 1000 + i))
+    cap_gb = 2500 / 1e9
+    rep = C.prune_cache_size(d, cap_gb)
+    left = sorted(p.name for p in d.iterdir())
+    assert rep['deleted_entries'] == 3 and left == ['h3.gz', 'h3.json', 'h4.gz', 'h4.json']
+    assert not (d / 'h0.gz').exists() and (d / 'h4.gz').exists() and (other / 's.json').exists()
+
+
+def test_crawl_many_prunes_http_cache_to_cap(tmp_path, monkeypatch):
+    monkeypatch.setenv('LS_CACHE_MAX_GB', '0.000001')      # 1 kB
+    f, _ = _fetcher(tmp_path, _routes())
+    C.crawl_many(core.connect(tmp_path / 't.sqlite'), [{'id': 'A', 'website': H}], fetcher=f)
+    assert sum(p.stat().st_size for p in (tmp_path / 'http').iterdir()) <= 1000 + 2000
+
+
+# ------------------------------------------------------------------ M9 no default city, cache CLI
+
+def test_batch_scoped_steps_require_batch(capsys):
+    from lead_scraper import pipeline, classify
+    for step in ('classify', 'qualify', 'deep', 'score', 'export', 'report', 'merge'):
+        with pytest.raises(SystemExit) as e:
+            pipeline.main([step])
+        assert e.value.code == 2
+        assert '--batch is required' in capsys.readouterr().err
+    with pytest.raises(SystemExit) as e:
+        classify.main([])
+    assert e.value.code == 2
+
+
+def test_pipeline_cache_compress_and_prune_size(tmp_path, monkeypatch, capsys):
+    from lead_scraper import pipeline
+    d = tmp_path / 'cache' / 'http'
+    d.mkdir(parents=True)
+    (d / 'abc').write_bytes(b'hello ' * 1000)
+    monkeypatch.setattr(C, 'CACHE_DIR', d)
+    monkeypatch.setattr(core, 'DATA', tmp_path)
+    monkeypatch.setattr(core, 'connect', lambda *a, **k: core.sqlite3.connect(':memory:'))
+    assert pipeline.main(['cache', '--compress', '--prune-size']) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out['compress']['files'] == 1 and (d / 'abc.gz').exists() and not (d / 'abc').exists()
+    assert out['prune_size']['deleted_entries'] == 0

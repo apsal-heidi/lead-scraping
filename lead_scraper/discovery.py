@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from lead_scraper import core
+from lead_scraper import core, portals
 
 RELEASE = '2026-11-18.0'
 S3_PLACES = f's3://overturemaps-us-west-2/release/{RELEASE}/theme=places/type=place/*'
@@ -44,6 +44,7 @@ class City:
     # so a record in range counts even when its locality is a district name we do not list.
     postcode_sufficient: bool = False
     aliases: tuple[str, ...] = ()                     # extra locality spellings ('Cologne', ...)
+    ags: str = ''                                     # generic (Germany-wide) city: 8-digit AGS, assignment by boundary
 
 
 HAMBURG_DISTRICTS = (
@@ -107,6 +108,20 @@ CITIES = {
         toy_bbox=(6.94, 51.10, 6.97, 51.12),           # Zentrum
     ),
 }
+
+
+def city_for_ags(db, ags: str) -> City:
+    """Generic City of a municipality (municipalities table + VG250 polygon): bbox from the polygon, name and spelling
+    aliases, AGS. in_city() then assigns by boundary, not by postcode ranges. The 5 hand-configured cities keep their
+    CITIES entry for the legacy batch functions; this works for them as well."""
+    from lead_scraper import geo
+    m = geo.municipality(db, ags)
+    if not m:
+        raise KeyError(f'AGS {ags} is not in the municipalities table (python -m lead_scraper.geo plan)')
+    aliases = tuple(sorted({n for n in (m['name'], re.sub(r'\s*\(.*?\)', '', m['name']).strip(), *geo.name_variants(m['name']))
+                            if n} - {m['name']}))
+    return City(key=m['slug'], name=m['name'], state=m['state'] or '', bbox=geo.boundaries().bbox(ags),
+                postcode_ranges=(), region=geo.ISO_STATE.get(ags[:2], ''), wave=f"w{m['wave']}", aliases=aliases, ags=ags)
 
 
 def batch_city(batch: str) -> tuple[City, tuple[float, float, float, float]]:
@@ -224,9 +239,27 @@ def first_address(rec: dict) -> dict:
     return a[0] if a and a[0] else {}
 
 
-def in_city(rec: dict, city: City) -> bool:
-    """German address in the city: locality is the city / one of its districts, postcode in range."""
+def record_ags(rec: dict) -> str | None:
+    """Municipality (AGS) of an Overture record: stored `ags`, else coordinates (bbox centre), else address."""
+    if rec.get('ags'):
+        return rec['ags']
+    from lead_scraper import geo
     a = first_address(rec)
+    if (a.get('country') or 'DE').upper() != 'DE':
+        return None
+    bb = rec.get('bbox') or {}
+    lat = (bb['ymin'] + bb['ymax']) / 2 if bb.get('ymin') is not None else None
+    lon = (bb['xmin'] + bb['xmax']) / 2 if bb.get('xmin') is not None else None
+    return geo.assign(lat, lon, a.get('postcode'), a.get('locality'))[0]
+
+
+def in_city(rec: dict, city: City) -> bool:
+    """German address in the city: locality is the city / one of its districts, postcode in range.
+    A generic city (city.ags) is decided by boundary instead: the record's `ags` column (Germany extract), else
+    point-in-polygon on its bbox centre, else postcode + town name (geo.assign)."""
+    a = first_address(rec)
+    if city.ags:
+        return record_ags(rec) == city.ags
     if (a.get('country') or '').upper() != 'DE':
         return False
     loc = _loc_key(a.get('locality'))
@@ -289,8 +322,9 @@ PLATFORMS = SOCIAL_HOSTS | SHARED_HOSTS | INSURER_HOSTS
 
 
 def is_platform_domain(d: str) -> bool:
-    """Registrable domain that never identifies one firm (subdomains share their registrable domain)."""
-    return d in PLATFORMS or bool(BANK_HOST_RX.match(d))
+    """Registrable domain that never identifies one firm (subdomains share their registrable domain): social / shared
+    hosts, insurer and bank networks, and city / county / regional portals (portals.is_city_portal, M3)."""
+    return d in PLATFORMS or bool(BANK_HOST_RX.match(d)) or portals.is_city_portal(d)
 
 _tld = None
 
@@ -324,7 +358,7 @@ def normalise_website(url: str | None) -> str | None:
     scheme = parts.scheme.lower()
     if scheme not in ('http', 'https') or parts.username or '.' not in host:
         return None
-    if registrable(host) in SOCIAL_HOSTS:
+    if registrable(host) in SOCIAL_HOSTS or portals.is_city_portal(host):
         return None
     return f'{scheme}://{host}'
 
@@ -351,46 +385,107 @@ def domain_keys(website: str | None, email: str | None) -> set[str]:
     return keys
 
 
-# Germany-wide extract (PLAN 4.2 row "Overture places, Germany-wide domain match", added 7 Dec 2026):
-# finds other offices of the same firm by website domain (KPI 13). Slim columns, DE only.
+# Germany-wide extract (M2, 10 Dec 2026): ONE download per Overture release, filtered to the target categories and the
+# management name words, all columns except geometry (to_lead and raw_json need them), plus the municipality (`ags`)
+# of every record by point-in-polygon on the BKG VG250 boundaries (geo.py). Per-municipality discovery is a local
+# query on that column; the same file feeds the cross-city domain index (KPI 13).
 GERMANY_BBOX = (5.8, 47.2, 15.1, 55.1)
-GERMANY_PARQUET = OVERTURE_DIR / 'germany-re.parquet'
-GERMANY_COLUMNS = 'id, names, websites, phones, emails, addresses, taxonomy'
-# Server-side name prefilter (SQL regex on the folded name); the precise rule is MGMT_NAME_RX.
-GERMANY_NAME_SQL = ('verwalt|bewirtschaft|management|wohnungsbau|wohnungsunternehmen|'
+GERMANY_PARQUET = OVERTURE_DIR / f'germany-{RELEASE}.parquet'
+# Server-side name prefilter (SQL regex on the folded name); the precise rule is MGMT_NAME_RX, so every
+# stem MGMT_NAME_RX can match must appear here.
+GERMANY_NAME_SQL = ('verwalt|bewirtschaft|management|wohnungsbau|wohnungsunternehmen|wohnungswirtschaft|'
                     'wohnungsgesellschaft|genossenschaft|bauverein')
+AGS_COLUMNS = ('ags', 'ags_method')              # added by fetch_overture_germany, not Overture fields
 
 
 def _sql_list(items) -> str:
     return '[' + ', '.join("'" + i.replace("'", "''") + "'" for i in sorted(items)) + ']'
 
 
-def fetch_overture_germany(refresh: bool = False, out: Path | None = None) -> Path:
-    """Copy target-category / management-name places in Germany to one local Parquet (cached)."""
+def germany_where() -> str:
+    cats, hier = _sql_list(TARGET_CATEGORIES), _sql_list(TARGET_HIERARCHY)
+    folded = ("replace(replace(replace(replace(lower(names.primary), 'ä', 'ae'), 'ö', 'oe'), "
+              "'ü', 'ue'), 'ß', 'ss')")
+    x0, y0, x1, y1 = GERMANY_BBOX
+    return (f"bbox.xmin >= {float(x0)} AND bbox.xmax <= {float(x1)} AND bbox.ymin >= {float(y0)} AND bbox.ymax <= {float(y1)} "
+            f"AND list_extract(addresses, 1).country = 'DE' "
+            f"AND (taxonomy.primary IN {cats} OR list_has_any(taxonomy.alternates, {cats}) "
+            f"OR list_has_any(taxonomy.hierarchy, {hier}) OR regexp_matches({folded}, '{GERMANY_NAME_SQL}'))")
+
+
+def estimate_germany(sample: int = 20000) -> dict:
+    """Row count of the Germany filter on the release (reads only the filter columns, no copy)."""
+    import duckdb
+    c = duckdb.connect()
+    c.execute("INSTALL httpfs; LOAD httpfs; SET s3_region='us-west-2';")
+    n = c.execute(f"SELECT count(*) FROM read_parquet('{S3_PLACES}', hive_partitioning=1) WHERE {germany_where()}").fetchone()[0]
+    return {'release': RELEASE, 'rows': n}
+
+
+def fetch_overture_germany(refresh: bool = False, out: Path | None = None, db=None, boundaries=None,
+                           postcodes: Path | None = None) -> Path:
+    """Copy target-category / management-name places in Germany to one local Parquet (cached), sorted by `ags`."""
     out = out or GERMANY_PARQUET
     if out.exists() and not refresh:
         return out
     import duckdb
-    x0, y0, x1, y1 = GERMANY_BBOX
-    cats = _sql_list(TARGET_CATEGORIES)
     out.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out.with_suffix('.tmp.parquet')
+    raw, tmp = out.with_suffix('.raw.parquet'), out.with_suffix('.tmp.parquet')
     c = duckdb.connect()
     c.execute("INSTALL httpfs; LOAD httpfs; SET s3_region='us-west-2';")
-    folded = ("replace(replace(replace(replace(lower(names.primary), 'ä', 'ae'), 'ö', 'oe'), "
-              "'ü', 'ue'), 'ß', 'ss')")
     c.execute(f"""COPY (
-        SELECT {GERMANY_COLUMNS}
+        SELECT * EXCLUDE (geometry)
         FROM read_parquet('{S3_PLACES}', hive_partitioning=1)
-        WHERE bbox.xmin >= {float(x0)} AND bbox.xmax <= {float(x1)}
-          AND bbox.ymin >= {float(y0)} AND bbox.ymax <= {float(y1)}
-          AND list_extract(addresses, 1).country = 'DE'
-          AND (taxonomy.primary IN {cats}
-               OR list_has_any(taxonomy.alternates, {cats})
-               OR regexp_matches({folded}, '{GERMANY_NAME_SQL}'))
-    ) TO '{tmp}' (FORMAT parquet)""")
-    tmp.replace(out)
+        WHERE {germany_where()}
+    ) TO '{raw}' (FORMAT parquet, COMPRESSION zstd)""")
+    try:
+        add_ags(raw, tmp, db=db, boundaries=boundaries, postcodes=postcodes)
+        tmp.replace(out)
+    finally:
+        raw.unlink(missing_ok=True)
+        tmp.unlink(missing_ok=True)
     return out
+
+
+def add_ags(src: Path, dest: Path, db=None, boundaries=None, postcodes: Path | None = None) -> dict:
+    """Write `dest` = `src` + columns ags / ags_method (coordinates = bbox centre, as in to_lead; address fallback
+    through the postcode table built from the polygon-located rows). Sorted by ags so a query by AGS reads few row groups."""
+    import duckdb
+    from lead_scraper import geo
+    b = boundaries or geo.boundaries()
+    c = duckdb.connect()
+    recs = c.execute("SELECT id, (bbox.xmin + bbox.xmax) / 2, (bbox.ymin + bbox.ymax) / 2, "
+                     "list_extract(addresses, 1).postcode, list_extract(addresses, 1).locality "
+                     "FROM read_parquet(?)", [str(src)]).fetchall()
+    ags = b.locate_many([r[1] for r in recs], [r[2] for r in recs])
+    c.execute('CREATE TABLE m(id VARCHAR, ags VARCHAR, ags_method VARCHAR)')
+    c.executemany('INSERT INTO m VALUES (?,?,?)', [(r[0], a, 'polygon') for r, a in zip(recs, ags) if a])
+    # postcode table from the polygon-located rows, then the fallback for the rest
+    tmp_pc = dest.with_suffix('.pc.parquet')
+    c.execute(f"COPY (SELECT s.*, m.ags FROM read_parquet('{src}') s JOIN m USING (id)) TO '{tmp_pc}' (FORMAT parquet)")
+    try:
+        pc_rep = geo.build_postcode_table(tmp_pc, db, postcodes or geo.POSTCODES)
+    finally:
+        tmp_pc.unlink(missing_ok=True)
+    geo._PC.pop(str(postcodes or geo.POSTCODES), None)
+    table = geo.postcode_table(postcodes)
+    fallback = 0
+    for r, a in zip(recs, ags):
+        if not a and (x := geo.assign_by_address(r[3], r[4], b, table)):
+            c.execute("INSERT INTO m VALUES (?,?,'address')", (r[0], x))
+            fallback += 1
+    c.execute(f"COPY (SELECT s.*, m.ags, m.ags_method FROM read_parquet('{src}') s LEFT JOIN m USING (id) "
+              f"ORDER BY m.ags, s.id) TO '{dest}' (FORMAT parquet, COMPRESSION zstd, ROW_GROUP_SIZE 20000)")
+    return {'records': len(recs), 'polygon': sum(1 for a in ags if a), 'address_fallback': fallback,
+            'unassigned': sum(1 for a in ags if not a) - fallback, 'postcodes': pc_rep}
+
+
+def load_records_for_ags(ags: str, path: Path | None = None) -> list[dict]:
+    """Records of the Germany extract that lie in municipality `ags` (local query, no network)."""
+    import duckdb
+    cur = duckdb.connect().execute('SELECT * FROM read_parquet(?) WHERE ags = ?', [str(path or GERMANY_PARQUET), ags])
+    cols = [d[0] for d in cur.description]
+    return [dict(zip(cols, r)) for r in cur.fetchall()]
 
 
 def germany_domain_index(path: Path | None = None) -> dict[str, list[dict]]:
@@ -400,7 +495,11 @@ def germany_domain_index(path: Path | None = None) -> dict[str, list[dict]]:
     the first address gives city and postcode. Rows without a usable domain are skipped.
     """
     index: dict[str, list[dict]] = {}
-    for rec in load_records(Path(path or GERMANY_PARQUET)):
+    import duckdb
+    cur = duckdb.connect().execute('SELECT id, names, websites, emails, addresses FROM read_parquet(?)',
+                                   [str(path or GERMANY_PARQUET)])
+    cols = [d[0] for d in cur.description]
+    for rec in (dict(zip(cols, r)) for r in cur.fetchall()):
         a = first_address(rec)
         entry = {'name': (rec.get('names') or {}).get('primary'), 'city': a.get('locality'),
                  'postcode': a.get('postcode'), 'street': a.get('freeform'), 'id': rec.get('id')}
@@ -438,7 +537,8 @@ def to_lead(rec: dict, city: City, batch: str) -> dict:
         'category': tax.get('primary') or rec.get('basic_category'),
         'source': 'overture',
         'source_ids': core.jdump([{'source': 'overture', 'id': oid, 'release': RELEASE}]),
-        'raw_json': json.dumps(rec, ensure_ascii=False, default=str, sort_keys=True),
+        'raw_json': json.dumps({k: v for k, v in rec.items() if k not in AGS_COLUMNS}, ensure_ascii=False,
+                               default=str, sort_keys=True),
         'wave': city.wave, 'batch': batch,
     }
 
@@ -447,37 +547,60 @@ LEAD_COLS = ('id', 'name', 'street', 'postcode', 'city', 'state', 'website', 'ma
              'lat', 'lon', 'category', 'source', 'source_ids', 'raw_json', 'wave', 'batch')
 
 
+REFRESH_TEXT = ('name', 'street', 'postcode', 'city', 'state', 'category', 'raw_json', 'wave')   # refreshed while not researched
+REFRESH_NUM = ('lat', 'lon')
+FILL_ONLY = ('website', 'main_phone', 'general_email', 'source')      # only ever filled when empty (all leads)
+
+
+def _upsert_sql() -> str:
+    """Stage 1 re-run never loses data (M4 follow-up, 10 Dec 2026), for every source and every lead:
+    an empty new value never overwrites a filled one; website / main_phone / general_email (and source) are only
+    filled when empty; name, address, category, lat / lon (and the Overture raw record) are refreshed only while the
+    lead is not researched, and only with a non-empty value; the batch never changes once set; source_ids are
+    merged in Python (see upsert_leads), never replaced."""
+    fresh = "(leads.research_status IS NULL OR leads.research_status = 'not_started')"
+    empty = lambda c: f"(leads.{c} IS NULL OR TRIM(leads.{c}) = '')"
+    new_text = lambda c: f"NULLIF(TRIM(excluded.{c}), '')"
+    sets = []
+    for c in REFRESH_TEXT:
+        sets.append(f"{c} = CASE WHEN {fresh} AND {new_text(c)} IS NOT NULL THEN excluded.{c} "
+                    f"WHEN {empty(c)} THEN COALESCE({new_text(c)}, leads.{c}) ELSE leads.{c} END")
+    for c in REFRESH_NUM:
+        sets.append(f"{c} = CASE WHEN {fresh} AND excluded.{c} IS NOT NULL THEN excluded.{c} "
+                    f"ELSE COALESCE(leads.{c}, excluded.{c}) END")
+    for c in FILL_ONLY:
+        sets.append(f"{c} = CASE WHEN {empty(c)} THEN COALESCE({new_text(c)}, leads.{c}) ELSE leads.{c} END")
+    sets.append(f"batch = CASE WHEN {empty('batch')} THEN COALESCE({new_text('batch')}, leads.batch) ELSE leads.batch END")
+    sets += ['source_ids = excluded.source_ids', 'updated_at = excluded.updated_at']
+    cols = LEAD_COLS + ('updated_at',)
+    return (f'INSERT INTO leads ({", ".join(cols)}) VALUES ({", ".join("?" * len(cols))}) '
+            f'ON CONFLICT(id) DO UPDATE SET {", ".join(sets)}')
+
+
 def upsert_leads(db, leads: list[dict]) -> tuple[int, int]:
-    """Insert or refresh base fields; never touches research fields. Returns (inserted, updated)."""
+    """Insert new leads, or refresh the base fields of existing ones by the never-lose-data rules of _upsert_sql.
+    Never touches research fields. Returns (inserted, updated)."""
+    leads = list(leads)
+    if not leads:
+        return 0, 0
     sources = sorted({l['source'] for l in leads})
     existing = {r['id'] for r in core.rows(
         db, f'SELECT id FROM leads WHERE source IN ({",".join("?" * len(sources))})', sources)}
-    cols = LEAD_COLS + ('updated_at',)
-    # a researched lead keeps what research / website write-back stored: base fields are only filled when empty,
-    # the batch never changes, source_ids are merged (fullrun review 10 Dec 2026)
-    fresh = "(leads.research_status IS NULL OR leads.research_status = 'not_started')"
-    sets = ', '.join(
-        'batch = leads.batch' if c == 'batch' else
-        f'{c} = CASE WHEN {fresh} THEN excluded.{c} ELSE COALESCE(NULLIF(TRIM(leads.{c}), \'\'), excluded.{c}) END'
-        if c not in ('updated_at', 'source_ids') else f'{c} = excluded.{c}' for c in cols if c != 'id')
-    sql = (f'INSERT INTO leads ({", ".join(cols)}) VALUES ({", ".join("?" * len(cols))}) '
-           f'ON CONFLICT(id) DO UPDATE SET {sets}')
     ts = core.now()
     for l in leads:                                     # choke point of every discovery source (Overture, OSM, directories, search)
         l['main_phone'] = core.clean_phone_value(l.get('main_phone'), l.get('postcode'))
     ids = [l['id'] for l in leads]
     old = {r['id']: r['source_ids'] for i in range(0, len(ids), 500) for r in core.rows(
-        db, f"SELECT id, source_ids FROM leads WHERE research_status != 'not_started' AND id IN ({','.join('?' * len(ids[i:i + 500]))})",
-        ids[i:i + 500])}
-    for l in leads:
+        db, f"SELECT id, source_ids FROM leads WHERE id IN ({','.join('?' * len(ids[i:i + 500]))})", ids[i:i + 500])}
+    for l in leads:                                     # source_ids: union, old entries first
         if l['id'] in old:
             try:
                 have = json.loads(old[l['id']] or '[]')
                 new = json.loads(l.get('source_ids') or '[]')
                 l['source_ids'] = core.jdump(have + [x for x in new if x not in have])
             except ValueError:
-                pass
-    db.executemany(sql, [tuple(l[c] for c in LEAD_COLS) + (ts,) for l in leads])
+                l['source_ids'] = old[l['id']] or l.get('source_ids')
+    db.executemany(_upsert_sql(), [tuple(l.get(c) for c in LEAD_COLS) + (ts,) for l in leads])
     db.commit()
     ins = sum(1 for l in leads if l['id'] not in existing)
     return ins, len(leads) - ins
@@ -1034,6 +1157,25 @@ def run(city_key: str, toy: bool = False, refresh: bool = False, db=None) -> dic
     return rep
 
 
+def run_municipality(db, ags: str, fetch_impressum: bool = True, path: Path | None = None) -> dict:
+    """Stage 1 Overture discovery of one municipality from the local Germany extract (no network except the optional
+    cross-city Impressum fetch). Batch tag = municipality slug. Records are selected by the extract's `ags` column
+    (point-in-polygon on the BKG boundary); the same relevance filter, dedup and exclusion as run()."""
+    t0 = time.time()
+    city = city_for_ags(db, ags)
+    path = path or GERMANY_PARQUET
+    if not Path(path).exists():
+        raise FileNotFoundError(f'{path} missing: run `python -m lead_scraper.discovery germany` once per release')
+    started = core.now()
+    rep = process(db, load_records_for_ags(ags, path), city, batch=city.key, fetch_impressum=fetch_impressum)
+    rep.update({'ags': ags, 'parquet': str(path), 'seconds': round(time.time() - t0, 1)})
+    db.execute('INSERT OR REPLACE INTO runs(id, step, started_at, finished_at, report_json) VALUES(?,?,?,?,?)',
+               (core.ident('discovery', city.key, started), 'discovery', started, core.now(),
+                core.jdump({k: v for k, v in rep.items() if k not in ('blocked_merges', 'group_subsidiary_review')})))
+    db.commit()
+    return rep
+
+
 def summary(rep: dict) -> str:
     pct = lambda x: f'{100 * x:.0f}%'
     return '\n'.join([
@@ -1053,10 +1195,15 @@ def summary(rep: dict) -> str:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description='Stage 1 discovery from Overture Places')
-    ap.add_argument('city', choices=sorted(CITIES))
+    ap.add_argument('city', choices=sorted(CITIES) + ['germany'],
+                    help="hand-configured city, or 'germany' = download / refresh the Germany extract of this release")
     ap.add_argument('--toy', action='store_true', help='small bbox (one district) to validate the code')
     ap.add_argument('--refresh', action='store_true', help='re-download the Overture extract')
     a = ap.parse_args(argv)
+    if a.city == 'germany':
+        p = fetch_overture_germany(refresh=a.refresh, db=core.connect())
+        print(f'{p}  {p.stat().st_size / 1e6:.1f} MB')
+        return 0
     rep = run(a.city, toy=a.toy, refresh=a.refresh)
     print(summary(rep))
     tag = f'{a.city}{"-toy" if a.toy else ""}'

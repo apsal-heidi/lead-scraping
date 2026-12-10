@@ -6,6 +6,8 @@ parsel
 lxml
 tldextract
 pydantic
+shapely>=2.0           # municipality point-in-polygon (geo.py, BKG VG250 boundaries; pulls in numpy)
+pyproj                 # only for `python -m lead_scraper.geo boundaries` (UTM32 -> WGS84)
 pytest
 playwright             # headless Chromium, crawl fallback for JS-only pages; then: python -m playwright install chromium
 # System tools: pdftotext (poppler), tesseract (deu) for PDF text/OCR

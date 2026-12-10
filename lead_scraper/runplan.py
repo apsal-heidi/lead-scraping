@@ -5,6 +5,10 @@
     python -m lead_scraper.runplan run [--wave 1] [--batches 3] [--until-step qualify] [--dry-run] [--smoke 10]
                                        [--budget-usd X] [--batch-budget-usd Y] [--no-publish]
     python -m lead_scraper.runplan resume              (same as run, no filter: first not-done step of first not-done batch)
+    python -m lead_scraper.runplan run --batches-custom rehearsal=koeln,duesseldorf [--from-step qualify] [--dry-run]
+                                       (ad-hoc batch of existing city slugs, not-yet-researched leads only)
+    python -m lead_scraper.runplan final-export [--out DIR] [--states ...] [--sample N] [--dry-run]
+                                       (after the whole run: one xlsx + CSVs per Bundesland, all leads and tiers)
     python -m lead_scraper.runplan skip <batch> <step>
     python -m lead_scraper.runplan retry <batch>
 
@@ -51,24 +55,31 @@ STEPS = (
     Step('context', 'batch', 'Context KPIs'),
     Step('guard2', 'batch', 'Safety net'),
     Step('score', 'batch', 'Score'),
-    Step('export', 'batch', 'Export'),
     Step('audit', 'batch', 'Audit'),
     Step('report', 'batch', 'Run report'),
 )
 STEP_NAMES = tuple(s.name for s in STEPS)
 STEP_BY_NAME = {s.name: s for s in STEPS}
 SMOKE = 'smoke'                         # pseudo step after classify, only with --smoke N
-SMOKE_STEPS = ('qualify', 'channels', 'guard1', 'deep', 'context', 'guard2', 'score', 'export', 'audit', 'report')
+SMOKE_STEPS = ('qualify', 'channels', 'guard1', 'deep', 'context', 'guard2', 'score', 'audit', 'report')
 SMOKE_MAX_FAIL_PCT = 5.0                # PLAN M4b prep 5
 STOP_FAIL_PCT = 20.0                    # PLAN 7 stop rule 4
 STOP_COST_FACTOR = 1.5                  # PLAN 7 stop rule 5
 DIRECTORIES_FULL = True                 # complete member lists in the production run
+# Threads per step (10 Dec 2026: OpenAI gpt-5.4-mini limit 30k RPM measured, <0.2% used at 8 workers). Env override LS_WORKERS_<NAME>.
+WORKERS = {name: int(os.environ.get(f'LS_WORKERS_{name.upper()}', n))
+           for name, n in (('find_website', 32), ('crawl', 16), ('deep', 24), ('sync', 4))}
 FILL_MAX_CALLS = 60                     # web searches per city for the gap fill (pipeline default)
 
 # usage.step prefixes -> runner step (for cost estimates); anything else counts only in the pilot total
 USAGE_STEP = (('search.discovery', 'fill'), ('classify_names', 'classify'), ('extract_qualify', 'qualify'),
               ('search.find_website', 'qualify'), ('extract_deep', 'deep'), ('search.gap', 'deep'),
               ('search.linkedin', 'deep'), ('reviews', 'deep'))
+
+# USD per active lead of a new city (data/reports/fullrun-review-resources-20261210.md, 3.2): qualify = website search
+# for leads without a site 0.0151 + again for dead sites 0.0054 + Qualify extraction 0.0017; deep = 35% of leads x 0.05.
+# Fill is per city (postcodes x 2 searches) and stays on the measured value. Re-measure after the rehearsal.
+COST_MODEL = {'qualify': 0.0222, 'classify': 0.00003, 'deep': 0.0175}
 
 CONTROL_DDL = '''
 CREATE TABLE IF NOT EXISTS run_state (
@@ -118,7 +129,17 @@ def pilot_stats(db) -> dict:
                 by_step[name] = by_step.get(name, 0) + (r['usd'] or 0)
                 break
     n = max(leads, 1)
-    return {'leads': leads, 'usd_per_lead': total / n, 'usd_per_lead_by_step': {k: v / n for k, v in by_step.items()},
+    measured = {k: v / n for k, v in by_step.items()}
+    # The pilot spend divided by all active leads under-states the cost of a new city: only ~1k of the ~5.8k pilot
+    # leads went through Qualify / Deep. A new city runs every lead through the pipeline, so the estimate (and the
+    # cost stop rule, 1.5x of it) uses the per-lead model of the full-run resource review unless the measured value
+    # is higher. Override per step with LS_USD_PER_LEAD_<STEP>.
+    per_step = {}
+    for k in set(measured) | set(COST_MODEL):
+        env = os.environ.get(f'LS_USD_PER_LEAD_{k.upper()}')
+        per_step[k] = float(env) if env else max(measured.get(k, 0.0), COST_MODEL.get(k, 0.0))
+    return {'leads': leads, 'usd_per_lead': sum(per_step.values()), 'usd_per_lead_by_step': per_step,
+            'measured_usd_per_lead': total / n, 'measured_usd_per_lead_by_step': measured,
             'leads_per_1000_pop': (1000 * leads / pop) if pop else 0.0}
 
 
@@ -188,7 +209,8 @@ def ad_classify(ctx):
 
 
 def ad_qualify(ctx):
-    return _pipe().step_qualify(ctx.db, ctx.joined, workers=8, guard=ctx.guard)
+    return _pipe().step_qualify(ctx.db, ctx.joined, workers=WORKERS['find_website'], guard=ctx.guard,
+                                crawl_workers=WORKERS['crawl'], sync_workers=WORKERS['sync'])
 
 
 def ad_channels(ctx):
@@ -200,7 +222,8 @@ def ad_guard(ctx):
 
 
 def ad_deep(ctx):
-    return _pipe().step_deep(ctx.db, ctx.joined, workers=8, guard=ctx.guard, order='priority')
+    return _pipe().step_deep(ctx.db, ctx.joined, workers=WORKERS['deep'], guard=ctx.guard, order='priority',
+                             sync_workers=WORKERS['sync'])
 
 
 def ad_context(ctx):
@@ -209,10 +232,6 @@ def ad_context(ctx):
 
 def ad_score(ctx):
     return _each_slug(ctx, lambda s: _pipe().step_score(ctx.db, s))
-
-
-def ad_export(ctx):
-    return _each_slug(ctx, lambda s: _pipe().step_export(ctx.db, s, 40))
 
 
 def ad_audit(ctx):
@@ -225,7 +244,7 @@ def ad_report(ctx):
 
 ADAPTERS = {'discover': ad_discover, 'osm': ad_osm, 'directories': ad_directories, 'fill': ad_fill,
             'classify': ad_classify, 'qualify': ad_qualify, 'channels': ad_channels, 'guard1': ad_guard,
-            'deep': ad_deep, 'context': ad_context, 'guard2': ad_guard, 'score': ad_score, 'export': ad_export,
+            'deep': ad_deep, 'context': ad_context, 'guard2': ad_guard, 'score': ad_score,
             'audit': ad_audit, 'report': ad_report}
 GUARDED = ('qualify', 'deep')
 
@@ -249,11 +268,33 @@ def tag_smoke(db, slug: str, n: int) -> list[str]:
 
 # ---------------------------------------------------------------- state helpers
 def batch_rows(db, key: str) -> list[dict]:
-    return core.rows(db, 'SELECT * FROM run_state WHERE batch_key=?', (key,))
+    """run_state rows of a batch; rows of steps that no longer exist (the old per-batch 'export') are ignored."""
+    return [r for r in core.rows(db, 'SELECT * FROM run_state WHERE batch_key=?', (key,)) if r['step'] in STEP_NAMES + (SMOKE,)]
 
 
 def open_cities(batch: dict) -> list[dict]:
     return [c for c in batch['cities'] if not c['done']]
+
+
+def custom_batch(db, name: str, slugs: list[str]) -> dict:
+    """Ad-hoc batch of existing plan cities (e.g. the dress rehearsal 'rehearsal=koeln,duesseldorf'). Cities that were
+    done before the Germany-wide run count as open here; the steps only touch leads that still need them (qualify =
+    not_started, deep = qualify_done, ...), so already researched leads are left alone."""
+    if not name or not slugs:
+        raise ValueError('custom batch needs a name and at least one city slug')
+    cities = []
+    for sl in slugs:
+        c = geo.city_by_slug(db, sl)
+        if not c:
+            raise ValueError(f'unknown city slug {sl!r} (see: python -m lead_scraper.geo show)')
+        cities.append({**c, 'done': 0})
+    return {'key': name, 'wave': 0, 'batch_no': 0, 'cities': cities, 'population': sum(c['population'] or 0 for c in cities),
+            'ord': 0, 'done': False, 'custom': True}
+
+
+def parse_custom(spec: str) -> tuple[str, list[str]]:
+    name, _, rest = spec.partition('=')
+    return name.strip(), [x.strip() for x in rest.split(',') if x.strip()]
 
 
 def plan_items(batch: dict, smoke: int | None = None) -> list[tuple[str, str, dict | None]]:
@@ -329,12 +370,15 @@ def evaluate_stop_rules(db, batch: dict, started_at: str | None, pilot: dict | N
 class Runner:
     def __init__(self, db, run_dir: Path | str | None = None, adapters: dict | None = None,
                  budget_usd: float | None = None, batch_budget_usd: float | None = None,
-                 on_step=None, smoke: int | None = None, out=print):
+                 on_step=None, smoke: int | None = None, out=print, from_step: str | None = None):
         self.db = db
         self.run_dir = Path(run_dir) if run_dir else RUN_DIR
         self.adapters = dict(ADAPTERS if adapters is None else adapters)
         self.budget, self.batch_budget = budget_usd, batch_budget_usd
         self.on_step, self.smoke, self.out = on_step, smoke, out
+        if from_step and from_step not in STEP_NAMES:
+            raise ValueError(f'unknown step {from_step!r}; steps: {", ".join(STEP_NAMES)}')
+        self.from_step = from_step
         self.stop = False
         self.guard = None
         ensure(db)
@@ -464,11 +508,11 @@ class Runner:
 
     # ---- main loop
     def run(self, wave: int | None = None, batches: int | None = None, until_step: str | None = None,
-            dry_run: bool = False) -> dict:
+            dry_run: bool = False, custom: list[dict] | None = None) -> dict:
         db = self.db
         if until_step and until_step not in STEP_NAMES:
             raise ValueError(f'unknown step {until_step!r}; steps: {", ".join(STEP_NAMES)}')
-        todo = [b for b in geo.batches(db, wave) if not b['done']]
+        todo = list(custom) if custom else [b for b in geo.batches(db, wave) if not b['done']]
         if not todo:
             self.out('nothing to do: no open batches')
             return {'batches': 0}
@@ -490,6 +534,11 @@ class Runner:
             n += 1
             sync_batch(db, batch, self.smoke)
             self._reset_running(batch['key'])
+            if self.from_step:                           # steps before --from-step are not part of this run
+                before = STEP_NAMES[:STEP_NAMES.index(self.from_step)]
+                db.execute(f"UPDATE run_state SET status='skipped', finished_at=? WHERE batch_key=? AND status='pending' "
+                           f"AND step IN ({','.join('?' * len(before))})", (core.now(), batch['key'], *before))
+                db.commit()
             verdict = self._run_batch(batch, until_step)
             if verdict != 'ok':
                 return {'batches': n, 'state': verdict}
@@ -502,7 +551,7 @@ class Runner:
                                    '; '.join(f"{r['label']} = {r['value']} (limit {r['limit']})" for r in bad))
                     ctl_set(db, 'paused_batch', batch['key'])
                     return {'batches': n, 'state': 'paused', 'rules': bad}
-        self.set_state('done' if not any(not b['done'] for b in geo.batches(db, wave)) else 'idle',
+        self.set_state('done' if (custom or not any(not b['done'] for b in geo.batches(db, wave))) else 'idle',
                        f'{n} batch(es) processed')
         return {'batches': n, 'state': 'ok'}
 
@@ -553,7 +602,7 @@ class Runner:
                     ctl_set(db, 'paused_batch', key)
                     return 'paused'
             hard = int(ctl_get(db, f'audit_hard:{key}', 0) or 0)
-            if hard and step in ('score', 'export', 'audit'):
+            if hard and step in ('score', 'audit'):
                 self.set_state('paused', f'{key}: audit found {hard} hard failure(s)')
                 ctl_set(db, 'paused_batch', key)
                 return 'paused'
@@ -565,18 +614,26 @@ class Runner:
         rate = pilot['leads_per_1000_pop']
         order = {s: i for i, s in enumerate(STEP_NAMES)}
         total, plan = 0.0, []
+        self.out(f"workers: find_website {WORKERS['find_website']}, crawl {WORKERS['crawl']}, deep {WORKERS['deep']}, "
+                 f"sync extraction fallback {WORKERS['sync']}")
         self.out(f"DRY RUN  pilot: {pilot['leads']} leads, ${pilot['usd_per_lead']:.4f}/lead, "
                  f"{rate:.1f} leads per 1,000 inhabitants (5 done cities)")
         for b in todo:
             cities = open_cities(b)
-            est = {c['slug']: (lead_count(self.db, [c['slug']]) or int(c['population'] * rate / 1000)) for c in cities}
+            if b.get('custom'):     # existing city: only the leads not researched yet cost money
+                est = {c['slug']: self.db.execute("SELECT count(*) FROM leads WHERE excluded IS NULL AND batch=? "
+                                                  "AND research_status='not_started'", (c['slug'],)).fetchone()[0] for c in cities}
+            else:
+                est = {c['slug']: (lead_count(self.db, [c['slug']]) or int(c['population'] * rate / 1000)) for c in cities}
             n_leads = sum(est.values())
-            self.out(f"{b['key']}  wave {b['wave']}  {len(cities)} cities, pop {b['population']:,}, ~{n_leads} leads: "
+            self.out(f"{b['key']}  wave {b['wave']}{' (custom: not-yet-researched leads only)' if b.get('custom') else ''}  {len(cities)} cities, pop {b['population']:,}, ~{n_leads} leads: "
                      + ', '.join(c['name'] for c in cities))
             btotal = 0.0
             for s in STEPS:
                 if until_step and order[s.name] > order[until_step]:
                     break
+                if self.from_step and order[s.name] < order[self.from_step]:
+                    continue
                 per = pilot['usd_per_lead_by_step'].get(s.name, 0.0)
                 usd = n_leads * per
                 btotal += usd
@@ -619,6 +676,8 @@ def skip_step(db, key: str, step: str) -> int:
     if step not in STEP_NAMES + (SMOKE,):
         raise ValueError(f'unknown step {step!r}')
     b = next((b for b in geo.batches(db) if b['key'] == key), None)
+    if not b and ctl_get(db, f'custom:{key}'):
+        b = custom_batch(db, key, ctl_get(db, f'custom:{key}').split(','))
     if not b:
         raise ValueError(f'unknown batch {key!r}')
     sync_batch(db, b, 10 if step == SMOKE else None)
@@ -686,9 +745,9 @@ def _lock(run_dir: Path) -> Path:
 
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog='lead_scraper.runplan')
-    p.add_argument('cmd', choices=['plan', 'status', 'run', 'resume', 'skip', 'retry'])
+    p.add_argument('cmd', choices=['plan', 'status', 'run', 'resume', 'skip', 'retry', 'final-export'])
     p.add_argument('args', nargs='*')
-    p.add_argument('--wave1-size', type=int, default=10)
+    p.add_argument('--wave1-size', type=int, default=None, help='ignored (batches are cut by lead estimate)')
     p.add_argument('--wave', type=int)
     p.add_argument('--batches', type=int)
     p.add_argument('--until-step')
@@ -697,6 +756,11 @@ def main(argv=None) -> int:
     p.add_argument('--budget-usd', type=float)
     p.add_argument('--batch-budget-usd', type=float)
     p.add_argument('--no-publish', action='store_true')
+    p.add_argument('--batches-custom', metavar='NAME=slug,slug', help='ad-hoc batch of existing city slugs, e.g. rehearsal=koeln,duesseldorf')
+    p.add_argument('--from-step', help='skip the steps before this one (e.g. qualify: no re-discovery of the cities)')
+    p.add_argument('--out', help='final-export: output directory (default data/exports/final-<date>/)')
+    p.add_argument('--states', help='final-export: comma list of Bundesländer')
+    p.add_argument('--sample', type=int, help='final-export: only the A/B/C test mix of N leads per state')
     p.add_argument('--refresh', action='store_true', help='plan: download the Destatis file again')
     a = p.parse_args(argv)
     db = core.connect()
@@ -713,6 +777,11 @@ def main(argv=None) -> int:
     if a.cmd == 'status':
         print(status_text(db))
         return 0
+    if a.cmd == 'final-export':
+        from lead_scraper import export
+        export.final_export(db, a.out, [x.strip() for x in a.states.split(',')] if a.states else None,
+                            dry_run=a.dry_run, sample=a.sample)
+        return 0
     if a.cmd == 'skip':
         print(skip_step(db, a.args[0], a.args[1]), 'row(s) skipped')
         return 0
@@ -722,9 +791,16 @@ def main(argv=None) -> int:
     if not db.execute('SELECT 1 FROM municipalities LIMIT 1').fetchone():
         raise SystemExit('no plan yet: run `python -m lead_scraper.runplan plan`')
     on_step = None if (a.no_publish or a.dry_run) else _publish_hook()
-    runner = Runner(db, budget_usd=a.budget_usd, batch_budget_usd=a.batch_budget_usd, on_step=on_step, smoke=a.smoke)
+    runner = Runner(db, budget_usd=a.budget_usd, batch_budget_usd=a.batch_budget_usd, on_step=on_step, smoke=a.smoke,
+                    from_step=a.from_step)
+    custom = None
+    if a.batches_custom:
+        name, slugs = parse_custom(a.batches_custom)
+        custom = [custom_batch(db, name, slugs)]
+        if not a.dry_run:
+            ctl_set(db, f'custom:{name}', ','.join(slugs))
     if a.dry_run:
-        runner.run(a.wave, a.batches, a.until_step, dry_run=True)
+        runner.run(a.wave, a.batches, a.until_step, dry_run=True, custom=custom)
         return 0
     lock = _lock(runner.run_dir)
 
@@ -736,7 +812,7 @@ def main(argv=None) -> int:
     signal.signal(signal.SIGINT, handler)
     signal.signal(signal.SIGTERM, handler)
     try:
-        res = runner.run(a.wave, a.batches, a.until_step)
+        res = runner.run(a.wave, a.batches, a.until_step, custom=custom)
     finally:
         lock.unlink(missing_ok=True)
         _final_status(runner)

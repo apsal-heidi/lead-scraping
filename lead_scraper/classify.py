@@ -133,7 +133,7 @@ def run(db, batch: str, limit: int | None = None, dry_run: bool = False, workers
 
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog='lead_scraper.classify')
-    p.add_argument('--batch', default='hamburg')
+    p.add_argument('--batch', required=True, help='city batch (no default)')
     p.add_argument('--limit', type=int)
     p.add_argument('--dry-run', action='store_true')
     a = p.parse_args(argv)

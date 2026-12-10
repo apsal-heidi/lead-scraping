@@ -469,6 +469,12 @@ def plan(db, batch: str | None = None) -> dict:
             merges.append({'loser': m, 'survivor': surv, 'rule': p['rule'], 'key': p['key'], 'evidence': p['evidence']})
     merged_ids = {m['loser'] for m in merges} | {m['survivor'] for m in merges}
     in_group = {frozenset((m['loser'], m['survivor'])) for m in merges}
+    # group links (name-only candidates go to the review list)
+    group_review: list[dict] = []
+    links = [x for x in group_links(db, leads, reg, own, {frozenset(k) for k in pairs}, group_review)
+             if frozenset((x['lead'], x['target'])) not in blocked]
+    linked = {frozenset((x['lead'], x['target'])) for x in links}
+    review = review + [x for x in group_review if frozenset(x['ids']) not in linked]
     # review pairs already handled / duplicates
     seen_pair, rv = set(), []
     for r in review:
@@ -477,9 +483,6 @@ def plan(db, batch: str | None = None) -> dict:
             continue
         seen_pair.add(k)
         rv.append(r)
-    # group links
-    links = [x for x in group_links(db, leads, reg, own, {frozenset(k) for k in pairs})
-             if frozenset((x['lead'], x['target'])) not in blocked]
     if bs:
         merges = [m for m in merges if leads[m['loser']]['batch'] in bs]
         links = [x for x in links if leads[x['lead']]['batch'] in bs]
@@ -488,12 +491,85 @@ def plan(db, batch: str | None = None) -> dict:
                        'merges': len(merges), 'group_links': len(links), 'review': len(rv)}}
 
 
-def group_links(db, leads: dict, reg: list[dict], own: dict, pair_keys: set) -> list[dict]:
-    """KPI 14 links: a lead names another active lead as parent / general partner, or prints its own register number."""
+GENERIC_WORDS = {
+    'verwaltung', 'verwaltungs', 'verwaltungsgesellschaft', 'verwalter', 'beteiligung', 'beteiligungs', 'beteiligungsgesellschaft',
+    'grundstuck', 'grundstucks', 'grundstuecks', 'grundstueck', 'grundbesitz', 'immobilie', 'immobilien', 'immobiliengesellschaft',
+    'hausverwaltung', 'hausverwaltungen', 'management', 'manager', 'anlage', 'anlagen', 'projektentwicklung', 'projekt', 'projekte',
+    'entwicklung', 'company', 'gruppe', 'group', 'holding', 'wohnen', 'wohnung', 'wohnungen', 'wohnbau', 'zeit', 'medien', 'bau',
+    'hausbau', 'real', 'estate', 'vermogen', 'vermoegen', 'invest', 'investment', 'service', 'services', 'geschaftsfuhrung',
+    'geschaeftsfuehrung', 'geschaftsfuhrungs', 'geschaeftsfuehrungs', 'gesellschafterin', 'gesellschaft', 'franchise', 'pro', 'und',
+    'von', 'fur', 'fuer', 'mit', 'der', 'die', 'das', 'gmbh', 'ohg', 'co', 'kg', 'mbh', 'ag', 'ug', 'eg', 'treuhand', 'makler',
+    'hausmeister', 'wohnungsbau', 'wohnungsbaugesellschaft', 'wohnungsgenossenschaft', 'genossenschaft', 'bauverein', 'baugesellschaft',
+    'haus', 'hausbesitz', 'haeuser', 'hauser', 'objekt', 'objekte', 'consulting', 'beratung', 'gesellschaften', 'dienstleistungen',
+    'immo', 'liegenschaften', 'liegenschaft', 'vermietung', 'vermittlung', 'finanz', 'capital', 'partner', 'international',
+    'deutschland', 'deutsche', 'zentrale', 'betreuung', 'komplementar', 'komplementaer', 'verwaltungsgmbh',
+}
+COMMON_SURNAMES = set('''muller mueller schmidt schneider fischer weber meyer meier maier wagner becker schulz schultz hoffmann hofmann
+schumacher hermanns hermann schafer schaefer koch bauer richter klein wolf schroder schroeder neumann schwarz zimmermann braun kruger
+krueger hartmann lange schmitt werner schmitz krause lehmann schmid schulze kohler koehler herrmann konig koenig
+walter mayer huber kaiser fuchs peters lang scholz moller moeller weiss jung hahn schubert vogel friedrich keller gunther guenther
+frank berger winkler roth beck lorenz baumann franke albrecht schuster simon ludwig bohm boehm winter kraus martin schumann kramer
+vogt stein jager jaeger otto sommer gross seidel heinrich brandt haas schreiber graf schulte dietrich ziegler kuhn kuehn
+pohl engel horn busch bergmann thomas voigt sauer arnold wolff pfeiffer rudolf albert gunnar axel'''.split())
+
+
+GENERIC_STEM_RX = re.compile(r'verwalt|immobili|grundst[uü]e?c?k|gesellschaft|beteilig|wohn|vermoegen|vermogen|management|entwicklung|'
+                             r'projekt|holding|gruppe|bau|haus|geschaefts?f|geschaftsf|invest|anlage|service|real|estate|aufbau')
+PLACE_ALIASES = {'colonia', 'cologne', 'koeln', 'rhein', 'ruhr', 'hansestadt', 'hanseatische', 'hanseatisch'}
+
+
+def distinctive_tokens(pw: set[str], name: str | None) -> set[str]:
+    """Distinctive folded tokens of a firm name: legal forms, generic real-estate / company words, common surnames, place
+    words and tokens under 3 characters removed."""
+    out = set()
+    for w in _words(LEGAL_RX.sub(' ', name or '')):
+        if len(w) < 3 or w in GENERIC_WORDS or w in COMMON_SURNAMES or w in pw or w in PLACE_ALIASES or w.isdigit():
+            continue
+        if (w.endswith('er') and w[:-2] in pw) or len(GENERIC_STEM_RX.sub('', w)) < 3:   # 'Hamburger'; generic compounds
+            continue
+        out.add(w)
+    return out
+
+
+def _same_location(a: dict, b: dict) -> bool:
+    da, dbm = _lead_domain(a), _lead_domain(b)
+    if da and da == dbm:
+        return True
+    ca, cb = _words(a.get('city')), _words(b.get('city'))
+    return bool(ca) and ca == cb
+
+
+def _group_name_match(pw: set[str], entity: str, target: dict, lead: dict) -> tuple[bool, bool]:
+    """-> (automatic link ok, review candidate). Automatic: the distinctive tokens of the shorter name all occur in the
+    other (at least one), AND location: same domain, or same city. Stricter on thin evidence: a single token (or acronym
+    only) matched by city alone needs identical distinctive token sets; acronym-only names need the domain. A holding /
+    group name never links automatically to a plain firm name."""
+    if not entity or entity[0].islower():                       # truncated fragment
+        return False, False
+    ea, ta = distinctive_tokens(pw, entity), distinctive_tokens(pw, target['name'])
+    loose = bool(_key_tokens(entity) and _key_tokens(target['name']) and name_match(entity, target['name']))
+    if not ea or not ta or not (ea <= ta or ta <= ea):
+        return False, loose
+    da, dt = _lead_domain(lead), _lead_domain(target)
+    same_dom = bool(da) and da == dt
+    ca, ct = _words(lead.get('city')), _words(target.get('city'))
+    same_city = bool(ca) and ca == ct
+    short = ea if len(ea) <= len(ta) else ta
+    ok = same_dom or (same_city and (len(short) >= 2 or ea == ta) and not all(len(t) <= 4 for t in short))
+    if ok and bool(GROUPISH.search(entity)) != bool(GROUPISH.search(target['name'])):
+        ok = False
+    return ok, loose or same_dom or same_city
+
+
+def group_links(db, leads: dict, reg: list[dict], own: dict, pair_keys: set, review: list | None = None) -> list[dict]:
+    """KPI 14 links: a lead prints another active lead's register number (automatic), or names it as parent / general
+    partner: automatic only when the distinctive name tokens match AND domain or city agree; otherwise a loose name match
+    is appended to `review` ('possible group link (name only)')."""
     by_no = {}
     for k, rs in own.items():
         for r in rs:
             by_no.setdefault(k, r['lead_id'])
+    pw = place_words(db)
     out, seen = [], set()
     for r in reg:
         if r['role'] == 'own' or r['lead_id'] not in leads:
@@ -502,12 +578,17 @@ def group_links(db, leads: dict, reg: list[dict], own: dict, pair_keys: set) -> 
         if court_key(r['court']) and (r['reg_type'], re.sub(r'[^0-9A-Za-z]', '', r['reg_no']).upper(), court_key(r['court'])) in by_no:
             target = by_no[(r['reg_type'], re.sub(r'[^0-9A-Za-z]', '', r['reg_no']).upper(), court_key(r['court']))]
             via = f'register number {r["reg_type"]} {r["reg_no"]} {r["court"]}'
-        if not target and r['role'] in ('general_partner', 'parent'):
+        if not target and r['role'] in ('general_partner', 'parent') and r['entity_name']:
             for i, l in leads.items():
-                if i != r['lead_id'] and r['entity_name'] and _key_tokens(r['entity_name']) and _key_tokens(l['name']) \
-                        and name_match(r['entity_name'], l['name']) and (r['role'] != 'general_partner' or _legal_sig(l['name']) != 'kg'):
+                if i == r['lead_id'] or (r['role'] == 'general_partner' and _legal_sig(l['name']) == 'kg'):
+                    continue
+                ok, loose = _group_name_match(pw, r['entity_name'], l, leads[r['lead_id']])
+                if ok:
                     target, via = i, f'{r["role"]} named in the Impressum'
                     break
+                if loose and review is not None and frozenset((i, r['lead_id'])) not in pair_keys:
+                    review.append({'ids': [r['lead_id'], i], 'stem': f'group {r["entity_name"]}',
+                                   'reason': f'possible group link (name only): {r["entity_name"]} ~ {l["name"]}'})
         if not target or target == r['lead_id'] or frozenset((target, r['lead_id'])) in pair_keys:
             continue
         if (r['lead_id'], target) in seen:

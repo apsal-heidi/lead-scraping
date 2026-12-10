@@ -114,7 +114,7 @@ def test_group_link_fact(tmp_path):
     db = core.connect(tmp_path / 't.sqlite')
     _lead(db, 'k', 'Kappa Wohnen GmbH & Co. KG')
     _lead(db, 'g', 'Kappa Verwaltungs GmbH')
-    _imp(db, 'k', 'Kappa Wohnen GmbH & Co. KG · Amtsgericht Köln · HRA 9 · persönlich haftende Gesellschafterin: '
+    _imp(db, 'k', 'Kappa Wohnen GmbH & Co. KG · Amtsgericht Köln · HRA 99 · persönlich haftende Gesellschafterin: '
                   'Kappa Verwaltungs GmbH · Amtsgericht Köln · HRB 10')
     r = merge.run(db, 'hh')
     assert r['applied'] == [] and r['new_groups'] == 1
@@ -241,3 +241,73 @@ def test_unmerge_restores_and_blocks(tmp_path):
     assert db.execute("SELECT COUNT(*) FROM merge_moves").fetchone()[0] == 0
     assert frozenset((lose, surv)) in merge.blocked_pairs(db)
     assert 'unmerge' in (core.reports_dir(db) / 'merge.log').read_text()
+
+
+def _gp(db, lead, lead_name, entity, others, city='Köln'):
+    _lead(db, lead, lead_name, city=city, plz='50667')
+    for i, (n, c, site) in enumerate(others):
+        _lead(db, f'{lead}o{i}', n, city=c, website=site)
+    _imp(db, lead, f'{lead_name} · Amtsgericht {city} · HRA 99 · persönlich haftende Gesellschafterin: {entity} · '
+                   f'Amtsgericht {city} · HRB 10')
+
+
+BAD_GROUP = [
+    ('DAHLER & COMPANY Franchise Management GmbH', [('Home Company Düsseldorf', 'Köln', '')]),
+    ('Pro-Bau Hausverwaltung Geschäftsführungs GmbH', [('Pro Fi Real Estate UG', 'Köln', '')]),
+    ('Verwaltungsgesellschaft Hermanns mbH', [('Hausverwaltung Hermanns', 'Köln', 'https://hv-hermanns.de')]),
+    ('COLONIA Beteiligungs GmbH', [('Colonia Immobilien Management Gmbh', 'Köln', '')]),
+    ('Verwaltungsgesellschaft Albert Schumacher Nachlass GmbH', [('Schumacher Immobilien', 'Köln', '')]),
+    ('GWG Hausbau GmbH', [('Gwg Immobilien Verwaltung Gmbh', 'Köln', 'https://gwg-immo.de')]),
+    ('IGB Grundstücksbeteiligungsgesellschaft mbH', [('Igb Projektentwicklung Gmbh', 'Köln', 'https://igb-pe.de')]),
+    ('BBF Grundstücksverwaltungs GmbH & Co. KG', [('Grundstücksverwaltungs- Gmbh & Co. Kg', 'Köln', '')]),
+    ('AF Anlage GmbH & Co. KG', [('Gellersen Gunnar Anlage- Und Immobilienmanagement', 'Köln', ''), ('Anlage-immobilien', 'Köln', '')]),
+    ('Zeit Immobilien GmbH', [('Suitehome Wohnen-auf-zeit', 'Köln', '')]),
+    ('RM Rudolf Müller Medien Verwaltung GmbH', [('1A Müller Immobilien', 'Köln', '')]),
+]
+
+
+def test_group_link_bad_name_only_matches_go_to_review(tmp_path):
+    for n, (entity, others) in enumerate(BAD_GROUP):
+        db = core.connect(tmp_path / f't{n}.sqlite')
+        _gp(db, 'k', 'Kappa Wohnen GmbH & Co. KG', entity, others)
+        p = merge.plan(db)
+        assert p['groups'] == [], entity
+        if entity.startswith('BBF'):                  # KG target is never a general partner: dropped, not even reviewed
+            continue
+        assert any(r['reason'].startswith('possible group link (name only)') and entity in r['reason'] for r in p['review']), entity
+
+
+def test_group_link_truncated_fragment_dropped(tmp_path):
+    db = core.connect(tmp_path / 't.sqlite')
+    _gp(db, 'k', 'Kappa Wohnen GmbH & Co. KG', 'zeit Immobilien GmbH', [('Zeit Immobilien', 'Köln', '')])
+    p = merge.plan(db)
+    assert p['groups'] == [] and not any('possible group link' in r['reason'] for r in p['review'])
+
+
+def test_group_link_distinctive_name_and_city(tmp_path):
+    db = core.connect(tmp_path / 't.sqlite')
+    _lead(db, 's', 'Stenner Immobilien KG', city='Hamburg')
+    _lead(db, 'a', 'Stenner AG - Vermögensaufbau', city='Hamburg')
+    _lead(db, 'b', 'Stenner Verwaltung', city='München')
+    _imp(db, 's', 'Stenner Immobilien KG · Amtsgericht Hamburg · HRA 99 · persönlich haftende Gesellschafterin: Stenner AG · Amtsgericht Hamburg · HRB 55')
+    g = merge.plan(db)['groups']
+    assert [(x['lead'], x['target']) for x in g] == [('s', 'a')]
+
+
+def test_group_link_distinctive_name_other_city_no_link(tmp_path):
+    db = core.connect(tmp_path / 't.sqlite')
+    _lead(db, 's', 'Rapp Wohnen KG', city='Bonn', website='https://rapp-wohnen.de')
+    _lead(db, 'a', 'Rapp Bautraeger Gmbh', city='Köln', website='https://rapp-bau.de')
+    _imp(db, 's', 'Rapp Wohnen KG · Amtsgericht Bonn · HRA 99 · persönlich haftende Gesellschafterin: Rapp Bautraeger GmbH · Amtsgericht Bonn · HRB 55')
+    p = merge.plan(db)
+    assert p['groups'] == [] and any('possible group link (name only)' in r['reason'] for r in p['review'])
+
+
+def test_group_link_register_number_cases(tmp_path):
+    db = core.connect(tmp_path / 't.sqlite')
+    _lead(db, 'v', 'Vanmeer', city='Hamburg')
+    _lead(db, 'h', 'Hamburger Vermögensverwaltungsgesellschaft mbH', city='Hamburg')
+    _imp(db, 'v', 'Vanmeer GmbH · Amtsgericht Hamburg · HRB 11111 · persönlich haftende Gesellschafterin: Hamburger Verm. GmbH · Amtsgericht Hamburg · HRB 89179')
+    _imp(db, 'h', 'Hamburger Vermögensverwaltungsgesellschaft mbH · Amtsgericht Hamburg · HRB 89179')
+    g = merge.plan(db)['groups']
+    assert ('v', 'h') in [(x['lead'], x['target']) for x in g] and 'register number' in g[0]['via']

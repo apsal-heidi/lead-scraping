@@ -23,7 +23,7 @@ import sys
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from . import core
+from . import core, portals
 
 SEARCH_CACHE = core.CACHE / 'search'
 REASONING_EFFORT = 'low'          # web_search does not run with 'minimal'
@@ -91,7 +91,7 @@ def host_class(url: str) -> str:
     d = core.domain(url)
     if _host_in(d, JOB_HOSTS):
         return 'job'
-    if _host_in(d, DIRECTORY_HOSTS):
+    if _host_in(d, DIRECTORY_HOSTS) or portals.is_city_portal(d):      # city / county / regional portals (M3)
         return 'directory'
     if _host_in(d, PLATFORM_HOSTS):
         return 'platform'
