@@ -74,6 +74,17 @@ def _in(slugs: list[str]) -> str:
     return ','.join('?' * len(slugs))
 
 
+def _custom_shown(db, key: str, started: str | None) -> bool:
+    """Unscoped view: a custom batch is listed while it is open, or when it finished during the current run."""
+    if not started:
+        return True
+    r = db.execute("SELECT sum(status NOT IN ('done','skipped')) AS open_, max(finished_at) AS fin FROM run_state "
+                   "WHERE batch_key=?", (key,)).fetchone()
+    if r is None or r[0] is None:
+        return True                       # never started
+    return bool(r[0]) or (r[1] or '') >= started
+
+
 def build(db, run_dir: Path | str | None = None, now: datetime | None = None, scope: str | None = None) -> dict:
     """scope = name of a custom batch (e.g. 'rehearsal'): every section then covers only that batch."""
     runplan.ensure(db)
@@ -88,7 +99,8 @@ def build(db, run_dir: Path | str | None = None, now: datetime | None = None, sc
     allb = [sb] if sb else geo.batches(db)
     # unscoped: custom batches show up under "batches" (status, steps) but not in plan / city counts (their cities are
     # already part of the regular batches)
-    listed = allb if sb else allb + customs
+    # custom batches finished before this run started (rehearsal, tests) are hidden from the unscoped view
+    listed = allb if sb else allb + [b for b in customs if _custom_shown(db, b['key'], started)]
     bstat = {b['key']: runplan.batch_status(db, b) for b in listed}
     slug_batch = {c['slug']: b['key'] for b in allb for c in b['cities']}
     lookup = {b['key']: b for b in listed}

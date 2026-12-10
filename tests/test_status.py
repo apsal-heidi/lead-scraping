@@ -220,3 +220,15 @@ def test_run_id_is_not_a_lead_id(db, tmp_path):
     runplan.ctl_set(db, 'run_id', '8a4f582d7a0c94217c44')
     db.commit()
     status.write(db, tmp_path / 'run')
+
+
+def test_custom_batch_finished_before_run_start_is_hidden(db, tmp_path):
+    _two_cities(db)
+    db.execute("INSERT OR REPLACE INTO run_state(batch_key, ags, step, status, started_at, finished_at) "
+               "VALUES ('rehearsal', '', 'report', 'done', '2026-12-10T18:00:00+00:00', '2026-12-10T18:09:00+00:00')")
+    runplan.ctl_set(db, 'run_started_at', '2026-12-11T00:00:00+00:00')
+    db.commit()
+    assert not any(b['key'] == 'rehearsal' for b in status.build(db)['batches'])     # finished before this run: hidden
+    runplan.ctl_set(db, 'run_started_at', '2026-12-10T17:00:00+00:00')
+    db.commit()
+    assert any(b['key'] == 'rehearsal' for b in status.build(db)['batches'])         # finished during this run: listed
