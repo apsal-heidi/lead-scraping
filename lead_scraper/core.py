@@ -276,7 +276,10 @@ def domain(url: str | None) -> str:
 
 
 def reports_dir(db) -> Path:
-    """data/reports next to the database file (tests use a temp DB, so their reports stay in the temp dir)."""
+    """data/reports next to the database file (tests use a temp DB, so their reports stay in the temp dir).
+    Env LS_REPORTS_DIR overrides it (a test rerun must not overwrite the real reports)."""
+    if os.environ.get('LS_REPORTS_DIR'):
+        return Path(os.environ['LS_REPORTS_DIR'])
     f = next((r[2] for r in db.execute('PRAGMA database_list') if r[1] == 'main' and r[2]), None)
     return (Path(f).parent if f else DATA) / 'reports'
 

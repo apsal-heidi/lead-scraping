@@ -206,3 +206,34 @@ def test_round_prompt_puts_missing_scoring_kpis_first_extras_after():
     assert pri < p.index('KPI 5:') < p.index('KPI 8:') < extra < p.index('KPI 14:')
     assert 'pages for PRIORITY points first' in p
     assert 'ALSO USEFUL' not in search.gap_prompt({'name': 'X', 'city': 'Köln'}, [5], 6, 2, [])
+
+
+def _prompt_args():
+    return dict(prompt='p', fmt=search.WEBSITE_FMT)
+
+
+def test_cache_only_hit_returns_cached_record(db, monkeypatch):
+    c = FakeClient(fake_response([{'url': 'https://a.de', 'kind': 'own_site', 'confidence': 'high', 'why': 'x'}]))
+    first = search.run_search(db, 'find_website', 'l1', client=c, **_prompt_args())
+    monkeypatch.setenv('LS_SEARCH_CACHE_ONLY', '1')
+    rec = search.run_search(db, 'find_website', 'l1', client=FakeClient(), **_prompt_args())
+    assert rec['cached'] is True and rec['items'] == first['items'] and 'skipped' not in rec
+
+
+def test_cache_only_miss_no_call_no_file_and_counted(db, monkeypatch):
+    monkeypatch.setenv('LS_SEARCH_CACHE_ONLY', '1')
+    monkeypatch.setattr(search, 'CACHE_ONLY_MISSES', {})
+    c = FakeClient()
+    rec = search.run_search(db, 'find_website', 'l1', client=c, **_prompt_args())
+    assert c.calls == []
+    assert not search.SEARCH_CACHE.exists() or not list(search.SEARCH_CACHE.rglob('*.json'))
+    assert rec['skipped'] == 'cache_only' and rec['items'] == [] and rec['cached'] is False
+    assert rec['parse_ok'] is False and rec['usage'] is None and rec['web_search_calls'] == 0
+    assert rec['citations'] == rec['sources'] == rec['opened'] == rec['queries'] == []
+    search.run_search(db, 'find_website', 'l2', client=c, **_prompt_args())
+    assert search.CACHE_ONLY_MISSES == {'find_website': 2}
+
+
+def test_reports_dir_env_override(db, monkeypatch, tmp_path):
+    monkeypatch.setenv('LS_REPORTS_DIR', str(tmp_path / 'rep'))
+    assert core.reports_dir(db) == tmp_path / 'rep'

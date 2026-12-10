@@ -34,7 +34,7 @@ from pathlib import Path
 
 from lead_scraper import core, geo
 
-RUN_DIR = core.DATA / 'run'
+RUN_DIR = Path(os.environ.get('LS_RUN_DIR', core.DATA / 'run'))
 MAX_ATTEMPTS = 3
 INFLIGHT_DEFAULT = 2                    # batches in flight at the same time (env LS_INFLIGHT; Runner(inflight=) default is 1)
 
@@ -72,7 +72,7 @@ STOP_COST_FACTOR = 1.5                  # PLAN 7 stop rule 5
 DIRECTORIES_FULL = True                 # complete member lists in the production run
 # Threads per step (10 Dec 2026: OpenAI gpt-5.4-mini limit 30k RPM measured, <0.2% used at 8 workers). Env override LS_WORKERS_<NAME>.
 WORKERS = {name: int(os.environ.get(f'LS_WORKERS_{name.upper()}', n))
-           for name, n in (('find_website', 32), ('crawl', 16), ('deep', 24), ('sync', 4))}
+           for name, n in (('find_website', 32), ('crawl', 16), ('deep', 24), ('sync', 32))}
 FILL_MAX_CALLS = 60                     # web searches per city for the gap fill (pipeline default)
 
 # usage.step prefixes -> runner step (for cost estimates); anything else counts only in the pilot total
@@ -82,9 +82,9 @@ USAGE_STEP = (('search.discovery', 'fill'), ('classify_names', 'classify'), ('ex
 
 # USD per active lead of a new city, measured in the rehearsal (Köln + Düsseldorf, 10 Dec 2026, ~2,430 active leads;
 # data/reports/rehearsal-20261210.md) with the searches that were free there (cached from the pilots: 323 website
-# searches, 167 gap searches) added back: qualify = website search 0.0179 + Qualify extraction (batch) 0.0003;
-# deep = 28% of leads x 0.051. Fill is per city (FILL_MAX_CALLS searches) and stays on the measured value.
-COST_MODEL = {'qualify': 0.0182, 'classify': 0.00003, 'deep': 0.0143}
+# searches, 167 gap searches) added back: qualify = website search 0.0179 + Qualify extraction 0.0015 (direct, full price;
+# 0.0003 in a batch); deep = 28% of leads x 0.058 (0.051 + the extraction share at full price instead of half). Fill is per city (FILL_MAX_CALLS searches) and stays on the measured value.
+COST_MODEL = {'qualify': 0.0194, 'classify': 0.00003, 'deep': 0.0162}
 
 CONTROL_DDL = '''
 CREATE TABLE IF NOT EXISTS run_state (
@@ -1286,6 +1286,11 @@ def main(argv=None) -> int:
     finally:
         lock.unlink(missing_ok=True)
         _final_status(runner)
+    if os.environ.get('LS_SEARCH_CACHE_ONLY') == '1':
+        from lead_scraper import search
+        msg = f'LS_SEARCH_CACHE_ONLY: search cache misses (no call made): {dict(search.CACHE_ONLY_MISSES)}'
+        runner.log(msg)
+        print(msg, file=sys.stderr)
     print(json.dumps(res, ensure_ascii=False, default=str))
     if res.get('state') in ('paused', 'stopped', 'failed'):
         print(ctl_get(db, 'message', '') + '\nRun `python -m lead_scraper.runplan resume` to continue.', file=sys.stderr)

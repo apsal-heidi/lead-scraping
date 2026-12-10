@@ -1,4 +1,5 @@
-"""OpenAI Batch API for extraction steps (9 Dec 2026 design, 8 Dec 2026 code).
+"""OpenAI Batch API for extraction steps (9 Dec 2026 design, 8 Dec 2026 code). Optional since 10 Dec 2026: the default is
+direct (synchronous) calls; LS_BATCH=1 (always) or LS_BATCH=auto (from LS_BATCH_MIN_LEADS leads) switches to batches.
 
     extract_batch(db, lead_ids, pass_='qualify')    # build -> submit -> poll -> ingest -> sync fallback
 
@@ -36,7 +37,7 @@ MAX_REQ = int(os.environ.get('LS_BATCH_MAX_REQ', 2000))          # requests per 
 MAX_MB = float(os.environ.get('LS_BATCH_MAX_MB', 150))           # bytes per batch file (OpenAI: 200 MB)
 MAX_TOKENS = int(os.environ.get('LS_BATCH_MAX_TOKENS', 8_000_000))   # estimated tokens (bytes / 4) per batch file
 POLL_S = float(os.environ.get('LS_BATCH_POLL_S', 30))
-USE_BATCH = os.environ.get('LS_BATCH', 'auto')       # '1' always, '0' never, 'auto' from BATCH_MIN_LEADS
+USE_BATCH = os.environ.get('LS_BATCH', '0')          # '0' never (default: direct calls, full price), '1' always, 'auto' from BATCH_MIN_LEADS
 CANCEL_GRACE_S = float(os.environ.get('LS_BATCH_CANCEL_GRACE_S', 120))
 DONE = ('completed', 'failed', 'expired', 'cancelled')
 

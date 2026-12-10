@@ -406,9 +406,9 @@ def test_workers_per_step_are_passed(db, tmp_path, monkeypatch):
     ctx = runplan.Ctx(db, 'k', [{'slug': 'a', 'ags': '1'}])
     runplan.ad_qualify(ctx)
     runplan.ad_deep(ctx)
-    assert runplan.WORKERS == {'find_website': 32, 'crawl': 16, 'deep': 24, 'sync': 4}
-    assert seen['qualify']['workers'] == 32 and seen['qualify']['crawl_workers'] == 16 and seen['qualify']['sync_workers'] == 4
-    assert seen['deep']['workers'] == 24 and seen['deep']['sync_workers'] == 4
+    assert runplan.WORKERS == {'find_website': 32, 'crawl': 16, 'deep': 24, 'sync': 32}
+    assert seen['qualify']['workers'] == 32 and seen['qualify']['crawl_workers'] == 16 and seen['qualify']['sync_workers'] == 32
+    assert seen['deep']['workers'] == 24 and seen['deep']['sync_workers'] == 32
     assert {'workers', 'crawl_workers', 'sync_workers'} <= q_params and {'workers', 'sync_workers'} <= d_params
 
 
@@ -658,3 +658,34 @@ def test_recut_moves_done_cities_out_of_unstarted_batch():
     bno = {r[0]: r[1] for r in db.execute('SELECT name, batch_no FROM municipalities')}
     assert bno['Done'] not in (bno['Big'], bno['Mid1'])          # done city alone
     assert bno['Big'] != bno['Mid1'] and bno['Mid1'] == bno['Mid2']  # Big (6.4k) alone, Mid1+Mid2 (3.2k) together
+
+
+def test_default_is_direct_calls_and_env_batch_overrides(monkeypatch):
+    import importlib
+    from lead_scraper import batchrun
+    monkeypatch.delenv('LS_BATCH', raising=False)
+    try:
+        importlib.reload(batchrun)
+        assert batchrun.USE_BATCH == '0' and not batchrun.use_batch(1) and not batchrun.use_batch(100000)
+        monkeypatch.setenv('LS_BATCH', '1')
+        importlib.reload(batchrun)
+        assert batchrun.use_batch(1)
+        monkeypatch.setenv('LS_BATCH', 'auto')
+        importlib.reload(batchrun)
+        assert batchrun.use_batch(batchrun.BATCH_MIN_LEADS) and not batchrun.use_batch(1)
+    finally:
+        monkeypatch.delenv('LS_BATCH', raising=False)
+        importlib.reload(batchrun)
+
+
+def test_run_dir_and_sync_workers_env(monkeypatch, tmp_path):
+    import importlib
+    monkeypatch.setenv('LS_RUN_DIR', str(tmp_path / 'rd'))
+    monkeypatch.setenv('LS_WORKERS_SYNC', '7')
+    try:
+        importlib.reload(runplan)
+        assert runplan.RUN_DIR == tmp_path / 'rd' and runplan.WORKERS['sync'] == 7
+    finally:
+        monkeypatch.undo()
+        importlib.reload(runplan)
+    assert runplan.WORKERS['sync'] == 32

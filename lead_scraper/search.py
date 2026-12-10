@@ -20,6 +20,7 @@ import json
 import os
 import re
 import sys
+import threading
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -205,6 +206,10 @@ def cache_path(model: str, prompt: str, fmt: dict, city: str | None) -> Path:
     return SEARCH_CACHE / f'{cache_key(model, prompt, fmt, _tool(city))}.json'
 
 
+CACHE_ONLY_MISSES: dict[str, int] = {}      # LS_SEARCH_CACHE_ONLY=1: cache misses by step (thread-safe via _MISS_LOCK)
+_MISS_LOCK = threading.Lock()
+
+
 def run_search(db, step: str, lead_id: str | None, prompt: str, fmt: dict, *, city: str | None = None,
                client=None, refresh: bool = False, model: str | None = None) -> dict:
     """One web-search call (or its cached result). Returns the cache record:
@@ -217,6 +222,12 @@ def run_search(db, step: str, lead_id: str | None, prompt: str, fmt: dict, *, ci
         rec = json.loads(path.read_text())
         rec['cached'] = True
         return rec
+    if os.environ.get('LS_SEARCH_CACHE_ONLY') == '1':     # rerun on cached searches only: no call, no cache file
+        with _MISS_LOCK:
+            CACHE_ONLY_MISSES[step] = CACHE_ONLY_MISSES.get(step, 0) + 1
+        return {'query': prompt, 'model': model, 'step': step, 'lead_id': lead_id, 'at': core.now(), 'status': None,
+                'items': [], 'parse_ok': False, 'citations': [], 'sources': [], 'opened': [], 'queries': [],
+                'web_search_calls': 0, 'usage': None, 'cached': False, 'skipped': 'cache_only'}
     client = client or core.openai_client()
     resp = core.create_response(
         client, model=model, instructions=INSTRUCTIONS, input=prompt, tools=[tool],

@@ -1185,7 +1185,7 @@ def step_report(db, batch):
                              'sum(tool_calls) searches FROM usage GROUP BY step, model')
     if SAMPLE:
         db.execute('DROP TABLE temp.leads')
-    out = core.DATA / 'reports' / f'pipeline-{batch}{"-" + SAMPLE if SAMPLE else ""}.json'
+    out = core.reports_dir(db) / f'pipeline-{batch}{"-" + SAMPLE if SAMPLE else ""}.json'
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(rep, ensure_ascii=False, indent=2))
     return rep
