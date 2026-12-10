@@ -783,3 +783,99 @@ def test_unfetched_links_stored_and_filtered(tmp_path):
                ('p', 'L1', 'https://www.m.de/a/', 'news', json.dumps([])))
     db.commit()
     assert [l['url'] for l in crawl.unfetched_links(db, 'L1')] == ['https://m.de/b']     # /a is a page now
+
+
+# ------------------------------------------------------------------ M6 / M7
+def _home_routes(status_or_exc):
+    r = {}
+    for h in ('https://hv-test.de', 'http://hv-test.de', 'https://www.hv-test.de', 'http://www.hv-test.de'):
+        r[f'{h}/robots.txt'] = (404, b'', {})
+        r[f'{h}/'] = status_or_exc
+    return r
+
+
+@pytest.mark.parametrize('resp,dead', [
+    ((404, b'x', {}), True), ((410, b'x', {}), True),
+    ((403, b'x', {}), False), ((429, b'x', {}), False), ((503, b'x', {}), False),
+])
+def test_dead_only_for_404_410_dns(tmp_path, resp, dead):
+    f, _ = _fetcher(tmp_path, _home_routes(resp))
+    rep = C.crawl_lead(core.connect(tmp_path / 't.sqlite'), {'id': 'L', 'website': H}, fetcher=f)
+    assert rep['dead_site'] is dead and rep['unreachable'] is (not dead)
+
+
+def test_timeout_and_connection_errors_are_unreachable(tmp_path):
+    import requests
+    for exc in (requests.exceptions.ReadTimeout('t'), requests.exceptions.ConnectionError('refused')):
+        f, _ = _fetcher(tmp_path / type(exc).__name__, _home_routes(exc))
+        rep = C.crawl_lead(core.connect(tmp_path / 't.sqlite'), {'id': 'L', 'website': H}, fetcher=f)
+        assert not rep['dead_site'] and rep['unreachable']
+
+
+def test_parked_domain_is_dead(tmp_path):
+    body = '<html><head><title>x</title></head><body><h1>This domain is for sale</h1><p>Buy this domain now</p></body></html>'
+    f, _ = _fetcher(tmp_path, _home_routes((200, body, {'Content-Type': 'text/html'})))
+    rep = C.crawl_lead(core.connect(tmp_path / 't.sqlite'), {'id': 'L', 'website': H}, fetcher=f)
+    assert rep['dead_site'] and rep['parked'] and rep['pages_total'] == 0
+
+
+def test_robots_blocked_is_not_dead(tmp_path):
+    r = _home_routes((200, b'x', {}))
+    for h in ('https://hv-test.de', 'http://hv-test.de', 'https://www.hv-test.de', 'http://www.hv-test.de'):
+        r[f'{h}/robots.txt'] = (200, b'User-agent: *\nDisallow: /\n', {'Content-Type': 'text/plain'})
+    f, _ = _fetcher(tmp_path, r)
+    rep = C.crawl_lead(core.connect(tmp_path / 't.sqlite'), {'id': 'L', 'website': H}, fetcher=f)
+    assert rep['blocked'] and not rep['dead_site'] and rep['unreachable']
+
+
+def test_canary_failure_aborts_crawl_before_any_lead(tmp_path):
+    import requests
+    down = requests.exceptions.ConnectionError('Name or service not known')
+    cans = ['https://canary-a.test/robots.txt', 'https://canary-b.test/robots.txt']
+    f, calls = _fetcher(tmp_path, {c: down for c in cans})
+    db = core.connect(tmp_path / 't.sqlite')
+    with pytest.raises(C.CrawlAborted):
+        C.crawl_many(db, [{'id': 'A', 'website': H}], fetcher=f, canary=cans)
+    assert not any(H in c for c in calls) and db.execute('SELECT COUNT(*) FROM pages').fetchone()[0] == 0
+
+
+def test_canary_one_host_up_is_enough_and_bypasses_cache(tmp_path):
+    cans = ['https://canary-a.test/robots.txt', 'https://canary-b.test/robots.txt']
+    routes = _routes()
+    routes[cans[1]] = (200, b'User-agent: *\n', {'Content-Type': 'text/plain'})
+    f, calls = _fetcher(tmp_path, routes)
+    assert C.canary_check(f, cans)['results'][cans[1]] == 'ok'
+    n1 = calls.count(cans[1])
+    C.canary_check(f, cans)
+    assert calls.count(cans[1]) > n1                     # network hit again, not served from cache
+    reps = C.crawl_many(core.connect(tmp_path / 't.sqlite'), [{'id': 'A', 'website': H}], fetcher=f, canary=cans)
+    assert reps[0]['found']['impressum']
+
+
+def test_canary_urls_configurable(monkeypatch):
+    monkeypatch.setenv('LS_CANARY_URLS', 'https://x.test/robots.txt, https://y.test/robots.txt')
+    assert C.canary_urls() == ['https://x.test/robots.txt', 'https://y.test/robots.txt']
+    monkeypatch.setenv('LS_CANARY_URLS', '')
+    assert C.canary_urls() == []
+
+
+def test_crawl_many_drops_pages_after_each_group(tmp_path):
+    import gc
+    import weakref
+    routes = _routes()
+    f, _ = _fetcher(tmp_path, routes)
+    refs = []
+    orig = C.crawl_lead_pages
+
+    def spy(ld, **kw):
+        pages, rep = orig(ld, **kw)
+        refs.extend(weakref.ref(p) for p in pages)
+        return pages, rep
+    leads = [{'id': f'L{i}', 'website': H} for i in range(1)] + [{'id': f'M{i}', 'website': None} for i in range(30)]
+    import unittest.mock as m
+    with m.patch.object(C, 'crawl_lead_pages', spy):
+        db = core.connect(tmp_path / 't.sqlite')
+        reps = C.crawl_many(db, leads, workers=2, fetcher=f, canary=[])
+    gc.collect()
+    assert len(reps) == 31 and refs and all(r() is None for r in refs)
+    assert all('unfetched_links' not in r for r in reps)

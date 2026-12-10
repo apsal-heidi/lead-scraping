@@ -862,8 +862,9 @@ def build_batch_requests(db, lead_ids, pass_: str = 'qualify', path: Path | str 
 
 
 def ingest_batch_results(db, results_path: Path | str, meta_path: Path | str | None = None,
-                         today: date | None = None) -> list[dict]:
-    """Apply a Batch API output file. meta defaults to the newest *.meta.json naming the ids."""
+                         today: date | None = None, skip_usage: bool = False) -> list[dict]:
+    """Apply a Batch API output file. meta defaults to the newest *.meta.json naming the ids.
+    skip_usage: the usage of this output was logged already (re-ingest after a crash): do not log it again."""
     results_path = Path(results_path)
     metas: dict = {}
     cands = [Path(meta_path)] if meta_path else sorted(BATCH_DIR.glob('*.meta.json')) + \
@@ -889,7 +890,8 @@ def ingest_batch_results(db, results_path: Path | str, meta_path: Path | str | N
         except ExtractError as e:
             out.append({'lead_id': lead_id, 'error': str(e)[:300]})
             continue
-        log_usage(db, f'extract_{pass_}_batch', lead_id, (resp.get('body') or {}).get('model') or model_for(pass_ or 'qualify'), usage)
+        if not skip_usage:
+            log_usage(db, f'extract_{pass_}_batch', lead_id, (resp.get('body') or {}).get('model') or model_for(pass_ or 'qualify'), usage)
         prep = prepare(db, lead_id, None, pass_ or 'qualify', today, refs_map=info['refs'])
         if (pass_ or 'qualify') == 'qualify':
             record_reads(db, prep)

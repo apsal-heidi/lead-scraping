@@ -453,12 +453,30 @@ def upsert_leads(db, leads: list[dict]) -> tuple[int, int]:
     existing = {r['id'] for r in core.rows(
         db, f'SELECT id FROM leads WHERE source IN ({",".join("?" * len(sources))})', sources)}
     cols = LEAD_COLS + ('updated_at',)
-    sets = ', '.join(f'{c} = excluded.{c}' for c in cols if c != 'id')
+    # a researched lead keeps what research / website write-back stored: base fields are only filled when empty,
+    # the batch never changes, source_ids are merged (fullrun review 10 Dec 2026)
+    fresh = "(leads.research_status IS NULL OR leads.research_status = 'not_started')"
+    sets = ', '.join(
+        'batch = leads.batch' if c == 'batch' else
+        f'{c} = CASE WHEN {fresh} THEN excluded.{c} ELSE COALESCE(NULLIF(TRIM(leads.{c}), \'\'), excluded.{c}) END'
+        if c not in ('updated_at', 'source_ids') else f'{c} = excluded.{c}' for c in cols if c != 'id')
     sql = (f'INSERT INTO leads ({", ".join(cols)}) VALUES ({", ".join("?" * len(cols))}) '
            f'ON CONFLICT(id) DO UPDATE SET {sets}')
     ts = core.now()
     for l in leads:                                     # choke point of every discovery source (Overture, OSM, directories, search)
         l['main_phone'] = core.clean_phone_value(l.get('main_phone'), l.get('postcode'))
+    ids = [l['id'] for l in leads]
+    old = {r['id']: r['source_ids'] for i in range(0, len(ids), 500) for r in core.rows(
+        db, f"SELECT id, source_ids FROM leads WHERE research_status != 'not_started' AND id IN ({','.join('?' * len(ids[i:i + 500]))})",
+        ids[i:i + 500])}
+    for l in leads:
+        if l['id'] in old:
+            try:
+                have = json.loads(old[l['id']] or '[]')
+                new = json.loads(l.get('source_ids') or '[]')
+                l['source_ids'] = core.jdump(have + [x for x in new if x not in have])
+            except ValueError:
+                pass
     db.executemany(sql, [tuple(l[c] for c in LEAD_COLS) + (ts,) for l in leads])
     db.commit()
     ins = sum(1 for l in leads if l['id'] not in existing)
@@ -800,7 +818,7 @@ def apply_cross_city(db, batch: str, fetch_impressum: bool = False, fetcher=None
             continue
         for k in _match_keys(r):
             index.setdefault(k, r)
-    out, ts, tried = [], core.now(), set()
+    out, ts, tried, phone_only = [], core.now(), set(), []
     for r in mine:
         if r['id'] in kept or r['excluded'] is not None or (r.get('research_status') or 'not_started') != 'not_started':
             continue
@@ -814,6 +832,11 @@ def apply_cross_city(db, batch: str, fetch_impressum: bool = False, fetcher=None
         if not main or not r.get('city') or core.norm(r['city']).casefold() == core.norm(main.get('city')).casefold():
             continue
         kind = 'Domain' if via.startswith('d:') else 'Telefon'
+        if kind == 'Telefon':
+            from lead_scraper import merge
+            if not merge.name_match(r['name'], main['name']):    # phone alone never makes an office: review list
+                phone_only.append((r, main))
+                continue
         if fetch_impressum and main['id'] not in tried:
             tried.add(main['id'])
             out.append(_fetch_main_impressum(db, main, r, fetcher))
@@ -838,6 +861,11 @@ def apply_cross_city(db, batch: str, fetch_impressum: bool = False, fetcher=None
         db.execute('UPDATE leads SET excluded=?, cluster_id=?, updated_at=? WHERE id=?',
                    (OFFICE_PREFIX + main['id'], main['id'], ts, r['id']))
         out.append({'office': r['id'], 'main': main['id'], 'city': r['city'], 'match': kind})
+    if phone_only:
+        from lead_scraper import merge
+        merge.add_review(db, [{'ids': [r['id'], m['id']], 'reason': 'possible duplicate: same main phone, different name (other city)',
+                               'stem': core.phone_key(r.get('main_phone'))} for r, m in phone_only],
+                         {x['id']: x for pair in phone_only for x in pair})
     db.commit()
     return out
 
@@ -876,6 +904,8 @@ def apply_cleanup(db, batch: str, fetch_impressum: bool = False, fetcher=None) -
                    updates)
     db.commit()
     offices = apply_cross_city(db, batch, fetch_impressum=fetch_impressum, fetcher=fetcher)
+    from lead_scraper import merge
+    merge.match_existing(db, batch)          # merge point 1 (PLAN 6e): same-city twins of leads in other batches
     fetched = [o for o in offices if 'fetch_impressum' in o]
     offices = [o for o in offices if 'fetch_impressum' not in o]
     rehomed = [{'lead_id': o['rehomed'], 'from_city': o['from_city'], 'to_city': o['to_city'],

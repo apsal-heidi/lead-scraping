@@ -376,9 +376,9 @@ def step_qualify(db, batch, limit=None, workers=8, only=None, guard=None, retry_
         if r.get('error'):                  # crawler crashed on this lead (not a dead site)
             core.record_failure(db, r['lead_id'], 'qualify', r['error'])
             held.add(r['lead_id'])
-    # dead own site (DNS error, nothing reachable): Overture's URL is stale -> search for the current one
-    dead = {r['lead_id'] for r in reports or [] if (r.get('dead_site') or not r.get('pages_total'))
-            and not r.get('error')}
+    # dead own site (DNS failure, 404/410 on the home page, parked domain): Overture's URL is stale -> search for the
+    # current one. Blocked / timeout / connection error / no pages is 'unreachable', never searched or replaced.
+    dead = {r['lead_id'] for r in reports or [] if r.get('dead_site') and not r.get('error')}
     replaced = 0
 
     to_crawl = []
@@ -448,6 +448,7 @@ def step_qualify(db, batch, limit=None, workers=8, only=None, guard=None, retry_
         out['guard'] = guard.report()
     from lead_scraper import noinfo
     out['no_information'] = {k: len(v) for k, v in noinfo.apply(db, batch).items()}   # PLAN 5.1 step 5b
+    out['merge'] = step_merge(db, batch)       # merge point 2 of 3 (PLAN 5.1 step 6e)
     cond, bs = _batch_in(batch)
     sisters = core.rows(db, f"SELECT id FROM leads WHERE {cond} AND source='broker_sister' "
                             "AND research_status='not_started'", bs)
@@ -606,12 +607,16 @@ def _deep_finish(db, lead, st) -> dict:
     pub = linkedin.match_public(db, lead)
     li = linkedin.run(db, [(lead, c) for c in linkedin.senior_contacts(db, lead['id'])])
     from lead_scraper import broker, context
-    context.run_lead(db, lead['id'], commit=False)    # 6c again: topic and search pages are new
+    # Lock order is always core.write_lock first, then the SQLite write lock. No write transaction may stay
+    # open when scan_lead (which takes write_lock) runs, or two threads wait on each other ("database is locked").
+    with core.write_lock:
+        context.run_lead(db, lead['id'], commit=True)    # 6c again: topic and search pages are new
     # 6d final: over all pages, now channels whose owner is established are confirmed (office = company,
     # direct/mobile = a contact); only here do lead/contact fields get filled and staff contacts created
     channels.scan_lead(db, lead['id'], 'deep_rule', confirm=True)
-    db.execute("UPDATE leads SET research_status='deep_done' WHERE id=?", (lead['id'],))
-    db.commit()
+    with core.write_lock:
+        db.execute("UPDATE leads SET research_status='deep_done' WHERE id=?", (lead['id'],))
+        db.commit()
     return {'id': lead['id'], 'missing': st['miss'], 'forced_c': st['forced'], 'topic_pages': len(st['topic']),
             'new_pages': len(st['new']), 'search_rounds': st['rounds'],
             'linkedin_found': li['found'], 'linkedin_public': pub,
@@ -784,9 +789,20 @@ def deep_pool(db, batch, limit=None, order=None, rerun=False, skip=None):
     return pool[:int(limit)] if limit else pool
 
 
+def step_merge(db, batch, dry_run=False):
+    """Merge (PLAN 5.1 step 6e; code only, idempotent): same register number + court, or same domain + address / managing
+    director -> one lead survives; group links (KPI 14) and a review list for the rest. Logged to data/reports/merge.log."""
+    from lead_scraper import merge
+    r = merge.run(db, batch, dry_run=dry_run)
+    return {'counts': r['counts'], 'by_rule': r['by_rule'], 'merged': len(r['applied']), 'new_group_links': r['new_groups'],
+            'review_added': r['review_added'],
+            **({'proposed': [{k: m[k] for k in ('loser', 'survivor', 'rule', 'key')} for m in r['merges']]} if dry_run else {})}
+
+
 def step_deep(db, batch, limit=None, workers=8, guard=None, retry_failed=False, order=None, rerun=False):
     """Deep pass (PLAN 5.1 step 7) for qualified, non-excluded leads, in batch order. Errors are recorded
     in lead_failures (lead stays qualify_done, retried next run; retry_failed = only those)."""
+    step_merge(db, batch)                  # merge point 2 of 3: duplicates are not deep-researched twice
     from concurrent.futures import ThreadPoolExecutor
     gave = set() if retry_failed else core.gave_up_ids(db, 'deep')
     gave_up = len(gave & {l['id'] for l in deep_pool(db, batch, order=order, rerun=rerun)})
@@ -905,7 +921,9 @@ def step_guard(db, batch, rescan=False):
         with out.open('a') as f:
             f.write(f"# {core.now()} roles.repair batch={batch}\n" + '\n'.join(lines) + '\n')
     ni = noinfo.apply(db, batch)              # PLAN 5.1 step 5b: no website, phone or e-mail -> Excluded (or back in)
-    return {'no_information': {k: len(v) for k, v in ni.items()}, 'phones': ph, 'roles': {k: (len(v) if isinstance(v, set) else v) for k, v in ro.items() if k != 'changes'}}
+    from lead_scraper import merge
+    mg = merge.run(db, batch)                 # PLAN 6e, merge point 3 of 3
+    return {'merge': {'merged': len(mg['applied']), 'new_group_links': mg['new_groups'], 'review_added': mg['review_added']}, 'no_information': {k: len(v) for k, v in ni.items()}, 'phones': ph, 'roles': {k: (len(v) if isinstance(v, set) else v) for k, v in ro.items() if k != 'changes'}}
 
 
 def step_audit(db, batch):
@@ -1036,7 +1054,7 @@ def _guard(a):
 
 def main(argv=None):
     p = argparse.ArgumentParser(prog='lead_scraper.pipeline')
-    p.add_argument('step', choices=['discover', 'osm', 'directories', 'fill', 'classify', 'sample', 'sample_m4b', 'qualify', 'deep', 'site', 'context', 'score',
+    p.add_argument('step', choices=['discover', 'osm', 'directories', 'fill', 'classify', 'sample', 'sample_m4b', 'qualify', 'deep', 'merge', 'site', 'context', 'score',
                                     'reviews', 'linkedin', 'channels', 'export', 'report', 'cache'])
     p.add_argument('city', nargs='?')
     p.add_argument('--batch', default='hamburg')
@@ -1087,6 +1105,8 @@ def main(argv=None):
     elif a.step == 'deep':
         r = step_deep(db, a.batch, a.limit, a.workers, guard=_guard(a), retry_failed=a.retry_failed,
                       order=a.order, rerun=a.rerun)
+    elif a.step == 'merge':
+        r = _each(lambda b: step_merge(db, b, a.dry_run), a.batch)
     elif a.step == 'site':
         r = step_site(db, a.batch, a.dry_run, a.workers)
     elif a.step == 'cache':

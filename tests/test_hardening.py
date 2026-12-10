@@ -452,3 +452,13 @@ def test_qualify_dead_site_replacement_parallel(deep_db, monkeypatch):
     assert state['max'] > 1 and r['dead_site_replaced'] == 2
     assert crawled[1] == [('L0', 'https://new-l0.de/'), ('L1', 'https://new-l1.de/')]
     assert core.rows(deep_db, "SELECT website FROM leads WHERE id='L0'")[0]['website'] == 'https://new-l0.de/'
+
+
+def test_qualify_unreachable_sites_are_never_searched_or_replaced(deep_db, monkeypatch):
+    search, crawl = _par_setup(deep_db, monkeypatch, nosite=False)
+    monkeypatch.setattr(crawl, 'crawl_many', lambda db, leads, workers=1: [
+        {'lead_id': l['id'], 'dead_site': False, 'unreachable': True, 'blocked': True, 'pages_total': 0} for l in leads])
+    called = []
+    monkeypatch.setattr(search, 'find_website', lambda db, lead: called.append(lead['id']) or [])
+    r = pipeline.step_qualify(deep_db, 'b1', workers=2)
+    assert called == [] and r['dead_sites'] == 0 and r['dead_site_replaced'] == 0

@@ -165,3 +165,127 @@ def test_extract_batch_split_and_resume_names(db, monkeypatch, tmp_path):
     assert sorted(r['lead_id'] for r in res) == ['A', 'B', 'C'] and len(c2.inputs) == 2
     names = sorted(p.name for p in (tmp_path / 'b').glob('*-p*.meta.json'))
     assert len(names) == 2 and sum(len(json.loads(p.read_text())) for p in (tmp_path / 'b').glob('*-p*.meta.json')) == 3
+
+
+# ------------------------------------------------------------------ M8 / S7
+def test_split_by_estimated_tokens():
+    items = ['a' * 399 for _ in range(5)]          # 400 bytes each = 100 tokens
+    parts = batchrun.split_parts(items, max_req=100, max_mb=10, max_tokens=250)
+    assert [len(p) for p in parts] == [2, 2, 1]
+    assert batchrun.MAX_TOKENS == 8_000_000
+
+
+class Flaky:
+    """Fake whose calls fail transiently once, then work (with_retry must absorb it)."""
+
+    def __init__(self, inner, monkeypatch):
+        self.files = self.batches = self
+        self.inner, self.fails = inner, {}
+        monkeypatch.setattr(core.time, 'sleep', lambda s: None)
+
+    def _go(self, name, *a, **k):
+        self.fails[name] = self.fails.get(name, 0) + 1
+        if self.fails[name] == 1:
+            e = ConnectionError('reset')
+            raise e
+        return getattr(self.inner, name)(*a, **k)
+
+    def create(self, *a, **k):
+        return self._go('create', *a, **k)
+
+    def retrieve(self, *a, **k):
+        return self._go('retrieve', *a, **k)
+
+    def content(self, *a, **k):
+        return self._go('content', *a, **k)
+
+    def cancel(self, *a, **k):
+        return self._go('cancel', *a, **k)
+
+
+def test_openai_calls_are_retried(db, monkeypatch, tmp_path):
+    f = tmp_path / 'in.jsonl'
+    f.write_text(json.dumps({'custom_id': 'A|qualify'}) + '\n')
+    inner = Fake()
+    c = Flaky(inner, monkeypatch)
+    # create is called twice (file, batch); the first call of each name fails once
+    bid = batchrun.submit(db, c, f, 'extract_qualify')
+    assert bid == 'batch1'
+    lines, ok = batchrun.wait(db, c, bid, poll_s=0, sleep=lambda s: None)
+    assert ok and lines[0]['custom_id'] == 'A|qualify'
+
+
+def test_submit_resumes_by_content_hash_and_path(db, tmp_path):
+    a, b = tmp_path / 'a.jsonl', tmp_path / 'b.jsonl'
+    a.write_text(json.dumps({'custom_id': 'A|qualify'}) + '\n')
+    b.write_text(a.read_text())                       # other file name, same content
+    c = Fake({'A|qualify': 'hang'})
+    j1 = batchrun.submit(db, c, a, 'extract_qualify')
+    assert batchrun.submit(db, c, a, 'extract_qualify') == j1 and batchrun.submit(db, c, b, 'extract_qualify') == j1
+    assert len(c.inputs) == 1
+    assert batchrun.submit(db, c, b, 'other_step') != j1
+
+
+def test_drain_open_job_of_other_lead_set_is_ingested_not_orphaned(db, monkeypatch, tmp_path):
+    monkeypatch.setattr(extract, 'BATCH_DIR', tmp_path / 'b')
+    (tmp_path / 'b').mkdir()
+    old = tmp_path / 'b' / 'extract-qualify-OLD.jsonl'
+    old.write_text(json.dumps({'custom_id': 'X|qualify'}) + '\n')
+    meta = old.with_suffix('.meta.json')
+    meta.write_text('{}')
+    c = Fake()
+    j = batchrun.submit(db, c, old, 'extract_qualify')
+    db.execute('UPDATE batch_jobs SET meta_path=? WHERE id=?', (str(meta), j))
+    seen = []
+    monkeypatch.setattr(extract, 'ingest_batch_results', lambda db_, out, m, today=None, **kw: seen.append(kw) or [])
+    got = batchrun.drain_open(db, c, 'extract_qualify', keep_stem='extract-qualify-NEW', poll_s=0, sleep=lambda s: None)
+    assert got == [j] and seen == [{}]
+    assert db.execute('SELECT status, usage_logged FROM batch_jobs WHERE id=?', (j,)).fetchone()[:] == ('ingested', 1)
+
+
+def test_reingest_does_not_double_log_usage(db, monkeypatch, tmp_path):
+    out = tmp_path / 'p.jsonl'
+    out.write_text('')
+    batchrun.ensure_table(db)
+    db.execute("INSERT INTO batch_jobs(id,step,status,input_path,usage_logged) VALUES('J','s','completed',?,1)", (str(out),))
+    seen = []
+    monkeypatch.setattr(extract, 'ingest_batch_results', lambda db_, o, m, today=None, **kw: seen.append(kw) or [])
+    batchrun._ingest_job(db, 'J', out, tmp_path / 'm.json', [{'custom_id': 'x'}])
+    assert seen == [{'skip_usage': True}]
+
+
+def test_ingest_batch_results_skip_usage(db, monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr(extract, 'log_usage', lambda *a, **k: calls.append(a))
+    monkeypatch.setattr(extract, 'response_json_output', lambda body: ({}, {}))
+    monkeypatch.setattr(extract, 'prepare', lambda *a, **k: SimpleNamespace())
+    monkeypatch.setattr(extract, 'record_reads', lambda *a, **k: None)
+    monkeypatch.setattr(extract, 'apply', lambda *a, **k: {'lead_id': 'A'})
+    out, meta = tmp_path / 'o.jsonl', tmp_path / 'm.json'
+    out.write_text(json.dumps({'custom_id': 'A|qualify', 'response': {'status_code': 200, 'body': {}}}))
+    meta.write_text(json.dumps({'A|qualify': {'refs': {}}}))
+    extract.ingest_batch_results(db, out, meta, skip_usage=True)
+    assert calls == []
+    extract.ingest_batch_results(db, out, meta)
+    assert len(calls) == 1
+
+
+def test_reconcile_marks_stale_job(db):
+    batchrun.ensure_table(db)
+    db.execute("INSERT INTO batch_jobs(id,step,status,input_path) VALUES('batch_old','extract_qualify','validating','x')")
+    db.execute("INSERT INTO batch_jobs(id,step,status,input_path) VALUES('batch_run','extract_qualify','in_progress','y')")
+    db.commit()
+
+    class R:
+        batches = None
+
+        def __init__(self):
+            self.batches = self
+
+        def retrieve(self, bid):
+            return SimpleNamespace(id=bid, status='expired' if bid == 'batch_old' else 'in_progress')
+    res = {r['id']: r for r in batchrun.reconcile(db, R())}
+    assert res['batch_old']['stale'] and res['batch_old']['remote'] == 'expired' and not res['batch_run']['stale']
+    st = {r['id']: r['status'] for r in core.rows(db, 'SELECT id,status FROM batch_jobs')}
+    assert st == {'batch_old': 'expired', 'batch_run': 'in_progress'}
+    assert [j['id'] for j in batchrun.open_jobs(db)] == ['batch_run']

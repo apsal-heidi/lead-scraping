@@ -747,6 +747,8 @@ def scan_lead(db, lead_id: str, source: str = 'rule', confirm: bool = False) -> 
     lead = core.rows(db, 'SELECT * FROM leads WHERE id=?', (lead_id,))
     if not lead:
         return {'phones': 0, 'emails': 0, 'labels': {}}
+    if db.in_transaction:     # never wait for write_lock while holding the SQLite write lock (lock-order inversion)
+        db.commit()
     rows_ = classify_scan(db, lead[0])
     if confirm:
         _ensure_contacts(db, lead_id, rows_)

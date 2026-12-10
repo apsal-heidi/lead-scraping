@@ -43,7 +43,7 @@ import threading
 import time
 import unicodedata
 from collections import Counter, defaultdict
-from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, as_completed, wait
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
@@ -1605,6 +1605,52 @@ def _home_candidates(website: str) -> list[str]:
     return res
 
 
+DEAD_HOME_ERRORS = frozenset({'dns', 'http_404', 'http_410'})
+_PARKED_RE = re.compile(r'(this domain (is|may be) for sale|domain (is )?(zu verkaufen|steht zum verkauf)|diese domain (steht|ist) '
+                        r'(zum verkauf|zu verkaufen|noch frei|geparkt)|domain (parking|geparkt)|buy this domain|'
+                        r'domain kaufen|parked (free|domain)|diese webseite ist zu verkaufen)', re.I)
+
+
+def is_parked_page(home: 'Page') -> bool:
+    """A near-empty home page that says the domain is parked or for sale."""
+    if len(home.blocks) > 12:
+        return False
+    text = ' '.join(b['text'] for b in home.blocks) + ' ' + (home.title or '')
+    return len(text) < 1500 and bool(_PARKED_RE.search(text))
+
+
+class CrawlAborted(RuntimeError):
+    """The pre-crawl canary failed: the network (not the leads' sites) is the problem. Nothing was marked dead."""
+
+
+def canary_urls() -> list[str]:
+    """Known-good URLs fetched before a crawl batch. LS_CANARY_URLS (comma separated; empty = off)."""
+    env = os.environ.get('LS_CANARY_URLS')
+    if env is not None:
+        return [u.strip() for u in env.split(',') if u.strip()]
+    return list(CANARY_URLS)
+
+
+CANARY_URLS = ('https://www.destatis.de/robots.txt', 'https://www.bundesregierung.de/robots.txt')
+
+
+def canary_check(f: 'Fetcher', urls: list[str] | None = None) -> dict:
+    """Fetch each canary URL bypassing the cache. Raises CrawlAborted when none answers 200."""
+    urls = canary_urls() if urls is None else list(urls)
+    if not urls:
+        return {'ok': True, 'checked': 0}
+    res = {}
+    for u in urls:
+        try:
+            r = f.fetch(u, refresh=True)
+            res[u] = 'ok' if r.ok else (r.error or f'http_{r.status}')
+        except Exception as e:  # noqa: BLE001
+            res[u] = f'{type(e).__name__}'
+    if not any(v == 'ok' for v in res.values()):
+        raise CrawlAborted(f'canary check failed, network or DNS is down, crawl aborted before marking any site dead: {res}')
+    return {'ok': True, 'checked': len(urls), 'results': res}
+
+
 class _Crawl:
     def __init__(self, lead, fetcher: Fetcher, max_pages: int):
         self.lead_id = _lead_get(lead, 'id')
@@ -1706,9 +1752,18 @@ class _Crawl:
             for cand, err, st in home_errs[:1]:
                 self._fail(cand, 'home', err, st)
             blocked = {'robots', 'robots_unavailable', 'http_401', 'http_403', 'http_429'}
-            self.report['blocked'] = any(e in blocked for _, e, _ in home_errs)
-            self.report['dead_site'] = not self.report['blocked']
-            self.report['home_errors'] = [e for _, e, _ in home_errs]
+            errs = [e for _, e, _ in home_errs]
+            self.report['blocked'] = any(e in blocked for e in errs)
+            # Dead = the site is gone: DNS failure or 404/410 on every home candidate. Robots, 401/403/429,
+            # timeouts, TLS, connection errors, 5xx are 'unreachable': possibly our network or a block.
+            self.report['dead_site'] = bool(errs) and all(e in DEAD_HOME_ERRORS for e in errs)
+            self.report['unreachable'] = not self.report['dead_site']
+            self.report['home_errors'] = errs
+            return [], self._finish(t0)
+        if is_parked_page(home):
+            self.report['dead_site'] = True          # parked / for-sale domain: the firm's site is gone
+            self.report['parked'] = True
+            self.report['home_errors'] = ['parked']
             return [], self._finish(t0)
         self.pages.append(home)
         self.report['home_url'] = self.home_url
@@ -1930,12 +1985,18 @@ def fetch_urls(db: sqlite3.Connection, lead, urls: list[str], kind: str = 'searc
 
 
 def crawl_many(db: sqlite3.Connection, leads, workers: int = 8, max_pages: int = 10, refresh: bool = False,
-               fetcher: Fetcher | None = None, progress=None) -> list[dict]:
+               fetcher: Fetcher | None = None, progress=None, canary: list[str] | None = None) -> list[dict]:
     """Crawl many leads in a thread pool. Leads sharing a registrable domain run in one task, so a host
     is never fetched in parallel (the per-host lock enforces this anyway). Only this (calling) thread
     writes to SQLite, one short transaction per lead. A summary is saved to the runs table.
-    The shared headless browser (started only if a page needed it) is closed at the end."""
+    The shared headless browser (started only if a page needed it) is closed at the end.
+    Before crawling, a canary check fetches known-good URLs (canary_urls(), or `canary`; with a custom
+    `fetcher` only when `canary` is given): if none answers, CrawlAborted is raised and no lead is touched.
+    Memory: tasks are submitted in a sliding window and each future (with its pages) is dropped as soon as
+    its result is stored; only the light reports are kept."""
     f = fetcher or get_fetcher(refresh)
+    if canary is not None or fetcher is None:
+        canary_check(f, canary)
     groups: dict[str, list] = defaultdict(list)
     for ld in leads:
         groups[regdom(_lead_get(ld, 'website') or '') or f"_nosite_{_lead_get(ld, 'id')}"].append(ld)
@@ -1956,14 +2017,28 @@ def crawl_many(db: sqlite3.Connection, leads, workers: int = 8, max_pages: int =
     reports: list[dict] = []
     try:
         with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
-            futs = [ex.submit(work, g) for g in groups.values()]
-            for fut in as_completed(futs):
-                for pages, rep in fut.result():
-                    store_pages(db, rep['lead_id'], pages)
-                    store_links(db, rep['lead_id'], rep.get('unfetched_links'))
-                    reports.append(rep)
-                    if progress:
-                        progress(rep)
+            todo = iter(list(groups.values()))
+            window = max(2, workers * 2)
+            pending: set = set()
+            while True:
+                while len(pending) < window:
+                    g = next(todo, None)
+                    if g is None:
+                        break
+                    pending.add(ex.submit(work, g))
+                if not pending:
+                    break
+                done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                for fut in done:
+                    results = fut.result()
+                    for pages, rep in results:
+                        store_pages(db, rep['lead_id'], pages)
+                        store_links(db, rep['lead_id'], rep.pop('unfetched_links', None))
+                        reports.append(rep)
+                        if progress:
+                            progress(rep)
+                    results = pages = None      # drop the pages
+                done = fut = None
     finally:
         close_browser()
     summary = {'leads': len(reports), 'pages': sum(r['pages_total'] for r in reports),

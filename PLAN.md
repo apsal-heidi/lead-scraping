@@ -435,7 +435,7 @@ licence text with a note of changes. Re-check the per-source licences on each ne
 | GdW regional associations (BBU, VNW, VdW Bayern, VdW Rheinland Westfalen, vbw, VdWg, …) and wohnungsbaugenossenschaften.de | Housing companies and cooperatives; Association = that branch | Free. Markup differs per site, so build one small parser each, only where member lists are public. |
 | Municipal housing company lists per city | Large housing companies | Free. Verify every hard-coded entry against its website, unlike the Berlin list typed from memory. |
 | IVD | — | **Skip:** robots.txt disallows automated access. |
-| **Handelsregister** (handelsregister.de, added 7 Dec 2026) | Shareholder list (Gesellschafterliste), register announcements: KPIs 14 and 15 | Free, no official API. Usage rules as quoted by secondary sources (the portal's own rules page could not be reached, open question 9): **at most 60 searches or retrievals per hour**, no systematic retrieval to build full or partial copies of the register. So: only A/B leads and leads with an ownership hint, at most 50 lookups per hour, one company at a time, only the cited facts are stored, never the extracts. |
+| ~~**Handelsregister**~~ (handelsregister.de, added 7 Dec 2026; **skipped 10 Dec 2026**: automated lookups are a grey zone under the portal's usage rules, max. 60 per hour, and Hamburg/Mecklenburg-Vorpommern lookups were unavailable; KPIs 14/15 come from the Impressum, the register number (5.1 step 6e) and third-party sources instead) | Shareholder list (Gesellschafterliste), register announcements: KPIs 14 and 15 | Free, no official API. Usage rules as quoted by secondary sources (the portal's own rules page could not be reached, open question 9): **at most 60 searches or retrievals per hour**, no systematic retrieval to build full or partial copies of the register. So: only A/B leads and leads with an ownership hint, at most 50 lookups per hour, one company at a time, only the cited facts are stored, never the extracts. |
 | **VC/PE acquirer list** (`checks.ACQUIRERS`, added 7 Dec 2026) | Acquirer names, known subsidiaries and acquired firms: KPI 14 | Each entry has a source URL (mistake 17). Start: Buena (buena.com/en/succession; Krasemann, Verwaltung Runkel), Theo/hallo theo, Erste Hausverwaltung (majority owned by Odevo since 12/2024), COTINGA Group (subsidiaries Friesecke, Heye, Janus REO, Renkes, Stennmanns, PASS, Frohling). Acquirer sites are crawled monthly and the firms they name are matched to leads by exact name and city. |
 | Overture places, Germany-wide domain match | Other offices of the same firm: KPI 13 | Free; uses the Germany extract planned for the waves. |
 | Gelbe Seiten, Das Örtliche, 11880 | Listings | **Single-company lookups only** (leads without a website, 5.1 step 1). Copying large parts of a database is restricted under German database law (§87b UrhG), and Gelbe Seiten blocks its search pages in robots.txt. |
@@ -452,6 +452,9 @@ honest User-Agent.
    phone ("X Verwalterbüro Y", "X Geschäftsstelle Y") are matched to the head office by brand and
    city, and by the site the website search finds (5.1 step 1); they become branch addresses of the
    head office, not leads of their own (10 Dec 2026).
+   **Merge point 1 of 3** (10 Dec 2026, see 5.1 step 6e): this dedup runs against **all leads
+   already in the database**, not only the current batch, so a firm found again in a later city
+   becomes an office of the existing lead (cross-city rule) before any paid step.
 2. **Exclude non-targets** (they are not customers at all; this is not a quality filter). The list:
    - metering competitors (ista, Techem, Brunata, Minol, Kalo, and other Messdienst firms)
    - cleaning firms
@@ -618,6 +621,26 @@ scores, and sales decides whom to filter.
    reaches the lead, contacts or sheet until Deep confirms it. A value other than the company's
    main number or general e-mail is only useful with a person **and** designation in a relevant
    role; otherwise it stays pending.
+6e. **Merge** (10 Dec 2026; code only, `merge`). Runs at three points: (1) Stage 1 dedup (4.3),
+   (2) here, after Qualify and before Deep, so a duplicate is never deep-researched twice, and
+   (3) in the safety net before every score and export (8c). Idempotent; every merge logged.
+   - **Register number** read by code from the Impressum: type (HRB, HRA, GnR, PR, VR), number
+     **and court** (numbers are unique only per court). Only the number printed next to the
+     lead's own firm name counts as its own; other numbers on the page (parent, general partner of
+     a GmbH & Co. KG, sister firms) are stored as related entities with their names.
+     Measured 10 Dec 2026: 62% of leads with an Impressum print one (court found in 92%); of 25
+     numbers shared by two leads, ~14 were the same company, ~7 parent/subsidiary or brand, ~4 wrong
+     matches without a court.
+   - **Automatic merge** (same legal entity): same register type + number + court as each lead's
+     own number; or same confirmed website domain plus the same street address or managing
+     director. The lead with more evidence survives and takes over facts, contacts, sources and
+     offices; the other is marked `duplicate of <id>`, never deleted. A branch office (5.1 step 1)
+     becomes an office address (KPI 13).
+   - **Group link, not merged:** a lead whose Impressum names another lead's company (parent,
+     general partner, "ein Unternehmen der …") or prints another lead's own register number. Shown
+     in "Muttergesellschaft / Gruppe" (KPI 14) with the quote.
+   - **Review list** (`data/reports/duplicate-review.json`): weaker matches (same domain only, same
+     phone only, similar name in the same city, family firms).
 
 **Deep pass**
 
@@ -716,8 +739,7 @@ scores, and sales decides whom to filter.
      - Found pages are fetched and checked like any other (2.2, third-party rules).
      - **Acquirer reverse match:** monthly crawl of the acquirer sites (4.2); named firms are
        matched to leads by exact name and city.
-     - **Handelsregister** (4.2 limits): shareholder list and announcements for A/B leads and leads
-       with an ownership hint. Built last, after the usage rules are confirmed (open question 9).
+     - ~~**Handelsregister**~~: skipped (10 Dec 2026, see 4.2).
 8. **Tenant reviews (KPI 9, +5 Fit; decided 3 Dec 2026):** after the deep pass and **before
    scoring**, for every researched lead that can reach tier A/B (a segment was found).
    - One Google Places Text Search per lead ("name, street, city"), with a field mask of only
@@ -755,7 +777,8 @@ scores, and sales decides whom to filter.
 
 8c. **Safety net** (9 Dec 2026; code only, `step_guard`): runs the phone safety net (the phone gate
    on stored rows, third-party relabel, numbers shared by 3+ leads with different domains that none
-   prints on its own Impressum/Kontakt page) and the role repair (`roles.repair`). Runs after the
+   prints on its own Impressum/Kontakt page), the role repair (`roles.repair`), the no-information
+   check (5b) and the merge (6e, point 3). Runs after the
    channel scan, after Deep, and before every score and export. Only fixes stored data, no model or
    web calls; idempotent; about 1 s per 6,000 leads; every change logged in `data/reports/`.
 
@@ -875,7 +898,7 @@ OpenAI costs are reviewed after the pilot (M4).
 
 1. **Build what is approved:** brokers with the sister-firm relation, KPIs 12–15 and the acquirer
    list, forced tier C, context KPIs in the gap call, lighter search for tier C, guessed e-mail (8b),
-   better page dates (5.1 step 2 note). Handelsregister only if its rules are confirmed.
+   better page dates (5.1 step 2 note). Handelsregister skipped (10 Dec 2026).
 2. **New-city setup:** Germany-wide Overture extract (after open question 8), OSM city boundaries,
    postcodes for the gap fill, regional association parsers (VDIV NRW, VdW Rheinland Westfalen),
    municipal housing companies.
@@ -952,7 +975,7 @@ uses, a check for the call-notes point types (2.5).
 | 6 | Who hand-labels the benchmark cohort (M1), checks fact samples and checks A leads? | apsal-heidi: ~2 h per fact sample, ~2 min per A lead |
 | 7 | Who on the sales team calls the M3b pilot leads, and when? | To agree before M3 ends |
 | 8 | Overture places licence and attribution terms | **Decided 7 Dec 2026:** CDLA-Permissive-2.0, Apache 2.0 for Foursquare-sourced places, no ODbL (4.2). Credit "© Overture Maps Foundation" on any published copy. |
-| 9 | Handelsregister usage rules: the portal's rules page could not be reached (7 Dec 2026); limits known only from secondary sources | Use the stricter reading (≤ 50 lookups per hour, A/B leads and ownership hints only, no extracts stored). Build the step last; confirm the rules with the portal support first. |
+| 9 | ~~Handelsregister usage rules~~ (closed 10 Dec 2026: Handelsregister skipped, 4.2): the portal's rules page could not be reached (7 Dec 2026); limits known only from secondary sources | Use the stricter reading (≤ 50 lookups per hour, A/B leads and ownership hints only, no extracts stored). Build the step last; confirm the rules with the portal support first. |
 | 10 | VC/PE acquirer list: who keeps it current? | apsal-heidi plus sales add names; each entry needs a source URL. Reviewed per wave. |
 | 11 | Guessed e-mails (step 8b) are personal data generated by us: is the legitimate-interest note for GDPR in place? | Field kept internal (private sheet); used only in the second round of contact, never for cold e-mail. Check with whoever handles legal at Heidi before the first use. |
 | 12 | M4b research scope | **Decided 7 Dec 2026:** Stage 1 and the Qualify pass on every lead of the 4 cities; the Deep pass on a sample of **250 leads** across the 4 cities (multi-city firms first, then a random mix by city size). |
