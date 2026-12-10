@@ -337,7 +337,8 @@ def record_possible(db, a: str, b: str, rule: str, key: str = '', commit: bool =
 
 
 RULE_DE = {'domain+address': 'gleiche Domain + Adresse', 'domain+director': 'gleiche Domain + Geschäftsführer',
-           'discovery:domain': 'gleiche Domain'}
+           'discovery:domain': 'gleiche Domain', 'discovery:phone': 'gleiche Telefonnummer',
+           'discovery:name': 'gleicher Name + PLZ', 'register': 'gleiche Registernummer'}
 
 
 def possible_duplicates_for(db, lead_id: str) -> list[dict]:

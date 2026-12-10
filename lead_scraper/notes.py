@@ -251,7 +251,7 @@ def build_notes(an: dict) -> str:
                                src='Website' if b.get('url') else b.get('evidence') or 'Abgleich')))
     from .merge import RULE_DE
     for d in (an.get('possible_duplicates') or [])[:3]:      # doubtful merge: skipped, to be clarified in the call
-        points.append((0.45, _p('possible_duplicate', name=norm(d['name']), why=RULE_DE.get(d['rule'], d['rule']))))
+        points.append((0.45, _p('possible_duplicate', name=norm(d['name']), why=RULE_DE.get(d['rule'], 'ähnliche Firmendaten'))))
     f = cx.get('digital')
     if f:
         kind = 'digital_tool' if f['v'].get('kind') in ('tool', 'process') else 'digital_wording'
