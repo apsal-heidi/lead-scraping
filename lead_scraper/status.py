@@ -215,7 +215,17 @@ def build(db, run_dir: Path | str | None = None, now: datetime | None = None) ->
                  'usd_per_lead': round(tot['usd'] / n_leads, 4) if n_leads else 0.0},
         'rates': {'leads_per_hour': lph, 'usd_per_hour': uph, 'eta_s': eta, 'eta_basis': basis},
         'timeline': timeline, 'stop_rules': rules,
-        'errors': {'by_step': by_step, 'recent': recent_out[:30]}, 'cities': cities}
+        'errors': {'by_step': by_step, 'recent': recent_out[:30]}, 'cities': cities,
+        'last_backup': _last_backup(runplan.ctl_get(db, 'last_backup'))}
+
+
+def _last_backup(raw: str | None) -> dict | None:
+    """{at, ok} of the latest DB backup; nothing else (no file names)."""
+    try:
+        d = json.loads(raw) if raw else None
+    except ValueError:
+        return None
+    return {'at': str(d.get('at') or ''), 'ok': bool(d.get('ok'))} if isinstance(d, dict) else None
 
 
 def _public_text(msg: str) -> str:

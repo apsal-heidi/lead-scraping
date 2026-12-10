@@ -23,6 +23,7 @@ import argparse
 import json
 import os
 import signal
+import threading
 import sys
 import time
 import traceback
@@ -165,13 +166,10 @@ class Ctx:
         return ','.join(self.slugs)
 
 
-def _legacy_only(ctx: Ctx, what: str) -> None:
-    """discover / osm / fill / directories exist only for the cities in discovery.CITIES (+ osm.CITY_AREAS)."""
+def _is_legacy(ctx: Ctx) -> bool:
+    """The 5 hand-configured cities (discovery.CITIES) keep their original per-city steps."""
     from lead_scraper import discovery
-    if ctx.city['slug'] not in discovery.CITIES:
-        raise NotImplementedError(
-            f"{what}: no generic Germany-wide version yet; '{ctx.city['slug']}' (AGS {ctx.city['ags']}) is not in "
-            f"discovery.CITIES. Needs a per-municipality Overture extract / OSM boundary / postcode list.")
+    return ctx.city['slug'] in discovery.CITIES
 
 
 def _pipe():
@@ -184,24 +182,79 @@ def _each_slug(ctx: Ctx, fn):
     return out[ctx.slugs[0]] if len(out) == 1 else out
 
 
+FORCE_NATIONAL = False     # --directories-rerun: fetch the national member lists again
+
+
+def ensure_national(db, force: bool | None = None) -> dict | None:
+    """directories.run_national once per Germany run (before the first discover); recorded in run_control."""
+    force = FORCE_NATIONAL if force is None else force
+    if ctl_get(db, 'national_directories_done') and not force:
+        return None
+    from lead_scraper import directories
+    rep = directories.run_national(db, refresh=bool(force))
+    ctl_set(db, 'national_directories_done', core.now())
+    return rep
+
+
 def ad_discover(ctx):
-    _legacy_only(ctx, 'discover')
-    return _pipe().step_discover(ctx.db, ctx.city['slug'])
+    if _is_legacy(ctx):
+        return _pipe().step_discover(ctx.db, ctx.city['slug'])
+    from lead_scraper import directories, discovery
+    national = ensure_national(ctx.db)
+    rep = discovery.run_municipality(ctx.db, ctx.city['ags'])
+    out = {'discovery': rep, 'directories': directories.apply_to_municipality(ctx.db, ctx.city['ags'])}
+    if national is not None:
+        out['national'] = national
+    return out
 
 
 def ad_osm(ctx):
-    _legacy_only(ctx, 'osm')
-    return _pipe().step_osm(ctx.db, ctx.city['slug'])
+    if _is_legacy(ctx):
+        return _pipe().step_osm(ctx.db, ctx.city['slug'])
+    from lead_scraper import osm
+    wave = int(ctx.city.get('wave') or 0)
+    if wave in (1, 2):
+        return osm.run_area(ctx.db, ctx.city['ags'])
+    county = ctx.city.get('county_ags') or ctx.city['ags'][:5]
+    key = f'osm_county:{county}'
+    if ctl_get(ctx.db, key):
+        return {'skipped': f'county {county} already queried'}
+    rep = osm.run_area(ctx.db, county, waves=(3,))
+    ctl_set(ctx.db, key, core.now())
+    return rep
 
 
 def ad_directories(ctx):
-    _legacy_only(ctx, 'directories')
-    return _pipe().step_directories(ctx.db, ctx.city['slug'], DIRECTORIES_FULL)
+    if _is_legacy(ctx):
+        return _pipe().step_directories(ctx.db, ctx.city['slug'], DIRECTORIES_FULL)
+    return {'skipped': 'national member list applied in the discover step'}
+
+
+def fill_enabled() -> bool:
+    return os.environ.get('LS_FILL', '') == '1'
 
 
 def ad_fill(ctx):
-    _legacy_only(ctx, 'fill')
-    return _pipe().step_fill(ctx.db, ctx.city['slug'], FILL_MAX_CALLS)
+    if not fill_enabled():
+        return {'skipped': 'skipped (fill disabled)'}
+    if _is_legacy(ctx):
+        return _pipe().step_fill(ctx.db, ctx.city['slug'], FILL_MAX_CALLS)
+    from lead_scraper import discovery, search
+    db, c = ctx.db, ctx.city
+    city = discovery.city_for_ags(db, c['ags'])
+    pcs = geo.postcodes_for(c['ags'], db=db)
+    st = {}
+    cands = search.discovery_gap_fill(db, city.name, pcs, _pipe().FILL_TERMS, max_calls=FILL_MAX_CALLS, stats=st)
+    leads = [{'id': core.ident('search', x['domain']), 'name': x['name_guess'] or x['domain'], 'street': None,
+              'postcode': x['postcode'], 'city': city.name, 'state': city.state,
+              'website': discovery.normalise_website(x['url']), 'main_phone': None, 'general_email': None,
+              'lat': None, 'lon': None, 'category': None, 'source': 'search',
+              'source_ids': core.jdump([{'source': 'search', 'term': x['term'], 'postcode': x['postcode']}]),
+              'raw_json': core.jdump(x), 'wave': city.wave, 'batch': city.key} for x in cands if x['seen']]
+    leads = [l for l in leads if l['website']]
+    ins, upd = discovery.upsert_leads(db, leads) if leads else (0, 0)
+    clean = discovery.apply_cleanup(db, city.key) if leads else {}
+    return {**st, 'postcodes': len(pcs), 'new_leads': ins, 'refreshed': upd, 'clusters': clean.get('clusters')}
 
 
 def ad_classify(ctx):
@@ -297,6 +350,44 @@ def parse_custom(spec: str) -> tuple[str, list[str]]:
     return name.strip(), [x.strip() for x in rest.split(',') if x.strip()]
 
 
+REMAINDER_KEY = 'w1-r01'
+REMAINDER_FROM = 'qualify'
+
+
+def remainder_batch(db, persist: bool = True) -> dict | None:
+    """Done cities (Hamburg, ...) that still hold not-yet-researched leads run as a custom batch at the start of Wave 1,
+    from the Qualify step on (no re-discovery). Idempotent: the slug list is stored when the batch is first cut and
+    never changes; once its steps are done it is not offered again; cities that sit in another unfinished custom batch
+    (the rehearsal) are left to that batch."""
+    key = REMAINDER_KEY
+    stored = ctl_get(db, f'custom:{key}')
+    if stored:
+        slugs = [x for x in stored.split(',') if x]
+    else:
+        busy = set()
+        for r in core.rows(db, "SELECT key, value FROM run_control WHERE key LIKE 'custom:%'"):
+            k = r['key'][7:]
+            rows = batch_rows(db, k)
+            if not rows or not {x['status'] for x in rows} <= {'done', 'skipped'}:
+                busy |= set(r['value'].split(','))
+        slugs = []
+        for c in core.rows(db, "SELECT slug FROM municipalities WHERE done=1 ORDER BY ord"):
+            n = db.execute("SELECT count(*) FROM leads WHERE batch=? AND excluded IS NULL AND research_status='not_started'",
+                           (c['slug'],)).fetchone()[0]
+            if n and c['slug'] not in busy:
+                slugs.append(c['slug'])
+        if not slugs:
+            return None
+    rows = batch_rows(db, key)
+    if rows and {r['status'] for r in rows} <= {'done', 'skipped'}:
+        return None
+    b = custom_batch(db, key, slugs)
+    b.update(wave=1, batch_no=0, from_step=REMAINDER_FROM)
+    if persist and not stored:
+        ctl_set(db, f'custom:{key}', ','.join(slugs))
+    return b
+
+
 def plan_items(batch: dict, smoke: int | None = None) -> list[tuple[str, str, dict | None]]:
     """[(step, ags, city)] in run order for the open cities of a batch (ags '' for per-batch steps)."""
     cities = open_cities(batch)
@@ -331,7 +422,7 @@ def batch_status(db, batch: dict) -> str:
         return 'failed'
     if 'running' in st:
         return 'running'
-    if st & {'done', 'skipped'} or ctl_get(db, 'paused_batch') == batch['key']:
+    if st & {'done', 'skipped', 'paused'} or ctl_get(db, 'paused_batch') == batch['key']:
         return 'partial'
     return 'pending'
 
@@ -366,11 +457,68 @@ def evaluate_stop_rules(db, batch: dict, started_at: str | None, pilot: dict | N
     ]
 
 
+# ---------------------------------------------------------------- DB backups in a background thread
+class Backups:
+    """Runs backup.run_safe(tag) one at a time in one worker thread (never two at once, never blocks the run).
+    Requests queue up (a tagged wave backup is never dropped); an untagged request already waiting is not queued twice.
+    The result (`last`: {at, ok}) is read by the main thread; no db access happens in the thread."""
+
+    def __init__(self, fn, log=lambda m: None):
+        self.fn, self.log = fn, log
+        self.queue: list[str | None] = []
+        self.lock = threading.Lock()
+        self.thread: threading.Thread | None = None
+        self.last: dict | None = None
+        self.active = 0                                  # max concurrent calls seen (test hook)
+        self._running = 0
+
+    def request(self, tag: str | None = None) -> None:
+        if self.fn is None:
+            return
+        with self.lock:
+            if tag is None and None in self.queue:
+                return
+            self.queue.append(tag)
+            if self.thread is None or not self.thread.is_alive():
+                self.thread = threading.Thread(target=self._work, name='backup', daemon=False)
+                self.thread.start()
+
+    def _work(self) -> None:
+        while True:
+            with self.lock:
+                if not self.queue:
+                    self.thread = None
+                    return
+                tag = self.queue.pop(0)
+            self._running += 1
+            self.active = max(self.active, self._running)
+            try:
+                rc = self.fn(tag=tag) if tag else self.fn()
+            except BaseException as e:                   # noqa: BLE001  run_safe never raises; belt and braces
+                rc = 99
+                self.log(f'backup {tag or "daily"} raised {type(e).__name__}')
+            self._running -= 1
+            ok = rc == 0
+            if not ok:
+                self.log(f'backup {tag or "daily"} returned {rc}')
+            self.last = {'at': core.now(), 'ok': ok}
+
+    def wait(self, timeout: float | None = None) -> None:
+        t = self.thread
+        if t is not None:
+            t.join(timeout)
+
+
+def _default_backup():
+    from lead_scraper import backup
+    return lambda tag=None: backup.run_safe(tag=tag) if tag else backup.run_safe()
+
+
 # ---------------------------------------------------------------- the runner
 class Runner:
     def __init__(self, db, run_dir: Path | str | None = None, adapters: dict | None = None,
                  budget_usd: float | None = None, batch_budget_usd: float | None = None,
-                 on_step=None, smoke: int | None = None, out=print, from_step: str | None = None):
+                 on_step=None, smoke: int | None = None, out=print, from_step: str | None = None, backup_fn=None):
         self.db = db
         self.run_dir = Path(run_dir) if run_dir else RUN_DIR
         self.adapters = dict(ADAPTERS if adapters is None else adapters)
@@ -381,6 +529,8 @@ class Runner:
         self.from_step = from_step
         self.stop = False
         self.guard = None
+        self.backups = Backups(backup_fn, self.log)
+        self._day = None
         ensure(db)
         self.run_dir.mkdir(parents=True, exist_ok=True)
 
@@ -405,6 +555,21 @@ class Runner:
     def set_current(self, **kw) -> None:
         ctl_set(self.db, 'current', json.dumps(kw) if kw else '')
 
+    # ---- backups
+    def flush_backup(self) -> None:
+        """Main thread: copy the worker's last result into run_control (status.json shows it, aggregate only)."""
+        last = self.backups.last
+        if last and ctl_get(self.db, 'last_backup') != json.dumps(last):
+            ctl_set(self.db, 'last_backup', json.dumps(last))
+
+    def daily_backup(self) -> None:
+        today = core.now()[:10]
+        if self._day is None:
+            self._day = today
+        elif today != self._day:
+            self._day = today
+            self.backups.request()
+
     # ---- budget
     def budget_left(self, batch_started: str | None) -> float | None:
         left = []
@@ -416,7 +581,7 @@ class Runner:
 
     # ---- one step
     def exec_step(self, batch: dict, step: str, ags: str, city: dict | None, smoke_n: int | None) -> str:
-        """Returns 'done' | 'failed' | 'interrupted' | 'paused'."""
+        """Returns 'done' | 'failed' | 'interrupted' | 'paused' (budget) | 'offline' (connection lost, step row 'paused')."""
         db, key = self.db, batch['key']
         row = core.rows(db, 'SELECT * FROM run_state WHERE batch_key=? AND ags=? AND step=?', (key, ags, step))[0]
         batch_started = ctl_get(db, f'batch_started:{key}')
@@ -450,6 +615,8 @@ class Runner:
                 report = {**report, 'interrupted': g['stopped']}
         except KeyboardInterrupt:
             status, report = 'interrupted', {'interrupted': 'KeyboardInterrupt'}
+        except _offline_timeout() as e:                  # connection down > 30 min: pause, not a failure
+            status, report = 'paused', {'paused': f'offline: {e}'}
         except NotImplementedError as e:
             status, report = 'failed', {'error': f'NotImplementedError: {e}', 'not_implemented': True}
         except Exception as e:                           # noqa: BLE001  any step error stops the run, resume retries
@@ -470,12 +637,14 @@ class Runner:
         self.log(f"{key} {step}{' ' + city['slug'] if city else ''} {status} {secs}s "
                  f"{json.dumps(report.get('result'), ensure_ascii=False, default=str)[:300]}")
         self.set_current()
+        self.flush_backup()
+        self.daily_backup()
         if self.on_step:
             try:
                 self.on_step(self)
             except Exception as e:                       # noqa: BLE001  publishing must never stop the run
                 self.log(f'on_step hook failed: {e}')
-        return status
+        return 'offline' if status == 'paused' else status
 
     def _smoke(self, batch: dict, ctx: Ctx, n: int) -> dict:
         """First n leads per city through every batch step before the full batch (PLAN M4b prep 5)."""
@@ -513,6 +682,10 @@ class Runner:
         if until_step and until_step not in STEP_NAMES:
             raise ValueError(f'unknown step {until_step!r}; steps: {", ".join(STEP_NAMES)}')
         todo = list(custom) if custom else [b for b in geo.batches(db, wave) if not b['done']]
+        if not custom and wave in (None, 1):
+            rem = remainder_batch(db, persist=not dry_run)
+            if rem:
+                todo.insert(0, rem)
         if not todo:
             self.out('nothing to do: no open batches')
             return {'batches': 0}
@@ -534,14 +707,18 @@ class Runner:
             n += 1
             sync_batch(db, batch, self.smoke)
             self._reset_running(batch['key'])
-            if self.from_step:                           # steps before --from-step are not part of this run
-                before = STEP_NAMES[:STEP_NAMES.index(self.from_step)]
+            fs = batch.get('from_step') or self.from_step
+            if fs:                                       # steps before --from-step are not part of this run
+                before = STEP_NAMES[:STEP_NAMES.index(fs)]
                 db.execute(f"UPDATE run_state SET status='skipped', finished_at=? WHERE batch_key=? AND status='pending' "
                            f"AND step IN ({','.join('?' * len(before))})", (core.now(), batch['key'], *before))
                 db.commit()
             verdict = self._run_batch(batch, until_step)
             if verdict != 'ok':
+                self._finish_backups()
                 return {'batches': n, 'state': verdict}
+            if self._batch_complete(batch):
+                self._batch_backups(batch)
             if until_step is None or self._batch_complete(batch):
                 rules = evaluate_stop_rules(db, batch, ctl_get(db, f"batch_started:{batch['key']}"), pilot)
                 ctl_set(db, f"rules:{batch['key']}", json.dumps(rules))
@@ -550,10 +727,25 @@ class Runner:
                     self.set_state('paused', f"stop rule on {batch['key']}: " +
                                    '; '.join(f"{r['label']} = {r['value']} (limit {r['limit']})" for r in bad))
                     ctl_set(db, 'paused_batch', batch['key'])
+                    self._finish_backups()
                     return {'batches': n, 'state': 'paused', 'rules': bad}
+        self._finish_backups()
         self.set_state('done' if (custom or not any(not b['done'] for b in geo.batches(db, wave))) else 'idle',
                        f'{n} batch(es) processed')
         return {'batches': n, 'state': 'ok'}
+
+    def _batch_backups(self, batch: dict) -> None:
+        """After a finished batch: backup tagged w<wave>-b<nn>; when it completes its wave: backup tagged w<wave>."""
+        tag = batch['key'] if batch.get('custom') else f"w{batch['wave']}-b{batch['batch_no']:02d}"
+        self.backups.request(tag)
+        w = batch.get('wave')
+        if w and not batch.get('custom'):
+            if all(b['done'] or batch_status(self.db, b) == 'done' for b in geo.batches(self.db, w)):
+                self.backups.request(f'w{w}')
+
+    def _finish_backups(self) -> None:
+        self.backups.wait()
+        self.flush_backup()
 
     def _reset_running(self, key: str) -> None:
         """A step left 'running' by a crash is run again."""
@@ -582,6 +774,9 @@ class Runner:
                 return 'stopped'
             res = self.exec_step(batch, step, ags, city, self.smoke)
             if res == 'paused':
+                return 'paused'
+            if res == 'offline':
+                self.set_state('paused', f'{key}/{step}: connection lost for too long; run `resume` when it is back')
                 return 'paused'
             if res == 'failed':
                 err = json.loads(core.rows(db, 'SELECT report_json FROM run_state WHERE batch_key=? AND ags=? AND step=?',
@@ -632,18 +827,16 @@ class Runner:
             for s in STEPS:
                 if until_step and order[s.name] > order[until_step]:
                     break
-                if self.from_step and order[s.name] < order[self.from_step]:
+                if (b.get('from_step') or self.from_step) and order[s.name] < order[b.get('from_step') or self.from_step]:
                     continue
                 per = pilot['usd_per_lead_by_step'].get(s.name, 0.0)
                 usd = n_leads * per
                 btotal += usd
                 where = f"x{len(cities)} cities" if s.scope == 'city' else 'batch'
                 note = ''
-                if s.name in ('discover', 'osm', 'directories', 'fill'):
-                    from lead_scraper import discovery
-                    miss = [c['name'] for c in cities if c['slug'] not in discovery.CITIES]
-                    if miss:
-                        note = f'  [adapter missing for {len(miss)} cities: NotImplementedError]'
+                if s.name == 'fill' and not fill_enabled():
+                    usd, note = 0.0, '  [disabled: LS_FILL=1 enables]'
+                    btotal -= n_leads * per
                 self.out(f"   {s.name:<12}{where:<14}~${usd:8.2f}{note}")
                 if self.smoke and s.name == 'classify':
                     smoke_usd = self.smoke * len(cities) * pilot['usd_per_lead']
@@ -654,6 +847,11 @@ class Runner:
             total += btotal
         self.out(f'TOTAL estimate ~${total:.2f}  (usage-table averages; nothing was started)')
         return {'dry_run': True, 'estimate_usd': round(total, 2), 'plan': plan}
+
+
+def _offline_timeout():
+    from lead_scraper import crawl
+    return crawl.OfflineTimeout
 
 
 def _trim(report, limit: int = 20000):
@@ -745,7 +943,7 @@ def _lock(run_dir: Path) -> Path:
 
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog='lead_scraper.runplan')
-    p.add_argument('cmd', choices=['plan', 'status', 'run', 'resume', 'skip', 'retry', 'final-export'])
+    p.add_argument('cmd', choices=['plan', 'status', 'run', 'resume', 'skip', 'retry', 'final-export', 'check-osm'])
     p.add_argument('args', nargs='*')
     p.add_argument('--wave1-size', type=int, default=None, help='ignored (batches are cut by lead estimate)')
     p.add_argument('--wave', type=int)
@@ -762,6 +960,9 @@ def main(argv=None) -> int:
     p.add_argument('--states', help='final-export: comma list of Bundesländer')
     p.add_argument('--sample', type=int, help='final-export: only the A/B/C test mix of N leads per state')
     p.add_argument('--refresh', action='store_true', help='plan: download the Destatis file again')
+    p.add_argument('--no-backup', action='store_true', help='run: no DB backups after batches / waves / daily')
+    p.add_argument('--directories-rerun', action='store_true', help='run: fetch the national association lists again')
+    p.add_argument('--county', default=CHECK_OSM_COUNTY, help='check-osm: 5-digit county AGS (default Kreis Mettmann)')
     a = p.parse_args(argv)
     db = core.connect()
     ensure(db)
@@ -777,6 +978,9 @@ def main(argv=None) -> int:
     if a.cmd == 'status':
         print(status_text(db))
         return 0
+    if a.cmd == 'check-osm':
+        print(json.dumps(check_osm(db, a.county), ensure_ascii=False, indent=2))
+        return 0
     if a.cmd == 'final-export':
         from lead_scraper import export
         export.final_export(db, a.out, [x.strip() for x in a.states.split(',')] if a.states else None,
@@ -790,9 +994,14 @@ def main(argv=None) -> int:
         return 0
     if not db.execute('SELECT 1 FROM municipalities LIMIT 1').fetchone():
         raise SystemExit('no plan yet: run `python -m lead_scraper.runplan plan`')
+    rc = geo.recut_batches(db)          # R2: no-op unless geo.BATCH_TARGET / LEADS_PER_1000 changed; started batches stay
+    if rc.get('changed'):
+        print(f"plan re-cut: {rc['batches_before']} -> {rc['batches_after']} unstarted batches (plan v{rc['version']})")
     on_step = None if (a.no_publish or a.dry_run) else _publish_hook()
+    global FORCE_NATIONAL
+    FORCE_NATIONAL = a.directories_rerun
     runner = Runner(db, budget_usd=a.budget_usd, batch_budget_usd=a.batch_budget_usd, on_step=on_step, smoke=a.smoke,
-                    from_step=a.from_step)
+                    from_step=a.from_step, backup_fn=None if (a.no_backup or a.dry_run) else _default_backup())
     custom = None
     if a.batches_custom:
         name, slugs = parse_custom(a.batches_custom)
@@ -817,7 +1026,57 @@ def main(argv=None) -> int:
         lock.unlink(missing_ok=True)
         _final_status(runner)
     print(json.dumps(res, ensure_ascii=False, default=str))
+    if res.get('state') in ('paused', 'stopped', 'failed'):
+        print(ctl_get(db, 'message', '') + '\nRun `python -m lead_scraper.runplan resume` to continue.', file=sys.stderr)
     return 0 if res.get('state') in ('ok', None) else 1
+
+
+CHECK_OSM_COUNTY = '05158'      # Kreis Mettmann (Hilden, Langenfeld)
+
+
+def check_osm(db, county: str = CHECK_OSM_COUNTY, scratch: Path | None = None, sleep=time.sleep) -> dict:
+    """ONE real county query through osm.run_area against a scratch copy of the DB (the real DB is not written; the
+    answer is cached in a scratch directory), plus one tiny lookup of the boundary relations that osm.area_filter
+    selects for the county and for its first municipality (the 8-digit form is the one waves 1-2 use). Reports the
+    elements per municipality and whether the area filters matched."""
+    import shutil
+    import sqlite3
+    import tempfile
+    from lead_scraper import osm
+    base = scratch or Path(tempfile.mkdtemp(prefix='check-osm-'))
+    base.mkdir(parents=True, exist_ok=True)
+    try:
+        src = db.execute('PRAGMA database_list').fetchone()[2]
+        s, d = sqlite3.connect(f'file:{src}?mode=ro', uri=True), sqlite3.connect(base / 'scratch.sqlite')
+        s.backup(d)
+        s.close()
+        d.row_factory = sqlite3.Row
+        ids = [r['ags'] for r in core.rows(d, 'SELECT ags FROM municipalities WHERE county_ags=? ORDER BY ord', (county,))]
+        if not ids:
+            raise SystemExit(f'no municipalities with county {county} in the plan')
+        d.execute('UPDATE municipalities SET wave=3 WHERE county_ags=?', (county,))   # scratch only: the county query loads wave 3
+        d.commit()
+        rep = osm.run_area(d, county, cache_dir=base / 'cache', refresh=True, waves=(3,))
+        sleep(osm.RETRY_WAITS[0])                          # never faster than the Overpass pause
+        probe = {}
+        for label, key in (('county', county), ('municipality', ids[0])):
+            q = f'[out:json][timeout:60];\nrel{osm.area_filter(key)};\nout tags;'
+            els, err = [], None
+            for wait in (0, *osm.RETRY_WAITS):              # same spacing as osm.fetch
+                sleep(wait)
+                try:
+                    els, err = osm._post(q)['elements'], None
+                    break
+                except Exception as e:                       # noqa: BLE001  report, do not crash the check
+                    err = f'{type(e).__name__}: {e}'
+            probe[label] = {'ags': key, 'filter': osm.area_filter(key), 'relations': len(els), 'error': err,
+                            'names': [e.get('tags', {}).get('name') for e in els][:5]}
+        return {'county': county, 'elements': rep['fetched'], 'by_municipality': {a: r.get('fetched', 0) for a, r in rep['by_municipality'].items()},
+                'totals': {k: v for k, v in rep.items() if k != 'by_municipality'}, 'area_filter': probe,
+                'area_filter_matched': all(v['relations'] > 0 for v in probe.values())}
+    finally:
+        if scratch is None:
+            shutil.rmtree(base, ignore_errors=True)
 
 
 def _final_status(runner: Runner) -> None:

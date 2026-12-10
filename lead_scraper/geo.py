@@ -278,7 +278,7 @@ def recut_batches(db, target: int | None = None, per_1000: float | None = None, 
         seg: list[dict] = []
         segs = []
         for b in bs:
-            if b['key'] in started or any(c['done'] for c in b['cities']):
+            if b['key'] in started:          # only a batch that has really started is frozen
                 if seg:
                     segs.append(seg)
                 seg = []
@@ -287,7 +287,10 @@ def recut_batches(db, target: int | None = None, per_1000: float | None = None, 
         if seg:
             segs.append(seg)
         for seg in segs:
-            cities = [c for b in seg for c in b['cities']]
+            # done cities (researched before the run) leave their batch: they get one batch number of their own,
+            # so an unstarted batch that once held them is still re-cut (10 Dec 2026)
+            done_c = [c for b in seg for c in b['cities'] if c['done']]
+            cities = [c for b in seg for c in b['cities'] if not c['done']]
             if wave == 3:
                 groups: dict[str, list[dict]] = {}
                 for c in cities:
@@ -297,6 +300,8 @@ def recut_batches(db, target: int | None = None, per_1000: float | None = None, 
                 units = [{'munis': [c], 'state': c['state']} for c in cities]
             nos = _cut_wave(units, target, per_1000)
             new_parts = [[m['ags'] for u, n in zip(units, nos) if n == k for m in u['munis']] for k in range(1, max(nos) + 1)] if nos else []
+            if done_c:
+                new_parts = [[c['ags'] for c in done_c]] + new_parts
             old_parts = [[c['ags'] for c in b['cities']] for b in seg]
             before += len(old_parts)
             after += len(new_parts)

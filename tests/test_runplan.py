@@ -443,3 +443,218 @@ def test_final_export_command_is_wired(db, monkeypatch, tmp_path):
     monkeypatch.setattr(core, 'connect', lambda *a, **k: db)
     assert runplan.main(['final-export', '--out', str(tmp_path / 'o'), '--states', 'hamburg,bayern', '--dry-run']) == 0
     assert got['states'] == ['hamburg', 'bayern'] and got['dry_run'] is True
+
+
+# ---------------------------------------------------------------- source adapters, remainder, backup, offline
+def gen_ctx(db, wave, ags='01000001', slug='gross0', county='01001'):
+    return runplan.Ctx(db, 'k', [], {'slug': slug, 'ags': ags, 'wave': wave, 'county_ags': county, 'name': 'X'})
+
+
+def test_adapters_generic_municipality(db, monkeypatch):
+    from lead_scraper import directories, discovery, osm
+    calls = []
+    monkeypatch.setattr(directories, 'run_national', lambda db_, refresh=False, **kw: calls.append(('national', refresh)) or {'members': 1})
+    monkeypatch.setattr(directories, 'apply_to_municipality', lambda db_, ags: calls.append(('apply', ags)) or {})
+    monkeypatch.setattr(discovery, 'run_municipality', lambda db_, ags, **kw: calls.append(('disc', ags)) or {'n': 1})
+    monkeypatch.setattr(osm, 'run_area', lambda db_, key, **kw: calls.append(('osm', key, kw.get('waves'))) or {})
+    monkeypatch.setattr(runplan, 'FORCE_NATIONAL', False)
+    runplan.ad_discover(gen_ctx(db, 1))
+    runplan.ad_discover(gen_ctx(db, 1, ags='01000002', slug='gross1'))
+    assert [c for c in calls if c[0] == 'national'] == [('national', False)]            # once per Germany run
+    assert calls.index(('national', False)) < calls.index(('disc', '01000001'))
+    assert ('apply', '01000002') in calls
+    runplan.FORCE_NATIONAL = True
+    runplan.ad_discover(gen_ctx(db, 1))
+    runplan.FORCE_NATIONAL = False
+    assert [c for c in calls if c[0] == 'national'] == [('national', False), ('national', True)]
+    runplan.ad_osm(gen_ctx(db, 2))
+    assert ('osm', '01000001', None) in calls
+    runplan.ad_osm(gen_ctx(db, 3, ags='20000001', county='20000'))
+    r = runplan.ad_osm(gen_ctx(db, 3, ags='20000002', county='20000'))
+    assert [c for c in calls if c[0] == 'osm' and c[1] == '20000'] == [('osm', '20000', (3,))]   # county queried once
+    assert 'skipped' in r
+    assert 'skipped' in runplan.ad_directories(gen_ctx(db, 1))
+
+
+def test_adapters_legacy_city_keeps_pipeline_path(db, monkeypatch):
+    from lead_scraper import pipeline
+    seen = []
+    monkeypatch.setattr(pipeline, 'step_discover', lambda db_, s: seen.append(('d', s)) or {})
+    monkeypatch.setattr(pipeline, 'step_osm', lambda db_, s: seen.append(('o', s)) or {})
+    monkeypatch.setattr(pipeline, 'step_directories', lambda db_, s, full=False: seen.append(('r', s)) or {})
+    ctx = gen_ctx(db, 1, ags='02000000', slug='hamburg')
+    runplan.ad_discover(ctx), runplan.ad_osm(ctx), runplan.ad_directories(ctx)
+    assert seen == [('d', 'hamburg'), ('o', 'hamburg'), ('r', 'hamburg')]
+
+
+def test_fill_disabled_by_default(db, monkeypatch):
+    from lead_scraper import search
+    monkeypatch.delenv('LS_FILL', raising=False)
+    monkeypatch.setattr(search, 'discovery_gap_fill', lambda *a, **k: pytest.fail('search must not run'))
+    assert 'fill disabled' in runplan.ad_fill(gen_ctx(db, 1))['skipped']
+    assert runplan.fill_enabled() is False
+    monkeypatch.setenv('LS_FILL', '1')
+    assert runplan.fill_enabled() is True
+
+
+def test_dry_run_has_no_adapter_missing_note(db, tmp_path, monkeypatch):
+    monkeypatch.delenv('LS_FILL', raising=False)
+    geo.build_plan(db, munis())
+    lines = []
+    runplan.Runner(db, run_dir=tmp_path / 'run', out=lines.append).run(wave=1, batches=1, dry_run=True)
+    txt = '\n'.join(lines)
+    assert 'adapter missing' not in txt and 'disabled' in txt
+
+
+def hamburg_plan(db):
+    m = munis()
+    m[0].update(ags='02000000', name='Hamburg')
+    geo.build_plan(db, m)
+    add_leads(db, 'hamburg', 4)
+    db.execute("UPDATE leads SET research_status='deep_done' WHERE id='hamburg-000'")
+    db.commit()
+
+
+def test_remainder_batch_first_idempotent_not_recut(db, tmp_path):
+    hamburg_plan(db)
+    assert runplan.ctl_get(db, 'custom:w1-r01') is None
+    f = Fake(db)
+    r = runplan.Runner(db, run_dir=tmp_path / 'run', adapters=f.adapters(), out=lambda *a: None)
+    lines = []
+    runplan.Runner(db, run_dir=tmp_path / 'r2', out=lines.append).run(wave=1, batches=2, dry_run=True)
+    assert lines[2].startswith('w1-r01') and 'custom' in lines[2] and '~3 leads' in lines[2]
+    assert runplan.ctl_get(db, 'custom:w1-r01') is None                      # a dry run stores nothing
+    assert r.run(wave=1, batches=1)['state'] == 'ok'
+    assert {c[0] for c in f.calls} == {'w1-r01'} and {c[1] for c in f.calls}.isdisjoint({'discover', 'osm', 'classify'})
+    assert 'qualify' in {c[1] for c in f.calls}
+    assert runplan.ctl_get(db, 'custom:w1-r01') == 'hamburg'
+    db.execute("INSERT INTO leads(id,name,batch,research_status) VALUES('hamburg-new','Neu','hamburg','not_started')")
+    db.commit()                                                              # later new lead: the done batch is not cut again
+    assert runplan.remainder_batch(db) is None
+    f.calls.clear()
+    assert r.run(wave=1, batches=1)['state'] == 'ok' and all(c[0] != 'w1-r01' for c in f.calls)
+
+
+def test_remainder_started_batch_keeps_its_slugs(db):
+    hamburg_plan(db)
+    b = runplan.remainder_batch(db)
+    runplan.sync_batch(db, b)
+    db.execute("UPDATE run_state SET status='done' WHERE step='qualify'")
+    db.commit()
+    again = runplan.remainder_batch(db)
+    assert again and [c['slug'] for c in again['cities']] == ['hamburg'] and again['from_step'] == 'qualify'
+
+
+def test_remainder_none_without_unresearched_or_when_in_rehearsal(db):
+    hamburg_plan(db)
+    db.execute("UPDATE leads SET research_status='deep_done'")
+    db.commit()
+    assert runplan.remainder_batch(db) is None
+    db2_leads = "UPDATE leads SET research_status='not_started' WHERE id='hamburg-001'"
+    db.execute(db2_leads)
+    runplan.ctl_set(db, 'custom:rehearsal', 'hamburg')                       # claimed by an unfinished custom batch
+    assert runplan.remainder_batch(db) is None
+
+
+class FakeBackup:
+    def __init__(self, rc=0, delay=0.0):
+        import threading
+        self.calls, self.rc, self.delay, self.running, self.max = [], rc, delay, 0, 0
+        self.lock = threading.Lock()
+
+    def __call__(self, tag=None):
+        import time
+        with self.lock:
+            self.running += 1
+            self.max = max(self.max, self.running)
+        time.sleep(self.delay)
+        self.calls.append(tag)
+        with self.lock:
+            self.running -= 1
+        return self.rc
+
+
+def test_backup_after_batch_wave_and_status(db, tmp_path):
+    from lead_scraper import status
+    geo.build_plan(db, munis())
+    f = Fake(db)
+    fb = FakeBackup(rc=2)
+    r = runplan.Runner(db, run_dir=tmp_path / 'run', adapters=f.adapters(), out=lambda *a: None, backup_fn=fb)
+    n1 = len(geo.batches(db, 1))
+    assert r.run(wave=1)['state'] == 'ok'
+    assert fb.calls == [f'w1-b{i:02d}' for i in range(1, n1 + 1)] + ['w1']
+    assert fb.max == 1
+    assert 'returned 2' in (tmp_path / 'run' / 'run.log').read_text()
+    d = status.build(db, tmp_path / 'run')
+    assert set(d['last_backup']) == {'at', 'ok'} and d['last_backup']['ok'] is False
+
+
+def test_backup_never_two_at_once_and_daily(db, tmp_path):
+    fb = FakeBackup(delay=0.05)
+    b = runplan.Backups(fb)
+    for t in ('a', 'b', None, None, 'c'):
+        b.request(t)
+    b.wait()
+    while b.thread:
+        b.wait()
+    assert fb.max == 1 and fb.calls == ['a', 'b', None, 'c']                 # second untagged request not queued twice
+    r = runplan.Runner(db, run_dir=tmp_path / 'run', backup_fn=fb)
+    r._day = '2000-01-01'
+    r.daily_backup()
+    r.backups.wait()
+    assert fb.calls[-1] is None and r._day != '2000-01-01'
+
+
+def test_offline_timeout_pauses_step_and_resume_continues(db, tmp_path):
+    from lead_scraper import crawl
+    f, r = setup_runner(db, tmp_path)
+    f.fail['qualify'] = crawl.OfflineTimeout('offline 30 min')
+    res = r.run(wave=1, batches=1)
+    assert res['state'] == 'paused'
+    assert 'resume' in runplan.ctl_get(db, 'message') and runplan.ctl_get(db, 'state') == 'paused'
+    row = core.rows(db, "SELECT * FROM run_state WHERE batch_key='w1-b01' AND step='qualify'")[0]
+    assert row['status'] == 'paused'                                         # not failed
+    assert runplan.batch_status(db, geo.batches(db, 1)[0]) == 'partial'
+    f.fail.clear()
+    for _ in range(runplan.MAX_ATTEMPTS + 1):                                # offline pauses never count towards give-up
+        f.fail['qualify'] = crawl.OfflineTimeout('x')
+        assert r.run(wave=1, batches=1)['state'] == 'paused'
+    f.fail.clear()
+    assert r.run(wave=1, batches=1)['state'] == 'ok'
+
+
+def test_check_osm_wired(db, monkeypatch, tmp_path):
+    from lead_scraper import osm
+    geo.build_plan(db, munis())
+    src = tmp_path / 'src.sqlite'
+    import sqlite3
+    sc = sqlite3.connect(src)
+    db.backup(sc)
+    sc.close()
+    ro = core.connect(src)
+    seen = {}
+    monkeypatch.setattr(osm, 'run_area', lambda d, key, **kw: seen.update(key=key, kw=kw) or {'fetched': 5, 'by_municipality': {'1': {'fetched': 5}}})
+    monkeypatch.setattr(osm, '_post', lambda q: {'elements': [{'tags': {'name': 'Kreis'}}]})
+    out = runplan.check_osm(ro, '10001', sleep=lambda s: None)
+    assert seen['key'] == '10001' and out['area_filter_matched'] is True and out['elements'] == 5
+
+
+def test_recut_moves_done_cities_out_of_unstarted_batch():
+    """An unstarted batch that once held done cities is still re-cut; the done cities get a batch of their own."""
+    from lead_scraper import geo
+    db = core.connect(':memory:')
+    geo.ensure(db)
+    rows = [('01000001', 'Big', 'X', 4_000_000, 1, 1, 1), ('01000002', 'Done', 'X', 500_000, 1, 1, 2),
+            ('01000003', 'Mid1', 'X', 1_000_000, 1, 1, 3), ('01000004', 'Mid2', 'X', 1_000_000, 1, 1, 4)]
+    cols = [r[1] for r in db.execute('PRAGMA table_info(municipalities)')]
+    for ags, name, state, pop, wave, bno, ord_ in rows:
+        vals = {'ags': ags, 'name': name, 'state': state, 'population': pop, 'wave': wave, 'batch_no': bno, 'ord': ord_,
+                'slug': name.lower(), 'county_ags': ags[:5], 'done': 1 if name == 'Done' else 0}
+        vals = {k: v for k, v in vals.items() if k in cols}
+        db.execute(f"INSERT INTO municipalities({','.join(vals)}) VALUES({','.join('?' * len(vals))})", list(vals.values()))
+    db.commit()
+    rep = geo.recut_batches(db, target=4000, per_1000=1.6, force=True)
+    assert rep['changed']
+    bno = {r[0]: r[1] for r in db.execute('SELECT name, batch_no FROM municipalities')}
+    assert bno['Done'] not in (bno['Big'], bno['Mid1'])          # done city alone
+    assert bno['Big'] != bno['Mid1'] and bno['Mid1'] == bno['Mid2']  # Big (6.4k) alone, Mid1+Mid2 (3.2k) together

@@ -27,7 +27,7 @@ def populated(db):
     db.commit()
 
 
-TOP = {'schema', 'generated_at', 'run', 'plan', 'batches', 'totals', 'cost', 'rates', 'timeline', 'stop_rules', 'errors', 'cities'}
+TOP = {'schema', 'generated_at', 'run', 'plan', 'batches', 'totals', 'cost', 'rates', 'timeline', 'stop_rules', 'errors', 'cities', 'last_backup'}
 
 
 def test_schema_keys(db, tmp_path):
