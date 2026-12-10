@@ -347,7 +347,7 @@ def step_qualify(db, batch, limit=None, workers=8, only=None, guard=None, retry_
     """Qualify pass (PLAN 5.1 steps 1-6c) for leads not yet qualified. A lead that raises is recorded in
     lead_failures and stays not_started, so the next run picks it up; retry_failed runs only those.
     guard (core.Guard): budget / failure-rate stop for new leads (7 Dec 2026)."""
-    from lead_scraper import crawl, extract, search
+    from lead_scraper import crawl, extract, search, sitelink
     if retry_failed:
         only = core.failed_ids(db, 'qualify') if only is None else only & core.failed_ids(db, 'qualify')
     held: set[str] = set()      # failed or not started because of the guard: nothing more happens to them
@@ -363,6 +363,7 @@ def step_qualify(db, batch, limit=None, workers=8, only=None, guard=None, retry_
             db.commit()
         elif results:
             crawl.fetch_urls(db, lead, [r['url'] for r in results[:4]], kind='search')
+            sitelink.link(db, None, only_ids=[lead['id']])     # below-high result: website only if a page confirms the firm
     # step 1: find a website for leads without one (searches in parallel, results applied on this thread)
     for lead, results in _search_parallel(db, [l for l in todo if not l['website']], search.find_website,
                                           workers, guard, held):
@@ -445,6 +446,8 @@ def step_qualify(db, batch, limit=None, workers=8, only=None, guard=None, retry_
            'failed': len(core.failed_ids(db, 'qualify') & {l['id'] for l in todo})}
     if guard is not None:
         out['guard'] = guard.report()
+    from lead_scraper import noinfo
+    out['no_information'] = {k: len(v) for k, v in noinfo.apply(db, batch).items()}   # PLAN 5.1 step 5b
     cond, bs = _batch_in(batch)
     sisters = core.rows(db, f"SELECT id FROM leads WHERE {cond} AND source='broker_sister' "
                             "AND research_status='not_started'", bs)
@@ -813,7 +816,24 @@ def step_deep(db, batch, limit=None, workers=8, guard=None, retry_failed=False, 
     if todo:                                             # all leads of the run have channels now: shared-number rule
         from lead_scraper import phone_repair
         out['phone_guard'] = phone_repair.safety_net(db, batch)
+        out['site'] = step_site(db, batch)               # own-site pages stored by Deep -> website write-back
     return out
+
+
+def step_site(db, batch, dry_run=False, workers=4):
+    """Website write-back + points-to-another-lead (PLAN 5.1 step 1, 10 Dec 2026) for leads of the batch that have
+    own-site pages but no website: stores the confirmed website, merges branch offices into their head office, lists
+    possible duplicates (data/reports/duplicate-review.json), then crawls the new sites and scans their channels
+    (no model call). Dry run: plan only."""
+    from lead_scraper import sitelink
+    res = _each(lambda b: sitelink.link(db, b, dry_run=dry_run), batch)
+    parts = [res] if len(_batches(batch)) == 1 else list(res.values())
+    summary = {'link': sum(len(r['plan']['link']) for r in parts), 'branch': sum(len(r['plan']['branch']) for r in parts),
+               'duplicate': sum(len(r['plan']['duplicate']) for r in parts)}
+    if not dry_run:
+        linked = [i for r in parts for i in r['linked']]
+        summary['recrawl'] = sitelink.recrawl(db, linked, workers=workers)
+    return summary
 
 
 def estimate_cost(db, batch, step, limit=None, retry_failed=False, order=None, rerun=False):
@@ -875,7 +895,7 @@ def step_guard(db, batch, rescan=False):
     >= 3 unrelated leads (SQL only; rescan=True also re-reads the pages, ~0.2 s per lead). Roles: Impressum labels,
     qualifications, non-target departments, titles printed below the name. Changes are logged to
     data/reports/guard.log; the counts are returned."""
-    from lead_scraper import phone_repair, roles
+    from lead_scraper import noinfo, phone_repair, roles
     ph = phone_repair.safety_net(db, batch, rescan=rescan)
     lines: list[str] = []
     ro = roles.repair(db, dry_run=False, log=lines.append)
@@ -884,7 +904,8 @@ def step_guard(db, batch, rescan=False):
         out.parent.mkdir(parents=True, exist_ok=True)
         with out.open('a') as f:
             f.write(f"# {core.now()} roles.repair batch={batch}\n" + '\n'.join(lines) + '\n')
-    return {'phones': ph, 'roles': {k: (len(v) if isinstance(v, set) else v) for k, v in ro.items() if k != 'changes'}}
+    ni = noinfo.apply(db, batch)              # PLAN 5.1 step 5b: no website, phone or e-mail -> Excluded (or back in)
+    return {'no_information': {k: len(v) for k, v in ni.items()}, 'phones': ph, 'roles': {k: (len(v) if isinstance(v, set) else v) for k, v in ro.items() if k != 'changes'}}
 
 
 def step_audit(db, batch):
@@ -1015,7 +1036,7 @@ def _guard(a):
 
 def main(argv=None):
     p = argparse.ArgumentParser(prog='lead_scraper.pipeline')
-    p.add_argument('step', choices=['discover', 'osm', 'directories', 'fill', 'classify', 'sample', 'sample_m4b', 'qualify', 'deep', 'context', 'score',
+    p.add_argument('step', choices=['discover', 'osm', 'directories', 'fill', 'classify', 'sample', 'sample_m4b', 'qualify', 'deep', 'site', 'context', 'score',
                                     'reviews', 'linkedin', 'channels', 'export', 'report', 'cache'])
     p.add_argument('city', nargs='?')
     p.add_argument('--batch', default='hamburg')
@@ -1066,6 +1087,8 @@ def main(argv=None):
     elif a.step == 'deep':
         r = step_deep(db, a.batch, a.limit, a.workers, guard=_guard(a), retry_failed=a.retry_failed,
                       order=a.order, rerun=a.rerun)
+    elif a.step == 'site':
+        r = step_site(db, a.batch, a.dry_run, a.workers)
     elif a.step == 'cache':
         r = step_cache(db, a.prune, a.days, a.apply)
     elif a.step == 'context':

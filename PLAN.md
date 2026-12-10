@@ -448,7 +448,10 @@ honest User-Agent.
 
 1. **Deduplicate** on registrable domain, then normalised phone, then name + postcode. Never match
    on shared platform hosts (facebook, jimdo, immoscout, …). Group vs subsidiary duplicates
-   go to a review list instead of being merged automatically.
+   go to a review list instead of being merged automatically. Branch offices without own website or
+   phone ("X Verwalterbüro Y", "X Geschäftsstelle Y") are matched to the head office by brand and
+   city, and by the site the website search finds (5.1 step 1); they become branch addresses of the
+   head office, not leads of their own (10 Dec 2026).
 2. **Exclude non-targets** (they are not customers at all; this is not a quality filter). The list:
    - metering competitors (ista, Techem, Brunata, Minol, Kalo, and other Messdienst firms)
    - cleaning firms
@@ -483,6 +486,8 @@ itself shows it. Code checks that:
 - `not_property_manager` needs the model to point to the business word in the name (Glaserei,
   Boutique, Kanzlei, ...). Real-estate, developer, holding and generic words never count, and a
   name with a real-estate word (Immobilien, Wohnungs-, Grundstücks-, Verwaltung) is never excluded.
+  "Haus" counts as a real-estate word only on its own or as Haus-/Hausverwaltung/Hausverwalter,
+  not inside another word (Rathaus, Autohaus, Brauhaus, Kaufhaus can be excluded; 10 Dec 2026).
 - Everything else is `unclear` and is decided by the website check (5.1 step 5).
 - Developers (Bauträger, Projektentwicklung) stay in: they may manage what they built.
 
@@ -530,6 +535,17 @@ scores, and sales decides whom to filter.
    its directory pages (Gelbe Seiten, 11880, Das Örtliche), merged into one call. Found pages go
    to step 2. In Berlin this was the costliest step per useful result ($0.043/firm, 6–35%
    success), so it runs only on leads that passed exclusion.
+   - **Website write-back** (10 Dec 2026): a site found with less than high confidence (step 1) or
+     later in Deep is stored as the lead's website when a page on that domain confirms the firm
+     (Impressum, or name plus street/postcode). The lead then gets the normal own-site crawl
+     (step 2) and the phone/e-mail scan (6d). Found in the NRW run: leads with own-site pages but no
+     website, so no Impressum crawl and no Telefon Zentrale (e.g. Willi Niesen Hausverwaltungen).
+   - **Points to another lead** (10 Dec 2026): if the found site is the website of another lead,
+     the lead is not researched on its own. A **branch office** (the name carries the other lead's
+     brand or short name, e.g. "Bgfg Verwalterbüro Horn" → Baugenossenschaft freier Gewerkschafter,
+     bgfg.de) is merged into that lead as a branch address (KPI 13). Anything else goes to the
+     duplicate review list (4.3) as a **possible duplicate** with both names and the shared domain
+     (e.g. Willi Niesen Hausverwaltungen e.K. → Niesen Immobilien GmbH).
 2. **Crawl the company's own site** (plain HTTP; headless Chromium via Playwright only as fallback
    for JavaScript-only pages, same robots.txt, delay and cache rules; `LS_BROWSER=0` turns it off). Up to about 10 pages,
    split into numbered text blocks and saved:
@@ -578,6 +594,13 @@ scores, and sales decides whom to filter.
    all (another business; only when no residential segment or building manager was found), the lead moves to the
    Excluded tab with the quote as the reason. Caretaker firms get their `caretaker_check` role
    recorded (also manages buildings / coordinates meter access / neither).
+5b. **No information** (10 Dec 2026): a lead with **no website** (none in the lead record and no
+   page of its own site stored; directory, register and portal pages don't count) **and no phone or
+   e-mail anywhere** (lead record, contacts, confirmed channels) moves to the Excluded tab with
+   reason `no_information`. Sales can't call or verify it (found in the NRW run: "Halle 17",
+   "Rathaus Düsseldorf-Benrath", "Göttersiedlung Am Königsforst", tier D, Fit 0, nothing found).
+   Checked after Qualify, after Deep and before every score and export; a lead that later gets a
+   website, phone or e-mail comes back automatically.
 6. **Association:** from directory hits in Stage 1, plus "Mitglied im …" text or logo alt text on
    the crawled pages.
 6b. **Broker relation** (flag B; 7 Dec 2026; for leads flagged `broker` by name or by broker-only

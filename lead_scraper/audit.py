@@ -13,6 +13,7 @@ Checks (H = hard: the run is flagged / exit code 1 when one finds anything, S = 
         name as role text, or a non-target department (HR, communication, IT, marketing) as decision role
   3b S  the shown Ansprechpartner is no decision maker while the lead has a decision maker
   4  S  a named person stored as staff with empty role text whose stored quote / block prints a CEO / head-like title
+  6  S  Sales lead with no website and no phone / e-mail anywhere (noinfo.apply should have excluded it)
   5  S  the chosen portfolio's quote reads like a reference / threshold / Wärmenetz, or the number was flagged
         implausible (flagged ones are not scored; reported for the research queue)
 Writes data/reports/audit-<batch>-<timestamp>.md and .csv."""
@@ -37,6 +38,7 @@ TITLES = {
     '3a': 'Shown contact: Impressum label / qualification / company name / non-target department as role',
     '3b': 'Shown contact is no decision maker, a decision maker exists',
     '4': 'Named person with CEO / head-like title on the page stored as staff without role text',
+    '6': 'No website and no phone / e-mail (should be excluded as no_information)',
     '5': 'Portfolio from a reference / threshold / sub-network quote, or flagged implausible',
 }
 _CEO_LIKE = re.compile(r'gesch[aä]ftsf[üu]hr|gesch[aä]ftsleit|inhaber|vorstand|prokur|\bleiter(?:in)?\b|\bleitung\b|'
@@ -198,6 +200,13 @@ def run_audit(db, batch: str | None = None, lead_ids=None, out_dir: Path | str |
                 _issue(out, '5', l, f"Wohnungen {an.get('units')}: quote reads like a reference / threshold / sub-network", around[:160])
         if an.get('portfolio_flag'):
             _issue(out, '5', l, an['portfolio_flag'], 'flagged, not scored')
+
+    # ---- 6. no way to reach the lead (the no_information guard should have caught these)
+    from lead_scraper import noinfo
+    probe = noinfo.find(db, [l['id'] for l in leads if l['research_status'] in ('qualify_done', 'deep_done')])
+    for l in leads:
+        if l['id'] in probe:
+            _issue(out, '6', l, 'no website, phone or e-mail', '')
 
     counts = {k: len(out['issues'].get(k, [])) for k in TITLES}
     out['counts'] = counts

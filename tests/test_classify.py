@@ -72,3 +72,20 @@ def test_not_property_manager_needs_business_word(tmp_path):
                                            'Tomczak Bauträger GmbH': ('not_property_manager', 'Bauträger'),
                                            'Glaserei Iden': ('not_property_manager', 'Glaserei')}), db, cands)
     assert got == {'e': 'unclear', 'f': 'unclear', 'g': 'not_property_manager'}
+
+
+def test_haus_is_real_estate_word_only_on_its_own_or_as_hausverwaltung():
+    for w in ('Haus', 'Haus-', 'Hausverwaltung', 'Hausverwalter', 'Hausverwaltungen', 'HAUS'):
+        assert classify.NOT_EVIDENCE.search(w), w
+    for w in ('Rathaus', 'Autohaus', 'Brauhaus', 'Kaufhaus', 'Modehaus'):
+        assert not classify.NOT_EVIDENCE.search(w), w
+
+
+def test_rathaus_in_name_can_be_excluded(tmp_path):
+    db = core.connect(tmp_path / 't.sqlite')
+    db.execute("INSERT INTO leads(id,name,category,batch) VALUES('r','Rathaus Düsseldorf-Benrath','real_estate_agent','hh')")
+    db.execute("INSERT INTO leads(id,name,category,batch) VALUES('h','Haus Sonnenschein','real_estate_agent','hh')")
+    cands = classify.candidates(db, 'hh')
+    got = classify.label_chunk(FakeClient({'Rathaus Düsseldorf-Benrath': ('not_property_manager', 'Rathaus'),
+                                           'Haus Sonnenschein': ('not_property_manager', 'Haus')}), db, cands)
+    assert got == {'r': 'not_property_manager', 'h': 'unclear'}

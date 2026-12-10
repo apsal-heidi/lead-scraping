@@ -25,7 +25,9 @@ CHUNK = 50
 BROKER_WORDS = re.compile(r'makler|vermittl|verkauf|vermarktung|brokerage|\bagent|engel\s*&\s*v|von poll|re/?max|century\s?21|dahler|mcmakler|homeday', re.I)
 # The word that shows another business must be in the name and must not be a real-estate,
 # developer or generic word (those stay unclear and go to the website check).
-NOT_EVIDENCE = re.compile(r'immobil|immo\b|wohn|haus|grund|verwalt|real|estate|property|objekt|miet|'
+# "Haus" counts only on its own or as Haus-/Hausverwaltung/Hausverwalter(-en), not inside Rathaus, Autohaus, ... (10 Dec 2026).
+NOT_EVIDENCE = re.compile(r'(?<![a-zäöüß])haus(?:verwalt(?:ung|er)(?:en)?)?(?![a-zäöüß])|'
+                          r'immobil|immo\b|wohn|grund|verwalt|real|estate|property|objekt|miet|'
                           r'bauträger|bautraeger|projekt|entwicklung|development|holding|group|gruppe|invest|'
                           r'gmbh|\bug\b|\bkg\b|\bag\b|\bmbh\b|service|hamburg|gesellschaft', re.I)
 RE_NAME = re.compile(r'immobil|wohnungs|grundstück|grundstueck|verwalt|liegenschaft|real estate|property', re.I)
