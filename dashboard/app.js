@@ -98,6 +98,13 @@ function renderHeader() {
   if (c.wave) cur.push("wave " + esc(c.wave));
   var curTxt = cur.join(" · ");
   var stepTxt = c.step ? esc(c.step) + ' <span class="muted" data-tick="step"></span>' : "–";
+  var act = (run.active || []).filter(function (x) { return x && x.batch; });
+  if (act.length > 1) {   // several batches in flight (LS_INFLIGHT > 1): one line each, with its own step timer
+    curTxt = act.map(function (x) { return esc(x.batch); }).join(" · ");
+    stepTxt = act.map(function (x) {
+      return esc(x.batch) + ": " + (x.step ? esc(x.step) + ' <span class="muted" data-since="' + esc(x.step_started_at || "") + '"></span>' : "–");
+    }).join("<br>");
+  }
   var eta = g(S, ["rates", "eta_s"]);
   var items = [
     ["Batch", curTxt || "–"], ["Step", stepTxt], ["City", esc(c.city || "–")],
@@ -114,6 +121,10 @@ function tick() {
   var e = q("elapsed"); if (e) e.textContent = dur(elapsedNow());
   var s = q("step"); if (s) { var v = stepTimerNow(); s.textContent = v == null ? "" : "(" + dur(v) + ")"; }
   var a = q("ago"); if (a) a.textContent = agoTxt(agoMin());
+  document.querySelectorAll("[data-since]").forEach(function (n) {
+    var t = ts(n.getAttribute("data-since"));
+    n.textContent = t && g(S, ["run", "state"]) === "running" ? "(" + dur(Math.max(0, (Date.now() - t) / 1000)) + ")" : "";
+  });
   document.querySelectorAll("[data-live-step]").forEach(function (n) { var v = stepTimerNow(); if (v != null) n.textContent = dur(v); });
   renderBanners();
 }

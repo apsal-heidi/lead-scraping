@@ -213,6 +213,14 @@ def build(db, run_dir: Path | str | None = None, now: datetime | None = None, sc
     # ---- stop rules: latest batch that has rules, else the first open one
     rules: list[dict] = []
     cur = json.loads(runplan.ctl_get(db, 'current', '') or '{}') if runplan.ctl_get(db, 'current') else {}
+    try:                                                          # batches in flight side by side (LS_INFLIGHT>1); aggregates only
+        act_raw = json.loads(runplan.ctl_get(db, 'active', '') or '[]')
+    except ValueError:
+        act_raw = []
+    if not act_raw and cur.get('step'):
+        act_raw = [cur]
+    active = [{'batch': str(x.get('batch') or ''), 'step': str(x.get('step') or ''), 'step_started_at': x.get('step_started_at')}
+              for x in act_raw if isinstance(x, dict) and x.get('batch')]
     key = cur.get('batch') or runplan.ctl_get(db, 'paused_batch') or next((b['key'] for b in listed if bstat[b['key']] not in ('pending', 'done')), None)
     if sb:
         key = scope
@@ -250,7 +258,8 @@ def build(db, run_dir: Path | str | None = None, now: datetime | None = None, sc
                 'elapsed_s': int(elapsed),
                 'current': {'batch': cur.get('batch', ''), 'wave': cur.get('wave'), 'step': cur.get('step', ''),
                             'city': cur.get('city', ''), 'step_started_at': cur.get('step_started_at')} if cur else
-                           {'batch': '', 'wave': None, 'step': '', 'city': '', 'step_started_at': None}},
+                           {'batch': '', 'wave': None, 'step': '', 'city': '', 'step_started_at': None},
+                'active': active},
         'plan': plan, 'batches': batches, 'totals': totals,
         'cost': {'usd_total': round(tot['usd'], 4), 'budget_usd': None,
                  'by_step': {(r['step'] or 'unknown'): round(r['usd'] or 0, 4) for r in ustep},

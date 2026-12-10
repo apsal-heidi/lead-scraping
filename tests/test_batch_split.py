@@ -89,6 +89,7 @@ class Sync:
 def _stage(db, monkeypatch, tmp_path, client, n=6, max_req=2, sync_calls=None, **kw):
     monkeypatch.setattr(extract, 'BATCH_DIR', tmp_path / 'b')
     monkeypatch.setattr(batchrun, 'MAX_REQ', max_req)
+    monkeypatch.setattr(batchrun, 'KEEP_FILES', True)       # these tests inspect the files (cleanup: test_inflight.py)
     monkeypatch.setattr(extract, 'prepare', lambda *a, **k: SimpleNamespace(page_ids=[1]))
     monkeypatch.setattr(extract, 'request_body', lambda prep: {'model': 'm'})
     monkeypatch.setattr(extract, 'response_json_output', lambda body: ({}, {}))
@@ -141,6 +142,7 @@ def test_token_limit_twice_falls_back_to_sync(db, monkeypatch, tmp_path):
 
 def test_extract_batch_split_and_resume_names(db, monkeypatch, tmp_path):
     monkeypatch.setattr(extract, 'BATCH_DIR', tmp_path / 'b')
+    monkeypatch.setattr(batchrun, 'KEEP_FILES', True)
     ids = ['A', 'B', 'C']
 
     def build(db_, lead_ids, pass_, path=None):

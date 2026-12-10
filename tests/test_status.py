@@ -34,7 +34,7 @@ def test_schema_keys(db, tmp_path):
     populated(db)
     d = status.write(db, tmp_path / 'run')
     assert set(d) == TOP and d['schema'] == 1
-    assert set(d['run']) == {'id', 'state', 'message', 'started_at', 'elapsed_s', 'current'}
+    assert set(d['run']) == {'id', 'state', 'message', 'started_at', 'elapsed_s', 'current', 'active'}
     assert set(d['run']['current']) == {'batch', 'wave', 'step', 'city', 'step_started_at'}
     assert set(d['plan']) == {'waves', 'batches_total', 'batches_done', 'steps_order'}
     assert set(d['plan']['waves'][0]) == {'wave', 'label', 'batches', 'batches_done', 'cities', 'cities_done', 'population', 'population_done'}

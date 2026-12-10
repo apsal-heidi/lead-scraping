@@ -281,9 +281,11 @@ def reports_dir(db) -> Path:
     return (Path(f).parent if f else DATA) / 'reports'
 
 
-def connect(path: Path | str = DB_PATH) -> sqlite3.Connection:
+def connect(path: Path | str = DB_PATH, isolation_level: str | None = '') -> sqlite3.Connection:
+    """isolation_level: '' (default, deferred) or 'IMMEDIATE': an implicit transaction then starts with BEGIN IMMEDIATE and
+    waits on busy_timeout instead of failing on a read-to-write upgrade (batch threads of the runner, LS_INFLIGHT>1)."""
     Path(path).parent.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(path, timeout=120)
+    db = sqlite3.connect(path, timeout=120, isolation_level=isolation_level)
     db.row_factory = sqlite3.Row
     db.execute('PRAGMA journal_mode=WAL')
     db.execute('PRAGMA busy_timeout=120000')
@@ -292,6 +294,8 @@ def connect(path: Path | str = DB_PATH) -> sqlite3.Connection:
     cols = {r[1] for r in db.execute('PRAGMA table_info(usage)')}
     if 'tool_calls' not in cols:
         db.execute('ALTER TABLE usage ADD COLUMN tool_calls INTEGER DEFAULT 0')
+    if 'batch_key' not in cols:                    # runner batch that produced a usage row without a lead (LS_INFLIGHT>1)
+        db.execute('ALTER TABLE usage ADD COLUMN batch_key TEXT')
     ccols = {r[1] for r in db.execute('PRAGMA table_info(contacts)')}
     if 'linkedin' not in ccols:                    # profile URL, '' = searched, not found (PLAN 5.1 step 8b)
         db.execute('ALTER TABLE contacts ADD COLUMN linkedin TEXT')
@@ -466,6 +470,9 @@ def failed_ids(db, step: str) -> set[str]:
 write_lock = threading.RLock()
 
 
+BATCH_CTX = threading.local()    # .key = runner batch key of this thread (set by runplan.Runner), stored in usage.batch_key
+
+
 def log_usage(db, step: str, lead_id: str | None, model: str, usage, tool_calls: int = 0) -> None:
     """Record token usage from an OpenAI response.usage object and its cost (PRICES).
     tool_calls: number of web searches inside the call (billed per search)."""
@@ -476,9 +483,14 @@ def log_usage(db, step: str, lead_id: str | None, model: str, usage, tool_calls:
     cost = cost_usd(model, inp, out, tool_calls) * (BATCH_FACTOR if step.endswith('_batch') else 1)
     with _spend_lock:
         SPEND[0] += cost
+    bkey = getattr(BATCH_CTX, 'key', None) if lead_id is None else None     # rows with a lead are tied to a batch by the lead
     with write_lock:
-        db.execute('INSERT INTO usage(at,step,lead_id,model,input_tokens,output_tokens,cost_usd,tool_calls) VALUES(?,?,?,?,?,?,?,?)',
-                   (now(), step, lead_id, model, inp, out, cost, tool_calls))
+        if bkey:
+            db.execute('INSERT INTO usage(at,step,lead_id,model,input_tokens,output_tokens,cost_usd,tool_calls,batch_key) VALUES(?,?,?,?,?,?,?,?,?)',
+                       (now(), step, lead_id, model, inp, out, cost, tool_calls, bkey))
+        else:
+            db.execute('INSERT INTO usage(at,step,lead_id,model,input_tokens,output_tokens,cost_usd,tool_calls) VALUES(?,?,?,?,?,?,?,?)',
+                       (now(), step, lead_id, model, inp, out, cost, tool_calls))
         db.commit()
 
 

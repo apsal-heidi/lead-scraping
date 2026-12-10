@@ -24,6 +24,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import threading
 import time
 from pathlib import Path
 
@@ -43,6 +44,49 @@ DDL = '''CREATE TABLE IF NOT EXISTS batch_jobs (
   id TEXT PRIMARY KEY, step TEXT, round INTEGER, status TEXT, submitted_at TEXT,
   input_path TEXT, output_path TEXT, meta_path TEXT, input_hash TEXT, usage_logged INTEGER DEFAULT 0)'''
 OPEN_SQL = "status NOT IN ('ingested','cancelled','failed','expired','abandoned')"
+KEEP_FILES = os.environ.get('LS_BATCH_KEEP_FILES', '') == '1'      # keep input / output / meta files after ingest
+
+# Jobs submitted by a runner batch thread in THIS process (LS_INFLIGHT>1): job id -> batch key. drain_open of another batch
+# thread must not wait on or ingest them (their own thread does), or both would apply the same results.
+_OWNED: dict[str, str] = {}
+_OWN_LOCK = threading.Lock()
+
+
+def _owner() -> str | None:
+    return getattr(core.BATCH_CTX, 'key', None)
+
+
+def _claim(job_id: str) -> None:
+    key = _owner()
+    if key:
+        with _OWN_LOCK:
+            _OWNED[job_id] = key
+
+
+def _release(job_id: str) -> None:
+    with _OWN_LOCK:
+        _OWNED.pop(job_id, None)
+
+
+def _foreign(job_id: str) -> bool:
+    with _OWN_LOCK:
+        o = _OWNED.get(job_id)
+    return o is not None and o != _owner()
+
+
+def cleanup_job_files(db, job_id: str) -> None:
+    """After a job is ingested: delete its input, output and meta files (data/batches held 183 MB). Nothing needs them any
+    more: resume only ever reads the meta of an OPEN job (drain_open), and an ingested job is not open; leads that were
+    ingested are no longer selected, so a rerun rebuilds the files for what is still missing. LS_BATCH_KEEP_FILES=1 keeps them."""
+    if KEEP_FILES:
+        return
+    r = db.execute('SELECT input_path, output_path, meta_path FROM batch_jobs WHERE id=?', (job_id,)).fetchone()
+    for p in (r or ()):
+        if p:
+            try:
+                Path(p).unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def ensure_table(db) -> None:
@@ -94,6 +138,7 @@ def submit(db, client, input_path: Path, step: str, round_: int = 0) -> str:
                'VALUES(?,?,?,?,?,?,?,0)',
                (b.id, step, round_, getattr(b, 'status', 'validating'), core.now(), str(input_path), ihash))
     db.commit()
+    _claim(b.id)
     return b.id
 
 
@@ -204,6 +249,8 @@ def _ingest_job(db, job: str, out_base: Path, meta_path: Path, lines: list[dict]
     ing = extract.ingest_batch_results(db, out_path, meta_path, today=today, **kw) if lines else []
     db.execute("UPDATE batch_jobs SET usage_logged=1, status='ingested' WHERE id=?", (job,))
     db.commit()
+    cleanup_job_files(db, job)
+    _release(job)
     return ing
 
 
@@ -214,7 +261,8 @@ def drain_open(db, client, step: str, keep_stem: str | None = None, wait_min: fl
     with a slightly different lead set neither orphans nor double-pays them. Returns the job ids handled.
     ingest: True (qualify results), False (just close the jobs) or a callable (job, lines, meta_path) -> result
     dicts. collect: the result dicts of ingested jobs are appended (callers then send only what is still missing)."""
-    jobs = [j for j in open_jobs(db, step) if not (keep_stem and Path(j['input_path'] or '').name.startswith(keep_stem))]
+    jobs = [j for j in open_jobs(db, step) if not (keep_stem and Path(j['input_path'] or '').name.startswith(keep_stem))
+            and not _foreign(j['id'])]
     if not jobs:
         return []
     res = wait_many(db, client, [j['id'] for j in jobs], wait_min, poll_s, sleep, clock)
@@ -229,6 +277,7 @@ def drain_open(db, client, step: str, keep_stem: str | None = None, wait_min: fl
             db.execute("UPDATE batch_jobs SET status='abandoned' WHERE id=? AND status NOT IN ('failed','expired','cancelled')",
                        (j['id'],))
             db.commit()
+            _release(j['id'])
     return [j['id'] for j in jobs]
 
 
@@ -313,6 +362,9 @@ def extract_batch(db, lead_ids, pass_: str = 'qualify', client=None, guard=None,
             ing = _ingest_job(db, job, pp, parts[pp], lines, today)
             got |= {r['lead_id'] for r in ing if not r.get('error')}
             results += [r for r in ing if not r.get('error')]
+        if path not in parts and not KEEP_FILES:      # split run: the combined request / meta file is not needed any more
+            path.unlink(missing_ok=True)
+            meta_path.unlink(missing_ok=True)
         # unfinished (cancelled / expired / not returned) or failed per request: synchronous, once
         todo_sync = [l for l in sent if l not in got]
     if todo_sync:
@@ -370,6 +422,8 @@ def _apply_stage_lines(db, lines: list[dict], meta: dict, job: str, today=None) 
         done.add(cid)
     db.execute("UPDATE batch_jobs SET usage_logged=1, status='ingested' WHERE id=?", (job,))
     db.commit()
+    cleanup_job_files(db, job)
+    _release(job)
     return done
 
 

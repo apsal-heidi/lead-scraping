@@ -16,6 +16,7 @@
 Idempotent; every change is appended to data/reports/merge.log."""
 from __future__ import annotations
 
+import contextvars
 import difflib
 import json
 import re
@@ -344,12 +345,20 @@ def franchise_suspect(db, a: dict, b: dict) -> str | None:
     return None
 
 
-def plan(db, batch: str | None = None) -> dict:
+# Batches (leads.batch slugs) that another runner thread still has in flight (LS_INFLIGHT>1): pairs and links that touch a
+# lead of such a batch are skipped now and picked up by a later merge (the last batch / the runner's final pass). The runner
+# sets this per batch thread (a ContextVar starts empty in every new thread); plan()/run() also take frozen_batches=.
+FROZEN: contextvars.ContextVar = contextvars.ContextVar('merge_frozen_batches', default=frozenset())
+
+
+def plan(db, batch: str | None = None, frozen_batches=None) -> dict:
     """Decide without writing. -> {'merges': [{loser, survivor, rule, key, evidence}], 'groups': [...], 'review': [...],
     'counts': {...}}. `batch` (comma list) limits which leads may be the LOSER or the linking lead; matches are searched in
     all active leads."""
     ensure_tables(db)
     bs = {b for b in str(batch or '').split(',') if b}
+    frozen = set(FROZEN.get() if frozen_batches is None else frozen_batches)
+    skipped = [0]
     scan_all(db)
     leads = {l['id']: l for l in core.rows(db, 'SELECT rowid AS rid, * FROM leads WHERE excluded IS NULL')}
     rid = {i: l['rid'] for i, l in leads.items()}
@@ -362,8 +371,14 @@ def plan(db, batch: str | None = None) -> dict:
     pairs: dict[tuple, dict] = {}                              # frozenset ids -> {rule, key, evidence}
     blocked = blocked_pairs(db)
 
+    def touches_frozen(*ids) -> bool:
+        return bool(frozen) and any(leads[i]['batch'] in frozen for i in ids if i in leads)
+
     def add(a: str, b: str, rule: str, key: str, ev: str):
         if frozenset((a, b)) in blocked:
+            return
+        if touches_frozen(a, b):
+            skipped[0] += 1
             return
         pairs.setdefault(frozenset((a, b)), {'rule': rule, 'key': key, 'evidence': ev, 'ids': (a, b)})
 
@@ -475,6 +490,11 @@ def plan(db, batch: str | None = None) -> dict:
              if frozenset((x['lead'], x['target'])) not in blocked]
     linked = {frozenset((x['lead'], x['target'])) for x in links}
     review = review + [x for x in group_review if frozenset(x['ids']) not in linked]
+    if frozen:
+        n0 = len(links)
+        links = [x for x in links if not touches_frozen(x['lead'], x['target'])]
+        skipped[0] += n0 - len(links)
+        review = [x for x in review if not touches_frozen(*x['ids'])]
     # review pairs already handled / duplicates
     seen_pair, rv = set(), []
     for r in review:
@@ -487,7 +507,7 @@ def plan(db, batch: str | None = None) -> dict:
         merges = [m for m in merges if leads[m['loser']]['batch'] in bs]
         links = [x for x in links if leads[x['lead']]['batch'] in bs]
     return {'merges': merges, 'groups': links, 'review': rv,
-            'counts': {'registry_rows': len(reg), 'leads_with_own_number': len({r['lead_id'] for r in reg if r['role'] == 'own'}),
+            'counts': {'frozen_skipped': skipped[0], 'registry_rows': len(reg), 'leads_with_own_number': len({r['lead_id'] for r in reg if r['role'] == 'own'}),
                        'merges': len(merges), 'group_links': len(links), 'review': len(rv)}}
 
 
@@ -714,10 +734,11 @@ def add_review(db, items: list[dict], leads: dict) -> int:
     return n
 
 
-def run(db, batch: str | None = None, dry_run: bool = False, rules: set[str] | None = None, extras: bool = True) -> dict:
+def run(db, batch: str | None = None, dry_run: bool = False, rules: set[str] | None = None, extras: bool = True,
+        frozen_batches=None) -> dict:
     """Plan and (unless dry_run) apply. `rules` limits the automatic merges to those rules (e.g. {'register'}); the rest
     stay as proposals; extras=False skips group facts and review list. -> {'counts', 'merges': applied or proposed, 'groups', 'review_added', 'plan'}."""
-    p = plan(db, batch)
+    p = plan(db, batch, frozen_batches)
     merges = [m for m in p['merges'] if rules is None or m['rule'] in rules]
     out = {'counts': p['counts'], 'merges': merges, 'groups': p['groups'], 'review_added': 0, 'applied': [], 'new_groups': 0,
            'by_rule': {k: sum(1 for m in p['merges'] if m['rule'] == k) for k in {m['rule'] for m in p['merges']}}}

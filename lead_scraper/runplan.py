@@ -22,7 +22,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import queue
 import signal
+import sqlite3
 import threading
 import sys
 import time
@@ -34,6 +36,7 @@ from lead_scraper import core, geo
 
 RUN_DIR = core.DATA / 'run'
 MAX_ATTEMPTS = 3
+INFLIGHT_DEFAULT = 2                    # batches in flight at the same time (env LS_INFLIGHT; Runner(inflight=) default is 1)
 
 # ---------------------------------------------------------------- the step list (single place to change it)
 @dataclass(frozen=True)
@@ -150,6 +153,46 @@ def spent_since(db, ts: str | None) -> float:
     return float(db.execute('SELECT coalesce(sum(cost_usd),0) FROM usage WHERE at>=?', (ts,)).fetchone()[0] or 0)
 
 
+def batch_spent(db, key: str, slugs: list[str], ts: str | None) -> float:
+    """USD of ONE batch since ts (LS_INFLIGHT>1, where batches run side by side): usage rows of the batch's own leads
+    (leads.batch in slugs) plus rows without a lead that a thread of this batch logged (usage.batch_key)."""
+    if not ts:
+        return 0.0
+    q = ','.join('?' * len(slugs)) or "''"
+    a = db.execute(f'SELECT coalesce(sum(u.cost_usd),0) FROM usage u JOIN leads l ON l.id=u.lead_id '
+                   f'WHERE u.at>=? AND l.batch IN ({q})', (ts, *slugs)).fetchone()[0] or 0
+    cols = {r[1] for r in db.execute('PRAGMA table_info(usage)')}
+    b = 0
+    if 'batch_key' in cols:
+        b = db.execute('SELECT coalesce(sum(cost_usd),0) FROM usage WHERE at>=? AND lead_id IS NULL AND batch_key=?',
+                       (ts, key)).fetchone()[0] or 0
+    return float(a) + float(b)
+
+
+class BatchGuard(core.Guard):
+    """core.Guard whose budget is the GLOBAL one (the process-wide spend counter is right for it) plus an optional
+    per-batch cap checked from the database (a few seconds old at most), because with two batches in flight the
+    process-wide counter also holds the other batch's spend. `extra()` returns the batch budget still left."""
+
+    def __init__(self, budget_usd, max_fail_pct, min_leads, extra=None, every: float = 3.0):
+        super().__init__(budget_usd, max_fail_pct, min_leads)
+        self.extra, self.every, self._t = extra, every, 0.0
+
+    def can_start(self) -> bool:
+        ok = super().can_start()
+        if ok and self.extra is not None and time.monotonic() - self._t >= self.every:
+            self._t = time.monotonic()
+            try:
+                if self.extra() <= 0:
+                    with self.lock:
+                        self.reason = self.reason or 'batch budget reached'
+                        self.skipped += 1
+                    return False
+            except Exception:                            # noqa: BLE001  a failed look-up must not stop the step
+                pass
+        return ok
+
+
 # ---------------------------------------------------------------- adapters (call the pipeline steps)
 class Ctx:
     """What an adapter gets: db, batch key, the city (per-city steps) or all open cities (per-batch steps)."""
@@ -183,17 +226,19 @@ def _each_slug(ctx: Ctx, fn):
 
 
 FORCE_NATIONAL = False     # --directories-rerun: fetch the national member lists again
+_ONCE_LOCK = threading.Lock()   # once-per-run fetches (national lists, a county's OSM query) must not run twice in two batch threads
 
 
 def ensure_national(db, force: bool | None = None) -> dict | None:
     """directories.run_national once per Germany run (before the first discover); recorded in run_control."""
     force = FORCE_NATIONAL if force is None else force
-    if ctl_get(db, 'national_directories_done') and not force:
-        return None
-    from lead_scraper import directories
-    rep = directories.run_national(db, refresh=bool(force))
-    ctl_set(db, 'national_directories_done', core.now())
-    return rep
+    with _ONCE_LOCK:
+        if ctl_get(db, 'national_directories_done') and not force:
+            return None
+        from lead_scraper import directories
+        rep = directories.run_national(db, refresh=bool(force))
+        ctl_set(db, 'national_directories_done', core.now())
+        return rep
 
 
 def ad_discover(ctx):
@@ -217,11 +262,12 @@ def ad_osm(ctx):
         return osm.run_area(ctx.db, ctx.city['ags'])
     county = ctx.city.get('county_ags') or ctx.city['ags'][:5]
     key = f'osm_county:{county}'
-    if ctl_get(ctx.db, key):
-        return {'skipped': f'county {county} already queried'}
-    rep = osm.run_area(ctx.db, county, waves=(3,))
-    ctl_set(ctx.db, key, core.now())
-    return rep
+    with _ONCE_LOCK:
+        if ctl_get(ctx.db, key):
+            return {'skipped': f'county {county} already queried'}
+        rep = osm.run_area(ctx.db, county, waves=(3,))
+        ctl_set(ctx.db, key, core.now())
+        return rep
 
 
 def ad_directories(ctx):
@@ -435,8 +481,9 @@ def lead_count(db, slugs: list[str]) -> int:
 
 
 # ---------------------------------------------------------------- stop rules (automatic ones)
-def evaluate_stop_rules(db, batch: dict, started_at: str | None, pilot: dict | None = None) -> list[dict]:
-    """[{key, label, value, limit, ok}] for the rules that can be computed from the database (PLAN 7)."""
+def evaluate_stop_rules(db, batch: dict, started_at: str | None, pilot: dict | None = None, scoped: bool = False) -> list[dict]:
+    """[{key, label, value, limit, ok}] for the rules that can be computed from the database (PLAN 7).
+    scoped: the cost rule counts only this batch's own usage (batches in flight side by side)."""
     pilot = pilot or pilot_stats(db)
     slugs = [c['slug'] for c in open_cities(batch)] or [c['slug'] for c in batch['cities']]
     q = ','.join('?' * len(slugs))
@@ -444,7 +491,7 @@ def evaluate_stop_rules(db, batch: dict, started_at: str | None, pilot: dict | N
     failed = db.execute(f"SELECT count(DISTINCT f.lead_id) FROM lead_failures f JOIN leads l ON l.id=f.lead_id "
                         f"WHERE l.batch IN ({q}) AND f.step IN ('qualify','deep')", slugs).fetchone()[0]
     fail_pct = 100 * failed / n
-    cost = spent_since(db, started_at)
+    cost = batch_spent(db, batch['key'], [c['slug'] for c in batch['cities']], started_at) if scoped else spent_since(db, started_at)
     per = cost / n
     limit_cost = STOP_COST_FACTOR * pilot['usd_per_lead']
     hard = int(ctl_get(db, f"audit_hard:{batch['key']}", 0) or 0)
@@ -518,8 +565,10 @@ def _default_backup():
 class Runner:
     def __init__(self, db, run_dir: Path | str | None = None, adapters: dict | None = None,
                  budget_usd: float | None = None, batch_budget_usd: float | None = None,
-                 on_step=None, smoke: int | None = None, out=print, from_step: str | None = None, backup_fn=None):
-        self.db = db
+                 on_step=None, smoke: int | None = None, out=print, from_step: str | None = None, backup_fn=None,
+                 inflight: int | None = None):
+        self._tl = threading.local()                     # per batch thread: .db, .key (LS_INFLIGHT>1)
+        self._main_db = db
         self.run_dir = Path(run_dir) if run_dir else RUN_DIR
         self.adapters = dict(ADAPTERS if adapters is None else adapters)
         self.budget, self.batch_budget = budget_usd, batch_budget_usd
@@ -528,32 +577,93 @@ class Runner:
             raise ValueError(f'unknown step {from_step!r}; steps: {", ".join(STEP_NAMES)}')
         self.from_step = from_step
         self.stop = False
-        self.guard = None
+        self._guards: dict[int, core.Guard] = {}         # thread id -> the guard of the step that thread runs
+        self.inflight = max(1, int(os.environ.get('LS_INFLIGHT', 1) if inflight is None else inflight))
+        self._threaded = False                           # True while batches run in threads
+        self._path: str | None = None
+        self._lock = threading.RLock()                   # active, events, log, hook
+        self.active: dict[str, dict] = {}                # batch key -> {batch, wave, step, city, step_started_at}, start order
+        self._others: dict[str, list[str]] = {}          # batch key -> its city slugs (merge guard)
+        self._events: list[tuple[str, str, str]] = []    # (batch, state, message) of batch threads
+        self._hook_lock = threading.Lock()
         self.backups = Backups(backup_fn, self.log)
         self._day = None
         ensure(db)
         self.run_dir.mkdir(parents=True, exist_ok=True)
 
+    # ---- per-thread state: a batch thread has its own connection (and its own guard); everyone else uses the main one
+    @property
+    def db(self):
+        return getattr(self._tl, 'db', None) or self._main_db
+
+    @db.setter
+    def db(self, value) -> None:
+        self._main_db = value
+
+    @property
+    def guard(self):
+        return self._guards.get(threading.get_ident())
+
+    @guard.setter
+    def guard(self, value) -> None:
+        with self._lock:
+            if value is None:
+                self._guards.pop(threading.get_ident(), None)
+            else:
+                self._guards[threading.get_ident()] = value
+
+    def _key(self) -> str | None:
+        return getattr(self._tl, 'key', None) if self._threaded else None
+
     # ---- control
     def request_stop(self, why: str = 'stop requested') -> None:
         self.stop = True
-        if self.guard is not None and self.guard.reason is None:
-            self.guard.reason = why                    # in-flight leads finish, no new ones start
+        for g in list(self._guards.values()):
+            if g.reason is None:
+                g.reason = why                         # in-flight leads finish, no new ones start
 
     def stop_file(self) -> bool:
         return (self.run_dir / 'STOP').exists()
 
     def log(self, msg: str) -> None:
-        with (self.run_dir / 'run.log').open('a') as f:
+        key = self._key()
+        if key and not msg.startswith(key):
+            msg = f'[{key}] {msg}'
+        with self._lock, (self.run_dir / 'run.log').open('a') as f:
             f.write(f'{core.now()} {msg}\n')
 
     def set_state(self, state: str, message: str = '') -> None:
+        key = self._key()
+        if key:                                          # a batch thread: the run state is decided when all threads ended
+            with self._lock:
+                self._events.append((key, state, message))
+            if state != 'running':
+                ctl_set(self.db, 'message', f'{key}: {message}')
+            self.log(f'STATE {state} {message}')
+            return
         ctl_set(self.db, 'state', state)
         ctl_set(self.db, 'message', message)
         self.log(f'STATE {state} {message}')
 
     def set_current(self, **kw) -> None:
-        ctl_set(self.db, 'current', json.dumps(kw) if kw else '')
+        key = self._key()
+        if key is None:
+            ctl_set(self.db, 'current', json.dumps(kw) if kw else '')
+            ctl_set(self.db, 'active', json.dumps([kw]) if kw else '[]')
+            return
+        with self._lock:
+            e = self.active.get(key)
+            if e is None:
+                return
+            e.update(kw if kw else {'step': '', 'city': '', 'step_started_at': None})
+            self._write_active()
+
+    def _write_active(self) -> None:
+        """run_control: `active` = every batch in flight, `current` = the most recently started one (compatibility)."""
+        with self._lock:
+            lst = [dict(e) for e in self.active.values()]
+            ctl_set(self.db, 'active', json.dumps(lst))
+            ctl_set(self.db, 'current', json.dumps(lst[-1]) if lst else '')
 
     # ---- backups
     def flush_backup(self) -> None:
@@ -564,22 +674,54 @@ class Runner:
 
     def daily_backup(self) -> None:
         today = core.now()[:10]
-        if self._day is None:
+        with self._lock:
+            fire = self._day is not None and today != self._day
             self._day = today
-        elif today != self._day:
-            self._day = today
+        if fire:
             self.backups.request()
 
     # ---- budget
-    def budget_left(self, batch_started: str | None) -> float | None:
+    def budget_left(self, batch_started: str | None, batch: dict | None = None) -> float | None:
+        """Global budget: all usage since the run started. Batch budget: the batch's own usage only when batches run side
+        by side (`batch` given); otherwise everything since the batch started, as before."""
         left = []
         if self.budget is not None:
             left.append(self.budget - spent_since(self.db, ctl_get(self.db, 'run_started_at')))
         if self.batch_budget is not None:
-            left.append(self.batch_budget - spent_since(self.db, batch_started))
+            left.append(self.batch_budget - self._batch_spent(batch_started, batch))
         return min(left) if left else None
 
-    # ---- one step
+    def _batch_spent(self, batch_started, batch, db=None) -> float:
+        db = db or self.db
+        if batch is not None and self._threaded:
+            return batch_spent(db, batch['key'], [c['slug'] for c in batch['cities']], batch_started)
+        return spent_since(db, batch_started)
+
+    def _make_guard(self, left, batch: dict, batch_started):
+        """Guard of a Qualify / Deep step. Single batch: as before. Batches side by side: the global budget on the
+        process-wide counter, the batch budget from the database (only this batch's usage)."""
+        if not self._threaded:
+            return core.Guard(left, STOP_FAIL_PCT, 10)
+        g_left = None if self.budget is None else self.budget - spent_since(self.db, ctl_get(self.db, 'run_started_at'))
+        extra = None
+        if self.batch_budget is not None:
+            path, key = self._db_path(), batch['key']
+            slugs = [c['slug'] for c in batch['cities']]
+
+            def extra():
+                c = sqlite3.connect(path, timeout=30)
+                try:
+                    return self.batch_budget - batch_spent(c, key, slugs, batch_started)
+                finally:
+                    c.close()
+        return BatchGuard(g_left, STOP_FAIL_PCT, 10, extra)
+
+    def _db_path(self) -> str:
+        """File of the main connection, looked up once on the main thread (a connection is unusable from another thread)."""
+        if self._path is None:
+            self._path = next((r[2] for r in self._main_db.execute('PRAGMA database_list') if r[1] == 'main'), '')
+        return self._path
+
     def exec_step(self, batch: dict, step: str, ags: str, city: dict | None, smoke_n: int | None) -> str:
         """Returns 'done' | 'failed' | 'interrupted' | 'paused' (budget) | 'offline' (connection lost, step row 'paused')."""
         db, key = self.db, batch['key']
@@ -588,7 +730,7 @@ class Runner:
         if not batch_started:
             batch_started = core.now()
             ctl_set(db, f'batch_started:{key}', batch_started)
-        left = self.budget_left(batch_started)
+        left = self.budget_left(batch_started, batch if self._threaded else None)
         if left is not None and left <= 0 and step in GUARDED + (SMOKE,):
             self.set_state('paused', f'budget reached before {key}/{step}')
             return 'paused'
@@ -598,14 +740,18 @@ class Runner:
         db.commit()
         self.set_current(batch=key, wave=batch['wave'], step=step, city=(city or {}).get('name') or '',
                          step_started_at=started)
-        ctx = Ctx(db, key, open_cities(batch), city)
+        ctx = Ctx(db, key, open_cities(batch), city)                 # db: this thread's own connection
+        if self._threaded:
+            from lead_scraper import merge
+            with self._lock:                             # leads of the other batches in flight are left alone by merges
+                merge.FROZEN.set(frozenset(s for k, sl in self._others.items() if k != key for s in sl))
         status, report = 'done', {}
         try:
             if step == SMOKE:
                 report = self._smoke(batch, ctx, smoke_n or 10)
             else:
                 if step in GUARDED and (left is not None or True):
-                    ctx.guard = self.guard = core.Guard(left, STOP_FAIL_PCT, 10)
+                    ctx.guard = self.guard = self._make_guard(left, batch, batch_started)
                     if self.stop:
                         self.guard.reason = 'stop requested'
                 report = self.adapters[step](ctx) or {}
@@ -641,7 +787,8 @@ class Runner:
         self.daily_backup()
         if self.on_step:
             try:
-                self.on_step(self)
+                with self._hook_lock:                    # one publisher at a time (status.json, git push)
+                    self.on_step(self)
             except Exception as e:                       # noqa: BLE001  publishing must never stop the run
                 self.log(f'on_step hook failed: {e}')
         return 'offline' if status == 'paused' else status
@@ -700,39 +847,147 @@ class Runner:
             stop.unlink()                                # a STOP file left over from an earlier run is not a new request
         self.set_state('running', f'wave={wave or "all"} batches={batches or "all"}')
         pilot = pilot_stats(db)
+        todo = todo[:batches] if batches else todo
+        self._threaded = False
+        if self.inflight > 1 and not self.smoke and len(todo) > 1:     # smoke sets the pipeline's global sample: serial
+            return self._run_threaded(todo, wave, custom, until_step, pilot)
         n = 0
         for batch in todo:
-            if batches and n >= batches:
-                break
             n += 1
-            sync_batch(db, batch, self.smoke)
-            self._reset_running(batch['key'])
-            fs = batch.get('from_step') or self.from_step
-            if fs:                                       # steps before --from-step are not part of this run
-                before = STEP_NAMES[:STEP_NAMES.index(fs)]
-                db.execute(f"UPDATE run_state SET status='skipped', finished_at=? WHERE batch_key=? AND status='pending' "
-                           f"AND step IN ({','.join('?' * len(before))})", (core.now(), batch['key'], *before))
-                db.commit()
-            verdict = self._run_batch(batch, until_step)
-            if verdict != 'ok':
+            res = self._do_batch(batch, until_step, pilot)
+            if res:
                 self._finish_backups()
-                return {'batches': n, 'state': verdict}
-            if self._batch_complete(batch):
-                self._batch_backups(batch)
-            if until_step is None or self._batch_complete(batch):
-                rules = evaluate_stop_rules(db, batch, ctl_get(db, f"batch_started:{batch['key']}"), pilot)
-                ctl_set(db, f"rules:{batch['key']}", json.dumps(rules))
-                bad = [r for r in rules if not r['ok']]
-                if bad:
-                    self.set_state('paused', f"stop rule on {batch['key']}: " +
-                                   '; '.join(f"{r['label']} = {r['value']} (limit {r['limit']})" for r in bad))
-                    ctl_set(db, 'paused_batch', batch['key'])
-                    self._finish_backups()
-                    return {'batches': n, 'state': 'paused', 'rules': bad}
+                return {'batches': n, **res}
         self._finish_backups()
         self.set_state('done' if (custom or not any(not b['done'] for b in geo.batches(db, wave))) else 'idle',
                        f'{n} batch(es) processed')
         return {'batches': n, 'state': 'ok'}
+
+    def _do_batch(self, batch: dict, until_step: str | None, pilot: dict) -> dict | None:
+        """One batch from its first open step to the end (own connection when called in a batch thread). None = ok and
+        the next batch may start; else {'state': ...} (and 'rules') that stops the run."""
+        db = self.db
+        sync_batch(db, batch, self.smoke)
+        self._reset_running(batch['key'])
+        fs = batch.get('from_step') or self.from_step
+        if fs:                                       # steps before --from-step are not part of this run
+            before = STEP_NAMES[:STEP_NAMES.index(fs)]
+            db.execute(f"UPDATE run_state SET status='skipped', finished_at=? WHERE batch_key=? AND status='pending' "
+                       f"AND step IN ({','.join('?' * len(before))})", (core.now(), batch['key'], *before))
+            db.commit()
+        verdict = self._run_batch(batch, until_step)
+        if verdict != 'ok':
+            return {'state': verdict}
+        if self._batch_complete(batch):
+            self._batch_backups(batch)
+        if until_step is None or self._batch_complete(batch):
+            rules = evaluate_stop_rules(db, batch, ctl_get(db, f"batch_started:{batch['key']}"), pilot, scoped=self._threaded)
+            ctl_set(db, f"rules:{batch['key']}", json.dumps(rules))
+            bad = [r for r in rules if not r['ok']]
+            if bad:
+                self.set_state('paused', f"stop rule on {batch['key']}: " +
+                               '; '.join(f"{r['label']} = {r['value']} (limit {r['limit']})" for r in bad))
+                ctl_set(db, 'paused_batch', batch['key'])
+                return {'state': 'paused', 'rules': bad}
+        return None
+
+    # ---- LS_INFLIGHT > 1: batches side by side, each in its own thread with its own connection
+    def _batch_thread(self, batch: dict, until_step, pilot, done: queue.Queue, results: dict) -> None:
+        key = batch['key']
+        self._tl.key = key
+        core.BATCH_CTX.key = key                         # usage rows without a lead get this batch key
+        db = None
+        try:
+            db = core.connect(self._db_path(), isolation_level='IMMEDIATE')
+            self._tl.db = db
+            results[key] = self._do_batch(batch, until_step, pilot)
+        except BaseException as e:                       # noqa: BLE001  one batch failing must not kill the other
+            self.set_state('failed', f'{key}: {type(e).__name__}: {e}'[:300])
+            self.log(f'batch thread crashed: {traceback.format_exc()[-1500:]}')
+            results[key] = {'state': 'failed'}
+        finally:
+            with self._lock:
+                self.active.pop(key, None)
+                self._others.pop(key, None)
+                try:
+                    self._write_active()
+                except Exception:                        # noqa: BLE001
+                    pass
+            self._tl.db = None
+            if db is not None:
+                db.close()
+            done.put(key)
+
+    def _run_threaded(self, todo: list[dict], wave, custom, until_step, pilot) -> dict:
+        db = self._main_db
+        self._path = None
+        self._db_path()                                  # on the main thread
+        self._threaded = True
+        self._events.clear()
+        done: queue.Queue = queue.Queue()
+        results: dict[str, dict | None] = {}
+        threads: dict[str, threading.Thread] = {}
+        queue_ = list(todo)
+        n = 0
+        halted = False
+        try:
+            while True:
+                if not halted and (self.stop or self.stop_file()):
+                    halted = True
+                    if not self.stop:
+                        self.request_stop('STOP file')
+                if not halted and any(v for v in results.values()):
+                    halted = True                        # a stop rule / pause / failure: no new batch starts, the others finish
+                while not halted and queue_ and len(threads) < self.inflight:
+                    b = queue_.pop(0)
+                    n += 1
+                    with self._lock:
+                        self.active[b['key']] = {'batch': b['key'], 'wave': b['wave'], 'step': '', 'city': '', 'step_started_at': None}
+                        self._others[b['key']] = [c['slug'] for c in b['cities']]
+                        self._write_active()
+                    t = threading.Thread(target=self._batch_thread, args=(b, until_step, pilot, done, results),
+                                         name=f"batch-{b['key']}", daemon=True)
+                    threads[b['key']] = t
+                    t.start()
+                if not threads:
+                    break
+                try:
+                    k = done.get(timeout=2.0)
+                except queue.Empty:
+                    self.flush_backup()
+                    self.daily_backup()
+                    continue
+                threads.pop(k).join()
+        except KeyboardInterrupt:
+            self.request_stop('KeyboardInterrupt')
+            raise
+        finally:
+            self._finish_backups()
+        bad = {k: v for k, v in results.items() if v}
+        if bad:
+            rank = {'failed': 0, 'paused': 1, 'stopped': 2}
+            state = min((v['state'] for v in bad.values()), key=lambda x: rank.get(x, 3))
+            msg = next((m for (_, st, m) in reversed(self._events) if st == state), '')
+            self._threaded = False
+            self.set_state(state, msg)
+            rules = next((v['rules'] for v in bad.values() if v.get('rules')), None)
+            return {'batches': n, 'state': state, **({'rules': rules} if rules else {})}
+        self._threaded = False
+        self._final_merge(n)
+        self.set_state('done' if (custom or not any(not b['done'] for b in geo.batches(db, wave))) else 'idle',
+                       f'{n} batch(es) processed')
+        return {'batches': n, 'state': 'ok'}
+
+    def _final_merge(self, n: int) -> None:
+        """Merges that skipped leads of a batch still in flight are picked up now: one merge over all leads, nothing frozen."""
+        if n < 2:
+            return
+        try:
+            from lead_scraper import merge
+            mg = merge.run(self.db, frozen_batches=())
+            self.log(f"final cross-batch merge: merged {len(mg['applied'])}, group links {mg['new_groups']}, review +{mg['review_added']}")
+        except Exception as e:                           # noqa: BLE001  never fails the run; `guard` steps can be rerun
+            self.log(f'final cross-batch merge failed: {type(e).__name__}: {e}')
 
     def _batch_backups(self, batch: dict) -> None:
         """After a finished batch: backup tagged w<wave>-b<nn>; when it completes its wave: backup tagged w<wave>."""
@@ -1001,7 +1256,8 @@ def main(argv=None) -> int:
     global FORCE_NATIONAL
     FORCE_NATIONAL = a.directories_rerun
     runner = Runner(db, budget_usd=a.budget_usd, batch_budget_usd=a.batch_budget_usd, on_step=on_step, smoke=a.smoke,
-                    from_step=a.from_step, backup_fn=None if (a.no_backup or a.dry_run) else _default_backup())
+                    from_step=a.from_step, backup_fn=None if (a.no_backup or a.dry_run) else _default_backup(),
+                    inflight=int(os.environ.get('LS_INFLIGHT', INFLIGHT_DEFAULT)))
     custom = None
     if a.batches_custom:
         name, slugs = parse_custom(a.batches_custom)
