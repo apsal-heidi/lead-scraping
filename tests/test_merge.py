@@ -178,7 +178,7 @@ def test_upsert_keeps_researched_lead(tmp_path):
 def _franchise(tmp_path, dom_a='', dom_b=''):
     db = core.connect(tmp_path / 't.sqlite')
     _lead(db, 'a', 'FALC Immobilien Köln', batch='koeln', city='Köln', website=dom_a, street='Ring 1')
-    _lead(db, 'b', 'FALC Immobilien Hamburg-Eimsbüttel', batch='hamburg', city='Hamburg', plz='20259', website=dom_b, street='Weg 2')
+    _lead(db, 'b', 'FALC Immobilien Hamburg-Eimsbüttel', batch='hamburg', city='Hamburg', plz='20259', website=dom_b, street='Ringweg 2')
     for i, n in (('a', 'FALC Immobilien Köln'), ('b', 'FALC Immobilien Hamburg-Eimsbüttel')):
         _imp(db, i, f'{n} GmbH Registergericht: Amtsgericht Siegburg HRA 5518')
     return db
@@ -311,3 +311,48 @@ def test_group_link_register_number_cases(tmp_path):
     _imp(db, 'h', 'Hamburger Vermögensverwaltungsgesellschaft mbH · Amtsgericht Hamburg · HRB 89179')
     g = merge.plan(db)['groups']
     assert ('v', 'h') in [(x['lead'], x['target']) for x in g] and 'register number' in g[0]['via']
+
+
+def _notes(db, lead_id):
+    from lead_scraper import score
+    score.score_lead(db, lead_id)
+    return db.execute('SELECT call_notes FROM scores WHERE lead_id=?', (lead_id,)).fetchone()[0] or ''
+
+
+def test_doubtful_pair_not_merged_and_noted_in_both_call_notes(tmp_path):
+    db = core.connect(tmp_path / 't.sqlite')
+    _lead(db, 'a', 'Nordlicht Wohnungsbaugenossenschaft eG', website='https://nordlicht.example')
+    _lead(db, 'b', 'Nordlicht Betreuungs GmbH', website='https://www.nordlicht.example/')        # same domain + address, other legal entity
+    r = merge.run(db, 'hh')
+    assert r['applied'] == [] and len(r['doubtful']) == 1 and r['doubtful_new'] == 1
+    assert db.execute('SELECT count(*) FROM leads WHERE excluded IS NOT NULL').fetchone()[0] == 0
+    assert db.execute('SELECT count(*) FROM possible_duplicates').fetchone()[0] == 2
+    na, nb = _notes(db, 'a'), _notes(db, 'b')
+    assert 'Mögliche Dublette / gleiche Firma wie „Nordlicht Betreuungs GmbH“ (gleiche Domain + Adresse) – im Gespräch klären' in na
+    assert 'gleiche Firma wie „Nordlicht Wohnungsbaugenossenschaft eG“' in nb
+    assert merge.run(db, 'hh')['doubtful_new'] == 0                                              # idempotent
+
+
+def test_doubtful_different_register_numbers_and_holding(tmp_path):
+    db = core.connect(tmp_path / 't.sqlite')
+    _lead(db, 'a', 'Sigma Verwaltung GmbH', website='https://sigma.example')
+    _lead(db, 'b', 'Sigma Verwaltung GmbH', website='https://sigma.example')
+    _imp(db, 'a', 'Sigma Verwaltung GmbH Amtsgericht Köln HRB 11')
+    _imp(db, 'b', 'Sigma Verwaltung GmbH Amtsgericht Köln HRB 22')
+    _lead(db, 'c', 'Tau Holding GmbH', website='https://tau.example', street='Ringstr. 1')
+    _lead(db, 'd', 'Tau Immobilien GmbH', website='https://tau.example', street='Ringstr. 1')
+    p = merge.plan(db)
+    assert p['merges'] == []
+    assert {x['ids'] for x in p['doubtful']} == {('a', 'b'), ('c', 'd')}
+    assert {x['why'] for x in p['doubtful']} == {'verschiedene Registernummern', 'Holding / Gruppe und Einzelfirma'}
+
+
+def test_same_firm_other_spelling_still_merges(tmp_path):
+    db = core.connect(tmp_path / 't.sqlite')
+    _lead(db, 'a', 'Gamma Immobilien und Hausverwaltung GmbH', website='https://gamma.example')
+    _lead(db, 'b', 'GAMMA Immobilien & Hausverwaltung', website='https://gamma.example')
+    _lead(db, 'c', 'Delta-Haus Verwaltung GmbH', website='https://delta.example', street='Ringweg 2')
+    _lead(db, 'd', 'Delta Haus', website='https://delta.example', street='Ringweg 2')
+    r = merge.run(db, 'hh')
+    assert len(r['applied']) == 2 and r['doubtful'] == []
+    assert db.execute("SELECT count(*) FROM leads WHERE excluded LIKE 'duplicate of %'").fetchone()[0] == 2

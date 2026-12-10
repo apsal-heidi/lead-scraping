@@ -296,3 +296,21 @@ def test_rerun_fills_empty_fields_and_empty_batch(tmp_path):
     d.upsert_leads(db, [base()])
     r = core.rows(db, 'SELECT * FROM leads')[0]
     assert (r['website'], r['main_phone'], r['general_email'], r['batch'], r['street']) == ('https://alt.de', '+4930123456', 'i@alt.de', 'alt', 'Weg 1')
+
+
+def test_apply_candidates_never_excludes_existing_leads(db):
+    def lead(i, status, name):
+        return {'id': i, 'name': name, 'street': None, 'postcode': '10002', 'city': 'Beta (Saale)', 'state': 'T', 'website': None,
+                'main_phone': '+4930123456', 'general_email': None, 'lat': None, 'lon': None, 'category': 'property_management',
+                'source': 'overture', 'source_ids': '[]', 'raw_json': '{}', 'wave': 'w3', 'batch': 'beta-saale', 'research_status': status}
+    d.upsert_leads(db, [lead(f'E{n}', 'deep_done' if n == 1 else 'qualify_done', f'Firma Nummer{n} Verwaltung') for n in range(1, 5)])
+    db.execute("UPDATE leads SET research_status=CASE id WHEN 'E1' THEN 'deep_done' ELSE 'qualify_done' END")
+    db.commit()
+    c = directories.cand('vdiv_x', 'VDIV Test', 'http://list', 'Ganz Anderer Name', phone='030 123456', postcode='10002', city='Beta')
+    c['ags'] = B
+    rep = directories.apply_candidates(db, [c])
+    assert rep['added'] == 1
+    old = core.rows(db, "SELECT id, excluded FROM leads WHERE source='overture'")
+    assert all(r['excluded'] is None for r in old), old                       # existing (researched) leads untouched
+    new = core.rows(db, "SELECT excluded FROM leads WHERE source='directory'")[0]
+    assert new['excluded'] == 'duplicate of E1'                                 # the new row may still become a duplicate

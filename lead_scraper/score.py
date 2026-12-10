@@ -344,6 +344,8 @@ def analyse(db, lead_id: str, today: date | None = None) -> dict:
     an['hq'] = hq_fact(lead, rows(db, "SELECT id, url, kind, page_date, blocks_json FROM pages WHERE lead_id = ? "
                                   "AND (kind = 'impressum' OR url LIKE '%impressum%')", (lead_id,)))
     an['context'] = context_summary(an)
+    from .merge import possible_duplicates_for      # lazy: merge imports discovery
+    an['possible_duplicates'] = possible_duplicates_for(db, lead_id)
     return an
 
 

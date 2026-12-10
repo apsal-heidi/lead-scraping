@@ -928,8 +928,8 @@ def apply_candidates(db: sqlite3.Connection, cands: list[dict], only_ags: str | 
             tot['added'] += ins
             others = db.execute("SELECT 1 FROM leads WHERE batch=? AND source!='directory' LIMIT 1", (batch,)).fetchone()
             if others:
-                apply_cleanup(db, batch)
                 ids = [r['id'] for r in new_rows]
+                apply_cleanup(db, batch, only_ids=ids)      # only the new rows may become duplicates; existing leads stay
                 tot['merged_as_duplicate'] += db.execute(
                     f"SELECT count(*) FROM leads WHERE id IN ({','.join('?' * len(ids))}) AND excluded LIKE 'duplicate of %'",
                     ids).fetchone()[0]

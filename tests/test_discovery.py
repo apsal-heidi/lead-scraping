@@ -514,3 +514,15 @@ def test_crawl_fetch_impressum_stores_only_impressum(tmp_path, monkeypatch):
         [mk('https://a.de/', 'home'), mk('https://a.de/impressum', 'impressum')], {'lead_id': 'L'}))
     assert crawl.fetch_impressum(db, {'id': 'L', 'website': 'https://a.de'}) == 'https://a.de/impressum'
     assert [r['kind'] for r in core.rows(db, 'SELECT kind FROM pages')] == ['impressum']
+
+
+def test_dedup_shared_email_domain_does_not_join_different_own_websites():
+    def row(i, site, email):
+        return {'id': i, 'name': f'Firma {i}', 'website': site, 'general_email': email, 'main_phone': None, 'postcode': None,
+                'category': 'property_management', 'source': 'overture', 'research_status': 'not_started'}
+    rows = [row('a', 'https://alpha-verwaltung.example', 'info@shared-admin.example'), row('b', 'https://shared-admin.example', None),
+            row('c', None, 'info@shared-admin.example')]
+    res = d.dedup(rows)
+    assert res.cluster['a'] != res.cluster['b']                     # different own websites: doubtful, not joined
+    assert res.cluster['c'] == res.cluster['b'] or res.cluster['c'] == res.cluster['a']      # no own website: joins as before
+    assert [(x['match'], sorted(x['ids'])) for x in res.blocked] == [('domain', ['a', 'b'])]

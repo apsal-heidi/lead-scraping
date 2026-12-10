@@ -55,6 +55,7 @@ PHRASES = {
     'broker_arm': 'Makler mit eigener Verwaltung ({src})',
     'broker_only': 'Makler, keine eigene Verwaltung gefunden',
     'sister_of_broker': 'Schwesterfirma des Maklers {name} ({src})',
+    'possible_duplicate': 'Mögliche Dublette / gleiche Firma wie „{name}“ ({why}) – im Gespräch klären',
     'historical': 'Historisch ({src}), bitte prüfen: {text}',
     'stale_static': 'Seite über 5 Jahre nicht geändert ({src}), bitte prüfen: {kpis}',
 }
@@ -248,6 +249,9 @@ def build_notes(an: dict) -> str:
         b = link['broker_of']
         points.append((4.6, _p('sister_of_broker', name=b['name'],
                                src='Website' if b.get('url') else b.get('evidence') or 'Abgleich')))
+    from .merge import RULE_DE
+    for d in (an.get('possible_duplicates') or [])[:3]:      # doubtful merge: skipped, to be clarified in the call
+        points.append((0.45, _p('possible_duplicate', name=norm(d['name']), why=RULE_DE.get(d['rule'], d['rule']))))
     f = cx.get('digital')
     if f:
         kind = 'digital_tool' if f['v'].get('kind') in ('tool', 'process') else 'digital_wording'

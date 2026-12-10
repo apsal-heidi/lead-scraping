@@ -687,13 +687,17 @@ def dedup(rows: list[dict], own_reason: dict[str, str | None] | None = None) -> 
     """Cluster rows by registrable domain -> phone key -> name key + postcode (PLAN 4.3.1).
 
     Phone and name matches are not applied when both sides already carry different non-platform
-    domains (likely group vs subsidiary); those pairs are returned in `blocked`.
+    domains (likely group vs subsidiary); those pairs are returned in `blocked`. A shared domain key
+    (website or e-mail domain) does not join two leads that have different non-empty OWN websites
+    (different registrable domains): doubtful, returned in `blocked` with match 'domain' (the caller
+    records them as possible duplicates and never merges or excludes them).
     """
     own_reason = own_reason or {}
     by_id = {r['id']: r for r in rows}
     ids = sorted(by_id)
     parent = {i: i for i in ids}
     doms = {i: domain_keys(by_id[i].get('website'), by_id[i].get('general_email')) for i in ids}
+    owns = {i: domain_keys(by_id[i].get('website'), None) for i in ids}          # own website domains only
 
     def find(i):
         while parent[i] != i:
@@ -707,6 +711,7 @@ def dedup(rows: list[dict], own_reason: dict[str, str | None] | None = None) -> 
             ra, rb = sorted((ra, rb))
             parent[rb] = ra
             doms[ra] |= doms[rb]
+            owns[ra] |= owns[rb]
 
     res = DedupResult(cluster={})
 
@@ -716,7 +721,9 @@ def dedup(rows: list[dict], own_reason: dict[str, str | None] | None = None) -> 
                 a, b = find(members[0]), find(other)
                 if a == b:
                     continue
-                if guard and doms[a] and doms[b] and not (doms[a] & doms[b]):
+                # doubtful (10 Dec 2026): a shared key (e.g. an e-mail domain) never joins leads whose own websites differ
+                if (guard and doms[a] and doms[b] and not (doms[a] & doms[b])) or \
+                        (why == 'domain' and owns[a] and owns[b] and not (owns[a] & owns[b])):
                     res.blocked.append({'match': why, 'ids': [members[0], other],
                                         'names': [by_id[members[0]]['name'], by_id[other]['name']],
                                         'domains': [sorted(doms[a]), sorted(doms[b])]})
@@ -911,7 +918,7 @@ def _reassert_rehomed(db, mine: list[dict]) -> set[str]:
     return kept
 
 
-def apply_cross_city(db, batch: str, fetch_impressum: bool = False, fetcher=None) -> list[dict]:
+def apply_cross_city(db, batch: str, fetch_impressum: bool = False, fetcher=None, only_ids=None) -> list[dict]:
     """Same firm in an earlier batch (domain or main phone) = office, not a new lead (M4b cross-city rule).
 
     The candidate gets excluded = 'office of <main lead id>' and cluster_id = main lead id; the main
@@ -922,13 +929,15 @@ def apply_cross_city(db, batch: str, fetch_impressum: bool = False, fetcher=None
     rank = _batch_rank(db)
     if batch not in rank:
         return []
-    # undo this batch's previous office decisions (its leads are recomputed below)
-    db.execute(f"DELETE FROM facts WHERE pass=? AND json_extract(value_json, '$.office_lead_id') IN "
-               f"(SELECT id FROM leads WHERE batch=?)", (OFFICE_PASS, batch))
+    # undo this batch's previous office decisions (its leads are recomputed below); with only_ids (directory import)
+    # nothing existing is undone or recomputed, only the listed new rows are looked at
+    if only_ids is None:
+        db.execute(f"DELETE FROM facts WHERE pass=? AND json_extract(value_json, '$.office_lead_id') IN "
+                   f"(SELECT id FROM leads WHERE batch=?)", (OFFICE_PASS, batch))
     mine = core.rows(db, 'SELECT * FROM leads WHERE batch = ?', (batch,))
-    kept = _reassert_rehomed(db, mine)
+    kept = _reassert_rehomed(db, mine) if only_ids is None else set()
     for r in mine:
-        if r['id'] in kept:
+        if r['id'] in kept or only_ids is not None:
             continue
         if (r.get('excluded') or '').startswith(OFFICE_PREFIX) and not r.get('exclusion_evidence'):
             db.execute('UPDATE leads SET excluded=NULL, cluster_id=id WHERE id=?', (r['id'],))
@@ -944,6 +953,8 @@ def apply_cross_city(db, batch: str, fetch_impressum: bool = False, fetcher=None
     out, ts, tried, phone_only = [], core.now(), set(), []
     for r in mine:
         if r['id'] in kept or r['excluded'] is not None or (r.get('research_status') or 'not_started') != 'not_started':
+            continue
+        if only_ids is not None and r['id'] not in only_ids:
             continue
         if r.get('cluster_id') not in (None, r['id']):
             continue                                   # same-batch duplicate: its representative decides
@@ -993,8 +1004,12 @@ def apply_cross_city(db, batch: str, fetch_impressum: bool = False, fetcher=None
     return out
 
 
-def apply_cleanup(db, batch: str, fetch_impressum: bool = False, fetcher=None) -> dict:
+def apply_cleanup(db, batch: str, fetch_impressum: bool = False, fetcher=None, only_ids=None) -> dict:
     """Run exclusion + dedup over every lead in the batch and write cluster_id / excluded / caretaker_check.
+
+    only_ids: when given (directory import), only these (new) rows are written: they may become duplicates of
+    existing leads or of each other, existing leads are never touched, researched ones least of all. A new row
+    never displaces an existing active lead as representative of a cluster.
 
     Only exclusion values this module owns (reason codes above, 'duplicate of ...', NULL) are
     overwritten; reasons set by later stages (website check, other modules) are left alone.
@@ -1005,9 +1020,19 @@ def apply_cleanup(db, batch: str, fetch_impressum: bool = False, fetcher=None) -
         own[r['id']], care[r['id']] = classify(r['name'], r.get('category'), _operating_status(r))
     res = dedup(rows, own)
     updates = []
+    only = None if only_ids is None else set(only_ids)
+    members: dict[str, list[dict]] = {}
+    for r in rows:
+        members.setdefault(res.cluster[r['id']], []).append(r)
     for r in rows:
         i = r['id']
+        if only is not None and i not in only:
+            continue
         rep = res.cluster[i]
+        if only is not None and rep in only:
+            old = sorted((m for m in members[rep] if m['id'] not in only and m.get('excluded') is None),
+                         key=lambda m: ((m.get('research_status') or 'not_started') == 'not_started', m['id']))
+            rep = old[0]['id'] if old else rep
         new_excl = own[i] if rep == i else f'duplicate of {rep}'
         cur = r.get('excluded')
         owned = cur is None or cur in OWNED_REASONS or cur.startswith(('duplicate of ', OFFICE_PREFIX))
@@ -1026,9 +1051,13 @@ def apply_cleanup(db, batch: str, fetch_impressum: bool = False, fetcher=None) -
     db.executemany('UPDATE leads SET cluster_id=?, excluded=?, caretaker_check=?, broker=?, updated_at=? WHERE id=?',
                    updates)
     db.commit()
-    offices = apply_cross_city(db, batch, fetch_impressum=fetch_impressum, fetcher=fetcher)
     from lead_scraper import merge
-    merge.match_existing(db, batch)          # merge point 1 (PLAN 6e): same-city twins of leads in other batches
+    for b in res.blocked:                    # doubtful: same domain key, different own websites -> call-note line, no merge
+        if b['match'] == 'domain' and (only is None or set(b['ids']) & only):
+            merge.record_possible(db, b['ids'][0], b['ids'][1], 'discovery:domain', ' | '.join(sum(b['domains'], [])), commit=False)
+    db.commit()
+    offices = apply_cross_city(db, batch, fetch_impressum=fetch_impressum, fetcher=fetcher, only_ids=only)
+    merge.match_existing(db, batch, only_ids=only)          # merge point 1 (PLAN 6e): same-city twins of leads in other batches
     fetched = [o for o in offices if 'fetch_impressum' in o]
     offices = [o for o in offices if 'fetch_impressum' not in o]
     rehomed = [{'lead_id': o['rehomed'], 'from_city': o['from_city'], 'to_city': o['to_city'],

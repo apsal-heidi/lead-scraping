@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import contextvars
 import difflib
+import html
 import json
 import re
 from collections import defaultdict
@@ -65,6 +66,8 @@ BLOCK_TABLE = '''CREATE TABLE IF NOT EXISTS merge_block (lead_a TEXT NOT NULL, l
   PRIMARY KEY (lead_a, lead_b))'''
 MOVES_TABLE = '''CREATE TABLE IF NOT EXISTS merge_moves (loser TEXT NOT NULL, survivor TEXT NOT NULL, kind TEXT NOT NULL,
   row_id TEXT NOT NULL, created_at TEXT)'''
+POSSIBLE_TABLE = '''CREATE TABLE IF NOT EXISTS possible_duplicates (lead_id TEXT NOT NULL, other_id TEXT NOT NULL, rule TEXT, key TEXT,
+  created_at TEXT, PRIMARY KEY (lead_id, other_id))'''
 DIRECTION_WORDS = {'nord', 'sued', 'ost', 'west', 'nordost', 'nordwest', 'suedost', 'suedwest', 'mitte', 'zentrum', 'altstadt',
                    'nordrhein', 'innenstadt', 'city', 'stadt', 'land', 'umland', 'region', 'rheinland'}
 PLACE_STOP = {'am', 'an', 'der', 'im', 'in', 'bei', 'b', 'i', 'd', 'ob', 'unter', 'auf', 'die', 'den', 'dem', 'vor', 'zu'}
@@ -73,6 +76,7 @@ PLACE_STOP = {'am', 'an', 'der', 'im', 'in', 'bei', 'b', 'i', 'd', 'ob', 'unter'
 def ensure_tables(db) -> None:
     db.execute(BLOCK_TABLE)
     db.execute(MOVES_TABLE)
+    db.execute(POSSIBLE_TABLE)
     db.execute(SCAN_TABLE)
     db.execute(REG_TABLE)
     db.execute('CREATE INDEX IF NOT EXISTS registry_lead ON registry(lead_id)')
@@ -253,6 +257,98 @@ def scan_all(db, leads: list[dict] | None = None) -> dict:
     db.commit()
     return {'registry_rows': db.execute('SELECT COUNT(*) FROM registry').fetchone()[0]}
 
+# ------------------------------------------------------------------ doubtful pairs (10 Dec 2026)
+# "When doubtful, skip the merge and note it in the call notes." A pair that matches on domain + address / director is
+# DOUBTFUL (no merge, no exclusion; recorded in `possible_duplicates` and shown in both leads' call notes) when
+#   1. both legal names carry a legal form and the forms differ (GmbH vs eG vs AG vs GmbH & Co. KG ...), or
+#   1b. one name is a holding / group (Holding, Gruppe, Group, Konzern) and the other is not, or the leads sit in different
+#      cities and the names differ only by place words (franchise / branch, franchise_suspect), or
+#   2. both leads have an own register number (HRB/HRA/GnR/VR/PR) and the sets share none, or
+#   3. the names differ substantively. Names are compared after dropping legal forms, a "c/o ..." tail, case, punctuation,
+#      '&' / 'und'. Same firm = identical token sets, or both have distinctive tokens (distinctive_tokens: no legal form,
+#      generic real-estate word such as Hausverwaltung, common surname, place word) and one set contains the other.
+#      No distinctive token on one side (e.g. 'Wohnungsbaugesellschaft mbH') or no overlap = different firm.
+# Same firm with another spelling (case, '&' vs 'und', with / without legal form, hyphenation) is not doubtful.
+# The register rule (same number + court) is never doubtful. Discovery.dedup has its own, website-based guard.
+LEGAL_RX_I = re.compile(LEGAL_RX.pattern, re.I)
+_FORM_RXS = (('kg', re.compile(r'\bk\.?\s?g\b|\bkgaa\b|\bohg\b|\bgbr\b|\bco\.?\s*$|&\s*co\b')),
+             ('eg', re.compile(r'\be\.?\s?g\b|eingetragene genossenschaft')),
+             ('ag', re.compile(r'\bag\b|\bse\b|aktiengesellschaft')),
+             ('gmbh', re.compile(r'gmbh|\bmbh\b|gesellschaft mit beschr')),
+             ('ug', re.compile(r'\bug\b')),
+             ('ek', re.compile(r'\be\.?\s?k\b')))
+
+
+def legal_form(name: str | None) -> str | None:
+    f = fold(html.unescape(name or ''))
+    f = re.split(r'\bc/o\b', f, maxsplit=1)[0]
+    for k, rx in _FORM_RXS:
+        if rx.search(f):
+            return k
+    return None
+
+
+def name_tokens(name: str | None) -> list[str]:
+    s = re.split(r'\bc/o\b', html.unescape(name or ''), maxsplit=1, flags=re.I)[0]
+    return [w for w in _words(LEGAL_RX_I.sub(' ', s)) if w not in ('und', 'u', 'co')]
+
+
+def own_registers(db) -> dict[str, set[tuple]]:
+    out: dict[str, set[tuple]] = defaultdict(set)
+    for r in core.rows(db, "SELECT lead_id, reg_type, reg_no, court FROM registry WHERE role='own'"):
+        out[r['lead_id']].add((_norm_type(r['reg_type']), str(r['reg_no']).replace(' ', '')))
+    return out
+
+
+def doubtful_pair(db, a: dict, b: dict, regs: dict | None = None, pw_base: set[str] | None = None) -> str | None:
+    """-> German reason when merging a and b is doubtful (see the block comment above), else None."""
+    fa, fb = legal_form(a.get('name')), legal_form(b.get('name'))
+    if fa and fb and fa != fb:
+        return f'verschiedene Rechtsformen ({fa}/{fb})'
+    if bool(GROUPISH.search(a.get('name') or '')) != bool(GROUPISH.search(b.get('name') or '')):
+        return 'Holding / Gruppe und Einzelfirma'
+    if franchise_suspect(db, a, b):
+        return 'Filiale oder Franchise (andere Stadt)'
+    if regs is not None:
+        ra, rb = regs.get(a['id']), regs.get(b['id'])
+        if ra and rb and not (ra & rb):
+            return 'verschiedene Registernummern'
+    ta, tb = name_tokens(a.get('name')), name_tokens(b.get('name'))
+    if ta and set(ta) == set(tb):
+        return None
+    pw = set(pw_base) if pw_base is not None else place_words(db)
+    for l in (a, b):
+        pw.update(_words(l.get('city')))
+    da = distinctive_tokens(pw, LEGAL_RX_I.sub(' ', a.get('name') or ''))
+    dbm = distinctive_tokens(pw, LEGAL_RX_I.sub(' ', b.get('name') or ''))
+    if da and dbm and (da <= dbm or dbm <= da):
+        return None
+    return 'Firmennamen unterscheiden sich'
+
+
+def record_possible(db, a: str, b: str, rule: str, key: str = '', commit: bool = True) -> None:
+    """Remember a doubtful pair (both directions, so each lead's call notes can name the other)."""
+    ensure_tables(db)
+    ts = core.now()
+    for x, y in ((a, b), (b, a)):
+        db.execute('INSERT OR REPLACE INTO possible_duplicates(lead_id, other_id, rule, key, created_at) VALUES(?,?,?,?,?)', (x, y, rule, key, ts))
+    if commit:
+        db.commit()
+
+
+RULE_DE = {'domain+address': 'gleiche Domain + Adresse', 'domain+director': 'gleiche Domain + Geschäftsführer',
+           'discovery:domain': 'gleiche Domain'}
+
+
+def possible_duplicates_for(db, lead_id: str) -> list[dict]:
+    """Active other leads recorded as possible duplicates of `lead_id`: [{id, name, rule, key}] (read only; [] without table)."""
+    try:
+        return core.rows(db, 'SELECT p.other_id AS id, l.name AS name, p.rule AS rule, p.key AS key FROM possible_duplicates p '
+                             'JOIN leads l ON l.id = p.other_id WHERE p.lead_id = ? AND l.excluded IS NULL ORDER BY p.other_id', (lead_id,))
+    except Exception:  # noqa: BLE001 - table absent
+        return []
+
+
 
 # ------------------------------------------------------------------ matching
 def _street_key(l: dict) -> str:
@@ -370,13 +466,20 @@ def plan(db, batch: str | None = None, frozen_batches=None) -> dict:
             (own if court_key(r['court']) else own_nocourt)[reg_key(r)[:3] if court_key(r['court']) else reg_key(r)[:2]].append(r)
     pairs: dict[tuple, dict] = {}                              # frozenset ids -> {rule, key, evidence}
     blocked = blocked_pairs(db)
+    regs, pw_base = own_registers(db), place_words(db)
+    doubtful: dict[frozenset, dict] = {}                       # skipped pairs -> {ids, rule, key, why}
 
     def touches_frozen(*ids) -> bool:
         return bool(frozen) and any(leads[i]['batch'] in frozen for i in ids if i in leads)
 
-    def add(a: str, b: str, rule: str, key: str, ev: str):
+    def add(a: str, b: str, rule: str, key: str, ev: str, check: bool = False):
         if frozenset((a, b)) in blocked:
             return
+        if check:
+            why = doubtful_pair(db, leads[a], leads[b], regs, pw_base)
+            if why:
+                doubtful.setdefault(frozenset((a, b)), {'ids': tuple(sorted((a, b))), 'rule': rule, 'key': key, 'why': why})
+                return
         if touches_frozen(a, b):
             skipped[0] += 1
             return
@@ -416,9 +519,9 @@ def plan(db, batch: str | None = None, frozen_batches=None) -> dict:
                 la, lb = leads[a], leads[b]
                 sa, sb = _street_key(la), _street_key(lb)
                 if sa and sa == sb and (la.get('postcode') == lb.get('postcode') or core.norm(la.get('city')).casefold() == core.norm(lb.get('city')).casefold()):
-                    add(a, b, 'domain+address', f'{d} | {la.get("street")}, {la.get("postcode")} {la.get("city")}', f'website {d}')
+                    add(a, b, 'domain+address', f'{d} | {la.get("street")}, {la.get("postcode")} {la.get("city")}', f'website {d}', check=True)
                 elif ceo.get(a, set()) & ceo.get(b, set()):
-                    add(a, b, 'domain+director', f'{d} | {sorted(ceo[a] & ceo[b])[0]}', f'website {d}')
+                    add(a, b, 'domain+director', f'{d} | {sorted(ceo[a] & ceo[b])[0]}', f'website {d}', check=True)
                 else:
                     review.append({'ids': [a, b], 'reason': f'possible duplicate: shared website domain {d}', 'stem': d})
     # review: register number with a missing court
@@ -481,6 +584,10 @@ def plan(db, batch: str | None = None, frozen_batches=None) -> dict:
             if frozenset((m, surv)) in blocked:
                 continue
             p = pairs.get(frozenset((m, surv))) or next(v for k, v in pairs.items() if m in k)
+            why = doubtful_pair(db, leads[m], leads[surv], regs, pw_base) if p['rule'] != 'register' else None
+            if why:                                   # chain member that is not the survivor's firm: skip, note it
+                doubtful.setdefault(frozenset((m, surv)), {'ids': tuple(sorted((m, surv))), 'rule': p['rule'], 'key': p['key'], 'why': why})
+                continue
             merges.append({'loser': m, 'survivor': surv, 'rule': p['rule'], 'key': p['key'], 'evidence': p['evidence']})
     merged_ids = {m['loser'] for m in merges} | {m['survivor'] for m in merges}
     in_group = {frozenset((m['loser'], m['survivor'])) for m in merges}
@@ -506,9 +613,10 @@ def plan(db, batch: str | None = None, frozen_batches=None) -> dict:
     if bs:
         merges = [m for m in merges if leads[m['loser']]['batch'] in bs]
         links = [x for x in links if leads[x['lead']]['batch'] in bs]
-    return {'merges': merges, 'groups': links, 'review': rv,
+    dbt = [x for x in doubtful.values() if not touches_frozen(*x['ids'])]
+    return {'merges': merges, 'groups': links, 'review': rv, 'doubtful': dbt,
             'counts': {'frozen_skipped': skipped[0], 'registry_rows': len(reg), 'leads_with_own_number': len({r['lead_id'] for r in reg if r['role'] == 'own'}),
-                       'merges': len(merges), 'group_links': len(links), 'review': len(rv)}}
+                       'merges': len(merges), 'group_links': len(links), 'review': len(rv), 'doubtful': len(dbt)}}
 
 
 GENERIC_WORDS = {
@@ -741,6 +849,7 @@ def run(db, batch: str | None = None, dry_run: bool = False, rules: set[str] | N
     p = plan(db, batch, frozen_batches)
     merges = [m for m in p['merges'] if rules is None or m['rule'] in rules]
     out = {'counts': p['counts'], 'merges': merges, 'groups': p['groups'], 'review_added': 0, 'applied': [], 'new_groups': 0,
+           'doubtful': p['doubtful'],
            'by_rule': {k: sum(1 for m in p['merges'] if m['rule'] == k) for k in {m['rule'] for m in p['merges']}}}
     if dry_run:
         out['review'] = p['review']
@@ -762,11 +871,45 @@ def run(db, batch: str | None = None, dry_run: bool = False, rules: set[str] | N
             out['new_groups'] += 1
             lines.append(f'group {g["lead"]} ({leads[g["lead"]]["name"]}) -> {g["target"]} ({leads[g["target"]]["name"]}) {g["via"]}')
     db.commit()
+    new_doubt = record_doubtful(db, p['doubtful'], leads)
+    if new_doubt:
+        lines += [f'possible duplicate (not merged) {x["ids"][0]} {x["ids"][1]} rule={x["rule"]} why={x["why"]}' for x in new_doubt]
+    out['doubtful_new'] = len(new_doubt)
     out['review_added'] = add_review(db, p['review'], leads) if extras else 0
     if out['review_added']:
         lines.append(f'review list: +{out["review_added"]} entries')
     _log(db, lines)
     return out
+
+
+def record_doubtful(db, items: list[dict], leads: dict | None = None) -> list[dict]:
+    """Store doubtful pairs and re-score both leads so the call notes show them. -> the pairs that were new."""
+    ensure_tables(db)
+    new = []
+    for x in items:
+        a, b = x['ids']
+        if db.execute('SELECT 1 FROM possible_duplicates WHERE lead_id=? AND other_id=?', (a, b)).fetchone():
+            continue
+        record_possible(db, a, b, x['rule'], x['key'], commit=False)
+        new.append(x)
+    db.commit()
+    rescore(db, {i for x in new for i in x['ids']})
+    return new
+
+
+def rescore(db, ids) -> int:
+    """score.score_lead for every given lead that already has a scores row (call notes are rebuilt there)."""
+    from lead_scraper import score
+    n = 0
+    for i in sorted(ids):
+        if db.execute('SELECT 1 FROM scores WHERE lead_id=?', (i,)).fetchone():
+            try:
+                score.score_lead(db, i, commit=False)
+                n += 1
+            except Exception:  # noqa: BLE001 - the next score step recomputes it
+                pass
+    db.commit()
+    return n
 
 
 def block(db, a: str, b: str, reason: str = '', log: bool = True) -> None:
@@ -820,13 +963,15 @@ def duplicate_ids(db) -> set[str]:
 
 
 # ------------------------------------------------------------------ merge point 1: Stage 1 dedup against all leads
-def match_existing(db, batch: str) -> list[dict]:
+def match_existing(db, batch: str, only_ids=None) -> list[dict]:
     """Stage 1 dedup against ALL leads already in the database (PLAN 4.3 step 1, merge point 1): an unresearched,
     non-excluded lead of `batch` that clusters (domain, phone, name + postcode) with an active lead of ANOTHER batch in
     the same city becomes excluded='duplicate of <existing id>' (other cities are the cross-city office rule,
-    discovery.apply_cross_city). The existing lead is never changed."""
+    discovery.apply_cross_city). The existing lead is never changed. only_ids limits the candidates."""
     from lead_scraper import discovery
     mine = core.rows(db, "SELECT * FROM leads WHERE batch=? AND excluded IS NULL AND research_status='not_started'", (batch,))
+    if only_ids is not None:
+        mine = [r for r in mine if r['id'] in only_ids]
     if not mine:
         return []
     mine_ids = {r['id'] for r in mine}
