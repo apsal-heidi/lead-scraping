@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -53,25 +54,55 @@ def _safe_word(s: str | None, n: int = 40) -> str:
 
 
 # ---------------------------------------------------------------- build
-def build(db, run_dir: Path | str | None = None, now: datetime | None = None) -> dict:
+def custom_batches(db) -> list[dict]:
+    """Custom batches stored in run_control ('custom:<name>' = comma-joined slugs), e.g. 'rehearsal' and 'w1-r01'.
+    Entries whose slugs no longer resolve are skipped."""
+    out = []
+    for r in core.rows(db, "SELECT key, value FROM run_control WHERE key LIKE 'custom:%' ORDER BY key"):
+        name = r['key'][7:]
+        try:
+            b = runplan.custom_batch(db, name, [x for x in (r['value'] or '').split(',') if x])
+        except ValueError:
+            continue
+        if name == runplan.REMAINDER_KEY:
+            b['wave'] = 1
+        out.append(b)
+    return out
+
+
+def _in(slugs: list[str]) -> str:
+    return ','.join('?' * len(slugs))
+
+
+def build(db, run_dir: Path | str | None = None, now: datetime | None = None, scope: str | None = None) -> dict:
+    """scope = name of a custom batch (e.g. 'rehearsal'): every section then covers only that batch."""
     runplan.ensure(db)
+    scope = scope or os.environ.get('LS_STATUS_SCOPE') or None
     now = now or datetime.now(timezone.utc)
     q = lambda sql, a=(): core.rows(db, sql, a)      # noqa: E731
     state = runplan.ctl_get(db, 'state', 'idle') or 'idle'
     started = runplan.ctl_get(db, 'run_started_at') or None
-    allb = geo.batches(db)
-    bstat = {b['key']: runplan.batch_status(db, b) for b in allb}
+    customs = custom_batches(db)
+    sb = next((b for b in customs if b['key'] == scope), None) if scope else None
+    scope_slugs = [c['slug'] for c in sb['cities']] if sb else None
+    allb = [sb] if sb else geo.batches(db)
+    # unscoped: custom batches show up under "batches" (status, steps) but not in plan / city counts (their cities are
+    # already part of the regular batches)
+    listed = allb if sb else allb + customs
+    bstat = {b['key']: runplan.batch_status(db, b) for b in listed}
     slug_batch = {c['slug']: b['key'] for b in allb for c in b['cities']}
+    lookup = {b['key']: b for b in listed}
+    sl = (f' AND l.batch IN ({_in(scope_slugs)})', tuple(scope_slugs)) if sb else ('', ())     # for queries on leads l
     pilot = runplan.pilot_stats(db)
 
     # ---- plan
     waves = []
-    for w in (1, 2, 3):
+    for w, label in ([(0, scope.capitalize())] if sb else [(1, WAVE_LABELS[1]), (2, WAVE_LABELS[2]), (3, WAVE_LABELS[3])]):
         bs = [b for b in allb if b['wave'] == w]
         cs = [c for b in bs for c in b['cities']]
         done_keys = {b['key'] for b in bs if bstat[b['key']] == 'done'}
         done_c = [c for b in bs for c in b['cities'] if c['done'] or b['key'] in done_keys]
-        waves.append({'wave': w, 'label': WAVE_LABELS[w], 'batches': len(bs), 'batches_done': len(done_keys),
+        waves.append({'wave': w, 'label': label, 'batches': len(bs), 'batches_done': len(done_keys),
                       'cities': len(cs), 'cities_done': len(done_c), 'population': sum(c['population'] or 0 for c in cs),
                       'population_done': sum(c['population'] or 0 for c in done_c)})
     plan = {'waves': waves, 'batches_total': len(allb), 'batches_done': sum(s == 'done' for s in bstat.values()),
@@ -89,36 +120,36 @@ def build(db, run_dir: Path | str | None = None, now: datetime | None = None) ->
 
     # ---- totals
     tiers = {r['tier']: r['n'] for r in q('SELECT s.tier, count(*) n FROM scores s JOIN leads l ON l.id=s.lead_id '
-                                           'WHERE l.excluded IS NULL GROUP BY 1')}
-    stat = {r['research_status']: r['n'] for r in q('SELECT research_status, count(*) n FROM leads WHERE excluded IS NULL GROUP BY 1')}
+                                           f'WHERE l.excluded IS NULL{sl[0]} GROUP BY 1', sl[1])}
+    stat = {r['research_status']: r['n'] for r in q(f'SELECT research_status, count(*) n FROM leads l WHERE excluded IS NULL{sl[0]} GROUP BY 1', sl[1])}
     reasons: dict[str, int] = {}
-    for r in q('SELECT excluded, count(*) n FROM leads WHERE excluded IS NOT NULL GROUP BY 1'):
+    for r in q(f'SELECT excluded, count(*) n FROM leads l WHERE excluded IS NOT NULL{sl[0]} GROUP BY 1', sl[1]):
         k = re.sub(r'[^a-z_ ]', '', r['excluded'].split(' of ')[0].lower()).strip().replace(' ', '_') or 'other'
         reasons[k] = reasons.get(k, 0) + r['n']
-    n_leads = q('SELECT count(*) n FROM leads WHERE excluded IS NULL')[0]['n']
-    n_all = q('SELECT count(*) n FROM leads')[0]['n']
-    direct = q("SELECT count(*) n FROM leads l WHERE l.excluded IS NULL AND (EXISTS (SELECT 1 FROM channels c WHERE c.lead_id=l.id "
+    n_leads = q(f'SELECT count(*) n FROM leads l WHERE excluded IS NULL{sl[0]}', sl[1])[0]['n']
+    n_all = q(f'SELECT count(*) n FROM leads l WHERE 1=1{sl[0]}', sl[1])[0]['n']
+    direct = q(f"SELECT count(*) n FROM leads l WHERE l.excluded IS NULL{sl[0]} AND (EXISTS (SELECT 1 FROM channels c WHERE c.lead_id=l.id "
                "AND c.kind='phone' AND c.label IN ('direct','mobile')) OR EXISTS (SELECT 1 FROM contacts k WHERE k.lead_id=l.id "
-               "AND k.phone_type IN ('mobile','direct_dial') AND k.phone!=''))")[0]['n']
+               "AND k.phone_type IN ('mobile','direct_dial') AND k.phone!=''))", sl[1])[0]['n']
     totals = {'candidates': n_all, 'leads': n_leads, 'excluded': n_all - n_leads,
               'by_tier': {t: tiers.get(t, 0) for t in 'ABCD'},
               'by_status': {'not_started': stat.get('not_started', 0), 'qualify_done': stat.get('qualify_done', 0),
                             'deep_done': stat.get('deep_done', 0),
-                            'failed': q('SELECT count(DISTINCT lead_id) n FROM lead_failures')[0]['n']},
+                            'failed': q(f'SELECT count(DISTINCT f.lead_id) n FROM lead_failures f JOIN leads l ON l.id=f.lead_id WHERE 1=1{sl[0]}', sl[1])[0]['n']},
               'excluded_by_reason': reasons, 'with_direct_contact': direct,
-              'with_website': q("SELECT count(*) n FROM leads WHERE excluded IS NULL AND website IS NOT NULL AND website!=''")[0]['n']}
+              'with_website': q(f"SELECT count(*) n FROM leads l WHERE excluded IS NULL AND website IS NOT NULL AND website!=''{sl[0]}", sl[1])[0]['n']}
 
     # ---- batches
-    per_city = {r['batch']: r for r in q("SELECT batch, count(*) n FROM leads WHERE excluded IS NULL GROUP BY 1")}
+    per_city = {r['batch']: r for r in q(f"SELECT l.batch, count(*) n FROM leads l WHERE excluded IS NULL{sl[0]} GROUP BY 1", sl[1])}
     city_tier: dict[str, dict] = {}
-    for r in q('SELECT l.batch, s.tier, count(*) n FROM scores s JOIN leads l ON l.id=s.lead_id WHERE l.excluded IS NULL GROUP BY 1,2'):
+    for r in q('SELECT l.batch, s.tier, count(*) n FROM scores s JOIN leads l ON l.id=s.lead_id WHERE l.excluded IS NULL' + sl[0] + ' GROUP BY 1,2', sl[1]):
         city_tier.setdefault(r['batch'], {})[r['tier']] = r['n']
     rs_by_batch: dict[str, list] = {}
     for r in q('SELECT * FROM run_state'):
         rs_by_batch.setdefault(r['batch_key'], []).append(r)
     rank = {'failed': 4, 'running': 3, 'pending': 2, 'done': 0, 'skipped': 0}
     batches = []
-    for b in allb:
+    for b in listed:
         rows = rs_by_batch.get(b['key'], [])
         steps: dict[str, dict] = {}
         for r in rows:
@@ -158,7 +189,7 @@ def build(db, run_dir: Path | str | None = None, now: datetime | None = None) ->
                            'by_tier': {t: city_tier.get(c['slug'], {}).get(t, 0) for t in 'ABCD'}})
 
     # ---- timeline: cumulative leads researched, USD, tokens per 15 min
-    timeline = _timeline(db, since, now)
+    timeline = _timeline(db, since, now, scope_slugs)
 
     # ---- rates
     elapsed = 0.0
@@ -171,22 +202,35 @@ def build(db, run_dir: Path | str | None = None, now: datetime | None = None) ->
         hrs = elapsed / 3600
         lph = round(timeline[-1]['leads'] / hrs, 1)
         uph = round(tot['usd'] / hrs, 2)
-        remaining = sum(int((c['population'] or 0) * pilot['leads_per_1000_pop'] / 1000) for b in allb if bstat[b['key']] != 'done'
-                        for c in b['cities'] if not c['done'])
+        if sb:
+            remaining = q(f"SELECT count(*) n FROM leads l WHERE excluded IS NULL AND research_status='not_started'{sl[0]}", sl[1])[0]['n']
+        else:
+            remaining = sum(int((c['population'] or 0) * pilot['leads_per_1000_pop'] / 1000) for b in allb if bstat[b['key']] != 'done'
+                            for c in b['cities'] if not c['done'])
         if lph > 0:
             eta, basis = int(remaining / lph * 3600), (f'{remaining} leads still to research (pilot density '
                                                         f'{pilot["leads_per_1000_pop"]:.1f} per 1,000 inhabitants) at {lph} leads/h')
     # ---- stop rules: latest batch that has rules, else the first open one
     rules: list[dict] = []
     cur = json.loads(runplan.ctl_get(db, 'current', '') or '{}') if runplan.ctl_get(db, 'current') else {}
-    key = cur.get('batch') or runplan.ctl_get(db, 'paused_batch') or next((b['key'] for b in allb if bstat[b['key']] not in ('pending', 'done')), None)
-    if key:
-        b = next(x for x in allb if x['key'] == key)
+    key = cur.get('batch') or runplan.ctl_get(db, 'paused_batch') or next((b['key'] for b in listed if bstat[b['key']] not in ('pending', 'done')), None)
+    if sb:
+        key = scope
+    b = lookup.get(key) if key else None
+    if key and b is None and runplan.ctl_get(db, f'custom:{key}'):
+        try:
+            b = runplan.custom_batch(db, key, runplan.ctl_get(db, f'custom:{key}').split(','))
+        except ValueError:
+            b = None
+    if b is None and key:
+        b = next((x for x in geo.batches(db) if x['key'] == key), None)
+    if b is not None:
         rules = runplan.evaluate_stop_rules(db, b, runplan.ctl_get(db, f'batch_started:{key}'), pilot)
     # ---- errors
-    by_step = {r['step']: r['n'] for r in q('SELECT step, count(*) n FROM lead_failures GROUP BY 1')}
+    by_step = {r['step']: r['n'] for r in q(f'SELECT f.step, count(*) n FROM lead_failures f JOIN leads l ON l.id=f.lead_id WHERE 1=1{sl[0]} GROUP BY 1', sl[1])}
     recent = []
-    for r in q('SELECT f.step, f.error, f.at, l.batch FROM lead_failures f LEFT JOIN leads l ON l.id=f.lead_id ORDER BY f.at DESC LIMIT 400'):
+    for r in q(f'SELECT f.step, f.error, f.at, l.batch FROM lead_failures f {"JOIN" if sb else "LEFT JOIN"} leads l ON l.id=f.lead_id '
+               f'WHERE 1=1{sl[0]} ORDER BY f.at DESC LIMIT 400', sl[1]):
         recent.append((r['at'], slug_batch.get(r['batch'], ''), r['step'], _safe_word(r['error'])))
     agg: dict[tuple, list] = {}
     for t, bk, step, kind in recent:
@@ -194,7 +238,8 @@ def build(db, run_dir: Path | str | None = None, now: datetime | None = None) ->
         a[1] += 1
     recent_out = [{'t': v[0], 'batch': k[0], 'step': k[1], 'kind': k[2], 'count': v[1]}
                   for k, v in sorted(agg.items(), key=lambda kv: kv[1][0] or '', reverse=True)[:30]]
-    for r in q("SELECT batch_key, step, finished_at FROM run_state WHERE status='failed' ORDER BY finished_at DESC LIMIT 10"):
+    fw, fa = ('AND batch_key=?', (scope,)) if sb else ('', ())
+    for r in q(f"SELECT batch_key, step, finished_at FROM run_state WHERE status='failed' {fw} ORDER BY finished_at DESC LIMIT 10", fa):
         by_step[r['step']] = by_step.get(r['step'], 0) + 1
         recent_out.insert(0, {'t': r['finished_at'], 'batch': r['batch_key'], 'step': r['step'], 'kind': 'step_failed', 'count': 1})
 
@@ -234,10 +279,13 @@ def _public_text(msg: str) -> str:
     return msg[:200]
 
 
-def _timeline(db, since: str, now: datetime) -> list[dict]:
+def _timeline(db, since: str, now: datetime, slugs: list[str] | None = None) -> list[dict]:
     where, args = ('WHERE at>=?', (since,)) if since else ('', ())
     use = core.rows(db, f'SELECT at, cost_usd usd, coalesce(input_tokens,0)+coalesce(output_tokens,0) tok FROM usage {where} ORDER BY at', args)
     lw, la = ('AND updated_at>=?', (since,)) if since else ('', ())
+    if slugs is not None:
+        lw += f' AND batch IN ({_in(slugs)})'
+        la = la + tuple(slugs)
     led = core.rows(db, f"SELECT updated_at at FROM leads WHERE excluded IS NULL AND research_status!='not_started' {lw} ORDER BY updated_at", la)
     stamps = [_parse(r['at']) for r in use] + [_parse(r['at']) for r in led]
     stamps = [s for s in stamps if s]
@@ -277,7 +325,8 @@ def privacy_scan(text: str, db) -> list[str]:
     Empty list = clean. Names equal to a city / state name are not hits (the JSON legitimately has those)."""
     low = text.lower()
     hits: list[str] = []
-    for m in _ID_RX.finditer(text):
+    # the run id (random hex, our own) is not a lead id
+    for m in _ID_RX.finditer(re.sub(r'("run": ?\{"id": ?")[0-9a-f]{20}', r'\1', text)):
         hits.append(f'lead-id-like string {m.group(0)[:6]}...')
         break
     if '@' in text:
@@ -325,10 +374,10 @@ def privacy_scan(text: str, db) -> list[str]:
     return hits
 
 
-def write(db, run_dir: Path | str | None = None) -> dict:
+def write(db, run_dir: Path | str | None = None, scope: str | None = None) -> dict:
     run_dir = Path(run_dir) if run_dir else runplan.RUN_DIR
     run_dir.mkdir(parents=True, exist_ok=True)
-    data = build(db, run_dir)
+    data = build(db, run_dir, scope=scope)
     text = json.dumps(data, ensure_ascii=False, separators=(',', ':'))
     hits = privacy_scan(text, db)
     if hits:
@@ -374,7 +423,8 @@ def _friendly(err: str, url: str) -> str:
 
 
 def publish(db, run_dir: Path | str | None = None, throttle_s: float = PUBLISH_EVERY_S, force: bool = False,
-            repo_url: str = PUBLISH_REPO, dashboard_dir: Path | str | None = None, now: float | None = None) -> dict:
+            repo_url: str = PUBLISH_REPO, dashboard_dir: Path | str | None = None, now: float | None = None,
+            scope: str | None = None) -> dict:
     """Throttled publish; never raises. Returns {'pushed': bool, 'skipped': reason, 'error': text}."""
     run_dir = Path(run_dir) if run_dir else runplan.RUN_DIR
     dashboard_dir = Path(dashboard_dir) if dashboard_dir else DASHBOARD_DIR
@@ -387,7 +437,7 @@ def publish(db, run_dir: Path | str | None = None, throttle_s: float = PUBLISH_E
     run_dir.mkdir(parents=True, exist_ok=True)
     sfile.write_text(json.dumps(state))
     try:
-        data = write(db, run_dir)                                  # includes the privacy scan; raises on a hit
+        data = write(db, run_dir, scope=scope)                                  # includes the privacy scan; raises on a hit
         text = (run_dir / 'status.json').read_text()
         files = allowed_files(dashboard_dir)
         fp = _fingerprint(text, files)
@@ -456,14 +506,15 @@ def main(argv=None) -> int:
     p.add_argument('--watch', action='store_true')
     p.add_argument('--every', type=float, default=PUBLISH_EVERY_S)
     p.add_argument('--repo', default=PUBLISH_REPO)
+    p.add_argument('--scope', default=None, help='custom batch name (e.g. rehearsal): dashboard covers only that batch; env LS_STATUS_SCOPE')
     a = p.parse_args(argv)
     db = core.connect()
     if a.cmd == 'write':
-        d = write(db)
+        d = write(db, scope=a.scope)
         print(f"wrote {runplan.RUN_DIR / 'status.json'} ({len(json.dumps(d)) // 1024} KB)")
         return 0
     while True:
-        res = publish(db, throttle_s=a.every, force=a.force, repo_url=a.repo)
+        res = publish(db, throttle_s=a.every, force=a.force, repo_url=a.repo, scope=a.scope)
         print(core.now(), json.dumps(res))
         if not a.watch:
             return 1 if res.get('error') else 0

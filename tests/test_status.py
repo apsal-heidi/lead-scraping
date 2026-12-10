@@ -163,3 +163,60 @@ def test_publish_refuses_on_privacy_hit(db, tmp_path, remote, dash, monkeypatch)
 def test_publish_repo_not_found_does_not_crash(db, tmp_path, dash):
     r = status.publish(db, run_dir=tmp_path / 'run', repo_url=str(tmp_path / 'nope.git'), dashboard_dir=dash, now=1000.0)
     assert not r['pushed'] and 'not found' in r['error']
+
+
+def _two_cities(db):
+    cs = geo.batches(db, 1)[0]['cities']
+    a, b = cs[0]['slug'], cs[1]['slug']
+    add_leads(db, a, 4)
+    add_leads(db, b, 3)
+    other = geo.batches(db, 2)[0]['cities'][0]['slug']
+    add_leads(db, other, 5)
+    db.execute("INSERT INTO usage(at,step,model,input_tokens,output_tokens,cost_usd,tool_calls) VALUES(?,?,?,?,?,?,?)",
+               (core.now(), 'extract_qualify_batch', 'gpt-x', 100, 20, 0.5, 0))
+    core.record_failure(db, f'{other}-001', 'qualify', 'Timeout')
+    runplan.ctl_set(db, 'custom:rehearsal', f'{a},{b}')
+    runplan.ctl_set(db, 'run_started_at', '2020-01-01T00:00:00+00:00')
+    runplan.ctl_set(db, 'current', json.dumps({'batch': 'rehearsal', 'wave': 0, 'step': 'qualify', 'city': a}))
+    db.commit()
+    return a, b
+
+
+def test_custom_current_batch_does_not_crash(db, tmp_path):
+    _two_cities(db)
+    d = status.write(db, tmp_path / 'run')
+    assert d['run']['current']['batch'] == 'rehearsal'
+    assert any(b['key'] == 'rehearsal' for b in d['batches'])
+    runplan.ctl_set(db, 'current', json.dumps({'batch': 'no-such-batch'}))
+    db.commit()
+    assert status.build(db)['stop_rules'] == []                     # unknown key: graceful
+
+
+def test_scoped_build_counts_only_scope(db, tmp_path):
+    a, b = _two_cities(db)
+    full = status.build(db)
+    d = status.write(db, tmp_path / 'run', scope='rehearsal')
+    assert d['totals']['leads'] == 7 and full['totals']['leads'] == 12
+    assert {c['slug'] for c in d['cities']} == {a, b}
+    assert [x['key'] for x in d['batches']] == ['rehearsal']
+    assert len(d['plan']['waves']) == 1 and d['plan']['batches_total'] == 1 and d['plan']['waves'][0]['label'] == 'Rehearsal'
+    assert d['totals']['by_status']['failed'] == 0 and full['totals']['by_status']['failed'] == 1
+    assert d['cost']['usd_total'] == 0.5
+
+
+def test_scope_env_var(db, monkeypatch):
+    _two_cities(db)
+    monkeypatch.setenv('LS_STATUS_SCOPE', 'rehearsal')
+    assert status.build(db)['totals']['leads'] == 7
+
+
+def test_unscoped_build_still_works(db):
+    _two_cities(db)
+    d = status.build(db)
+    assert d['totals']['leads'] == 12 and len(d['plan']['waves']) == 3
+
+
+def test_run_id_is_not_a_lead_id(db, tmp_path):
+    runplan.ctl_set(db, 'run_id', '8a4f582d7a0c94217c44')
+    db.commit()
+    status.write(db, tmp_path / 'run')

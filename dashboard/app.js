@@ -144,7 +144,7 @@ function renderProgress() {
   var h = '<div class="overall"><b>' + fmt(p.batches_done) + " / " + fmt(p.batches_total) + '</b><span class="muted">batches done (' + pctTxt(p.batches_done, p.batches_total) + ")</span></div>";
   h += bar("Overall", p.batches_done, p.batches_total, "");
   h += w.map(function (x) {
-    return '<div class="wave"><div class="name">Wave ' + esc(x.wave) + '<small>' + esc(x.label || "") + "</small></div><div class=\"bars\">" +
+    return '<div class="wave"><div class="name">' + (x.wave ? "Wave " + esc(x.wave) : "") + '<small>' + esc(x.label || "") + "</small></div><div class=\"bars\">" +
       bar("Batches", x.batches_done, x.batches, fmt(x.batches_done) + " / " + fmt(x.batches)) +
       bar("Cities", x.cities_done, x.cities, fmt(x.cities_done) + " / " + fmt(x.cities)) +
       bar("Population", x.population_done, x.population, compact(x.population_done) + " / " + compact(x.population)) + "</div></div>";
