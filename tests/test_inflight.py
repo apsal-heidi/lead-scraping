@@ -462,3 +462,14 @@ def test_step_retried_when_database_is_locked(db, tmp_path, monkeypatch):
         return {'ok': True}
     r = make(db, tmp_path, {'qualify': qualify}, inflight=1)
     assert r.run(wave=1, batches=1)['state'] == 'ok' and calls == ['w1-b01', 'w1-b01']
+
+
+def test_flush_backup_survives_database_is_locked(db, tmp_path, monkeypatch):
+    import sqlite3
+    r = make(db, tmp_path, inflight=1)
+    r.backups = SimpleNamespace(last={'file': 'x.gz'})
+
+    def locked(*a, **k):
+        raise sqlite3.OperationalError('database is locked')
+    monkeypatch.setattr(runplan, 'ctl_set', locked)
+    r.flush_backup()                   # no exception: status info only

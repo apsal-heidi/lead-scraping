@@ -290,7 +290,8 @@ def connect(path: Path | str = DB_PATH, isolation_level: str | None = '') -> sql
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     # batch-thread connections (IMMEDIATE) wait up to 10 min: the other batch may hold the write lock for minutes
     # (discover of a big city writes thousands of rows in one transaction; 'database is locked' on 11 Dec 2026)
-    bt = 600 if isolation_level == 'IMMEDIATE' else 120
+    # all connections: the runner's main thread also writes (status, backups) next to two batch threads
+    bt = 600
     db = sqlite3.connect(path, timeout=bt, isolation_level=isolation_level)
     db.row_factory = sqlite3.Row
     db.execute('PRAGMA journal_mode=WAL')

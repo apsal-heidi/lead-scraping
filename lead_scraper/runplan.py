@@ -675,8 +675,17 @@ class Runner:
     def flush_backup(self) -> None:
         """Main thread: copy the worker's last result into run_control (status.json shows it, aggregate only)."""
         last = self.backups.last
-        if last and ctl_get(self.db, 'last_backup') != json.dumps(last):
-            ctl_set(self.db, 'last_backup', json.dumps(last))
+        try:
+            if last and ctl_get(self.db, 'last_backup') != json.dumps(last):
+                ctl_set(self.db, 'last_backup', json.dumps(last))
+        except sqlite3.OperationalError as e:      # status info only: a long write by a batch never stops the run
+            if 'locked' not in str(e):
+                raise
+            try:
+                self.db.rollback()
+            except Exception:  # noqa: BLE001
+                pass
+            self.out(f'last_backup not recorded (database is locked), retried at the next flush')
 
     def daily_backup(self) -> None:
         today = core.now()[:10]
