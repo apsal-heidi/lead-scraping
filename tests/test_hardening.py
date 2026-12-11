@@ -510,3 +510,27 @@ def test_search_parallel_post_runs_in_worker_and_default_unchanged(deep_db):
                                     post=lambda c, l, r: ids.append(threading.get_ident()))
     assert sorted(r for _, r in out) == ['L0', 'L1', 'L2', 'L3'] and threading.get_ident() not in ids
     assert len(pipeline._search_parallel(deep_db, leads, lambda c, l: 1, 2, None, set())) == 4
+
+
+def test_qualify_skips_urls_that_failed_in_prefetch(deep_db, monkeypatch):
+    from types import SimpleNamespace
+    from lead_scraper import crawl, sitelink
+    search, _ = _par_setup(deep_db, monkeypatch)
+    main, net_main = threading.get_ident(), []
+
+    class FakeFetcher:
+        def fetch(self, url, max_bytes=0):
+            dead = '/dead' in url
+            if threading.get_ident() == main:
+                net_main.append(url)
+            return SimpleNamespace(error='dns' if dead else None, status=0 if dead else 200)
+
+    stored = []
+    monkeypatch.setattr(crawl, 'get_fetcher', lambda refresh=False: FakeFetcher())
+    monkeypatch.setattr(crawl, 'fetch_urls', lambda db, lead, urls, kind='search', **kw: stored.append(list(urls)) or {})
+    monkeypatch.setattr(sitelink, 'link', lambda db, batch, **k: {})
+    monkeypatch.setattr(search, 'find_website', lambda db, lead: [
+        {'url': f"https://x{i}.de/{'dead' if i % 2 else 'ok'}/{lead['id']}", 'kind': 'x', 'confidence': 'low',
+         'seen': True} for i in range(4)])
+    pipeline.step_qualify(deep_db, 'b1', workers=4)
+    assert stored and all(len(u) == 2 and all('/ok/' in x for x in u) for u in stored)     # dead URLs not passed again

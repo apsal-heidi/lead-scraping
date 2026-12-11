@@ -369,6 +369,8 @@ def step_qualify(db, batch, limit=None, workers=8, only=None, guard=None, retry_
     todo = [l for l in _leads(db, batch, status='not_started', limit=limit, skip=gave)
             if only is None or l['id'] in only]
 
+    prefetch_dead: set[str] = set()      # URLs whose prefetch failed at network level (DNS, timeout, refused)
+
     def prefetch(conn, lead, results):
         # worker thread, network only: warm the HTTP cache so the main thread's fetch_urls reads from disk.
         # Same shared Fetcher as crawl_many (thread-local sessions, per-host locks, robots, net monitor).
@@ -378,7 +380,9 @@ def step_qualify(db, batch, limit=None, workers=8, only=None, guard=None, retry_
             f = crawl.get_fetcher(False)
             for u in [r['url'] for r in results[:4]]:
                 if u:
-                    f.fetch(u, max_bytes=crawl.MAX_PDF_BYTES if crawl.is_pdf_url(u) else crawl.MAX_HTML_BYTES)
+                    res = f.fetch(u, max_bytes=crawl.MAX_PDF_BYTES if crawl.is_pdf_url(u) else crawl.MAX_HTML_BYTES)
+                    if getattr(res, 'error', None) and not getattr(res, 'status', 0):     # not cached: main thread would retry it
+                        prefetch_dead.add(u)
         except Exception:  # noqa: BLE001 - best effort; the main thread fetches (and records) on its own
             pass
 
@@ -388,7 +392,9 @@ def step_qualify(db, batch, limit=None, workers=8, only=None, guard=None, retry_
             db.execute('UPDATE leads SET website=? WHERE id=?', (site, lead['id']))
             db.commit()
         elif results:
-            crawl.fetch_urls(db, lead, [r['url'] for r in results[:4]], kind='search')
+            # 11 Dec 2026: URLs that just failed in the prefetch are not fetched again here (Berlin: dead domains were
+            # retried sequentially on this thread, hours for a big city)
+            crawl.fetch_urls(db, lead, [r['url'] for r in results[:4] if r['url'] not in prefetch_dead], kind='search')
             sitelink.link(db, batch, only_ids=[lead['id']])     # below-high result: website only if a page confirms the firm
     # step 1: find a website for leads without one (searches in parallel, results applied on this thread)
     for lead, results in _search_parallel(db, [l for l in todo if not l['website']], search.find_website,
