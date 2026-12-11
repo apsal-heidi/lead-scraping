@@ -247,3 +247,14 @@ def test_privacy_scan_single_first_name_is_not_a_person_hit(db):
     db.execute("INSERT INTO contacts(id, lead_id, person) VALUES ('c-x', (SELECT id FROM leads LIMIT 1), 'Sebastian')")
     db.commit()
     assert status.privacy_scan(json.dumps({'cities': ['Sankt Sebastian']}), db) == []
+
+
+def test_privacy_scan_one_word_lead_name_equal_to_place_name_word(db):
+    populated(db)
+    m = db.execute('SELECT name FROM municipalities LIMIT 1').fetchone()[0]
+    db.execute("UPDATE municipalities SET name=? WHERE name=?", (m + ' am Testfluss', m))
+    db.execute("UPDATE leads SET name='Testfluss' WHERE id=(SELECT id FROM leads LIMIT 1 OFFSET 1)")
+    db.execute("UPDATE leads SET name='Testfluss Verwaltung GmbH' WHERE id=(SELECT id FROM leads LIMIT 1 OFFSET 2)")
+    db.commit()
+    assert status.privacy_scan(json.dumps({'cities': [m + ' am Testfluss']}), db) == []
+    assert status.privacy_scan(json.dumps({'x': 'Testfluss Verwaltung GmbH'}), db) != []   # full firm names still hit
