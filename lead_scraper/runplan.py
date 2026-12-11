@@ -1201,6 +1201,18 @@ def _lock(run_dir: Path) -> Path:
     return lock
 
 
+def _stack_dumps(run_dir: Path) -> None:
+    """`kill -USR1 <pid>` writes all thread stacks to <run_dir>/stacks.log (hang diagnosis, 11 Dec 2026)."""
+    import faulthandler
+    run_dir.mkdir(parents=True, exist_ok=True)
+    global _STACK_FILE
+    _STACK_FILE = open(run_dir / 'stacks.log', 'a')
+    faulthandler.register(signal.SIGUSR1, file=_STACK_FILE, all_threads=True)
+
+
+_STACK_FILE = None
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog='lead_scraper.runplan')
     p.add_argument('cmd', choices=['plan', 'status', 'run', 'resume', 'skip', 'retry', 'final-export', 'check-osm'])
@@ -1277,6 +1289,7 @@ def main(argv=None) -> int:
         runner.run(a.wave, a.batches, a.until_step, dry_run=True, custom=custom)
         return 0
     lock = _lock(runner.run_dir)
+    _stack_dumps(runner.run_dir)
 
     def handler(signum, frame):
         if runner.stop:
