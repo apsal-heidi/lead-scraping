@@ -773,15 +773,19 @@ class Runner:
                     try:
                         report = self.adapters[step](ctx) or {}
                         break
-                    except sqlite3.OperationalError as e:    # the other batch held the write lock too long
-                        if 'locked' not in str(e) or attempt == LOCK_RETRIES:
+                    except Exception as e:  # noqa: BLE001
+                        # the other batch held the write lock too long, or the network dropped (APIConnectionError)
+                        locked = isinstance(e, sqlite3.OperationalError) and 'locked' in str(e)
+                        if not (locked or type(e).__name__ in core._TRANSIENT_NAMES) or attempt == LOCK_RETRIES:
                             raise
                         try:
                             db.rollback()
                         except Exception:  # noqa: BLE001
                             pass
-                        self.out(f'{key}/{step}: database is locked, retry {attempt + 1}/{LOCK_RETRIES} in 30 s')
-                        time.sleep(30)
+                        wait = 30 if isinstance(e, sqlite3.OperationalError) else 120
+                        self.out(f'{key}/{step}: {type(e).__name__}: {str(e)[:80]}, retry {attempt + 1}/{LOCK_RETRIES} '
+                                 f'in {wait} s')
+                        time.sleep(wait)
             g = (report.get('guard') if isinstance(report, dict) else None) or {}
             if g.get('stopped'):
                 status = 'interrupted'

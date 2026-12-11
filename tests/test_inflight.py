@@ -473,3 +473,16 @@ def test_flush_backup_survives_database_is_locked(db, tmp_path, monkeypatch):
         raise sqlite3.OperationalError('database is locked')
     monkeypatch.setattr(runplan, 'ctl_set', locked)
     r.flush_backup()                   # no exception: status info only
+
+
+def test_step_retried_on_api_connection_error(db, tmp_path, monkeypatch):
+    monkeypatch.setattr(runplan.time, 'sleep', lambda s: None)
+    calls = []
+
+    def fill(ctx):
+        calls.append(1)
+        if len(calls) == 1:
+            raise type('APIConnectionError', (Exception,), {})('Connection error.')
+        return {'ok': True}
+    r = make(db, tmp_path, {'fill': fill}, inflight=1)
+    assert r.run(wave=1, batches=1)['state'] == 'ok' and len(calls) >= 2
