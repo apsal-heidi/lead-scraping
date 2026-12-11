@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -36,6 +37,9 @@ from lead_scraper import core
 from lead_scraper import discovery as disc
 
 OVERPASS_URL = 'https://overpass-api.de/api/interpreter'
+# Public mirrors tried in turn when the main instance is overloaded (HTTP 502 on 11 Dec 2026). Env LS_OVERPASS_URLS
+# (comma-separated) overrides the whole list.
+OVERPASS_MIRRORS = ('https://overpass.kumi.systems/api/interpreter', 'https://overpass.private.coffee/api/interpreter')
 CACHE_DIR = core.CACHE / 'osm'
 SERVER_TIMEOUT = 120                     # [timeout:] inside the query, seconds
 HTTP_TIMEOUT = SERVER_TIMEOUT + 30
@@ -103,8 +107,13 @@ def _check(data: dict) -> dict:
     return data
 
 
-def _post(query: str) -> dict:
-    r = requests.post(OVERPASS_URL, data={'data': query}, headers={'User-Agent': core.UA},
+def overpass_urls() -> list[str]:
+    env = os.environ.get('LS_OVERPASS_URLS')
+    return [u.strip() for u in env.split(',') if u.strip()] if env else [OVERPASS_URL, *OVERPASS_MIRRORS]
+
+
+def _post(query: str, url: str | None = None) -> dict:
+    r = requests.post(url or OVERPASS_URL, data={'data': query}, headers={'User-Agent': core.UA},
                       timeout=HTTP_TIMEOUT)
     if r.status_code in RETRY_STATUS:
         raise OverpassError(f'HTTP {r.status_code}')
@@ -119,9 +128,10 @@ def fetch(bbox, area: str | None = None, refresh: bool = False, cache_dir: Path 
     if path.exists() and not refresh:
         return _check(json.loads(path.read_text(encoding='utf-8')))
     query = build_query(bbox, area)
+    urls = overpass_urls()
     for attempt in range(len(RETRY_WAITS) + 1):
         try:
-            data = _post(query)
+            data = _post(query, urls[attempt % len(urls)])        # next mirror on each retry
             break
         except (OverpassError, requests.RequestException, ValueError) as e:
             if attempt == len(RETRY_WAITS):

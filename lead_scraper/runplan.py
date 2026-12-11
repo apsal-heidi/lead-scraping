@@ -260,7 +260,11 @@ def ad_osm(ctx):
     from lead_scraper import osm
     wave = int(ctx.city.get('wave') or 0)
     if wave in (1, 2):
-        return osm.run_area(ctx.db, ctx.city['ags'])
+        try:
+            return osm.run_area(ctx.db, ctx.city['ags'])
+        except osm.OverpassError as e:            # OSM adds few leads: never stop a batch for it; retried later
+            ctl_set(ctx.db, f"osm_retry:{ctx.city['ags']}", core.now())
+            return {'skipped': f'overpass unavailable ({e}); marked osm_retry:{ctx.city["ags"]}'}
     county = ctx.city.get('county_ags') or ctx.city['ags'][:5]
     key = f'osm_county:{county}'
     with _ONCE_LOCK:
