@@ -1228,14 +1228,26 @@ def _lock(run_dir: Path) -> Path:
 
 
 def _stack_dumps(run_dir: Path) -> None:
-    """`kill -USR1 <pid>` writes all thread stacks to <run_dir>/stacks.log (hang diagnosis, 11 Dec 2026)."""
+    """`kill -USR1 <pid>` writes all thread stacks to <run_dir>/stacks.log (hang diagnosis, 11 Dec 2026).
+
+    The dump runs as a Python signal handler on the main thread, holding the GIL (sys._current_frames): safe while the
+    other threads run. faulthandler.register(all_threads=True) reads other threads' frames without the GIL and crashed
+    the runner twice with a segfault (11 Dec 2026). faulthandler stays enabled for real native crashes only."""
     import faulthandler
     run_dir.mkdir(parents=True, exist_ok=True)
     global _STACK_FILE
     _STACK_FILE = open(run_dir / 'stacks.log', 'a')
-    faulthandler.register(signal.SIGUSR1, file=_STACK_FILE, all_threads=True)
-    # a native crash (SIGSEGV/SIGABRT/...) also writes every thread's stack there (11 Dec 2026: segfault, no trace)
-    faulthandler.enable(file=_STACK_FILE, all_threads=True)
+
+    def dump(signum, frame):
+        names = {t.ident: t.name for t in threading.enumerate()}
+        out = [f'===== {core.now()} stack dump ({len(names)} threads)']
+        for ident, fr in sys._current_frames().items():
+            out.append(f'Thread {ident:#x} {names.get(ident, "?")} (most recent call last):')
+            out.extend(line.rstrip('\n') for line in traceback.format_stack(fr))
+        _STACK_FILE.write('\n'.join(out) + '\n')
+        _STACK_FILE.flush()
+    signal.signal(signal.SIGUSR1, dump)
+    faulthandler.enable(file=_STACK_FILE, all_threads=True)    # native crash: best effort, the process dies anyway
 
 
 _STACK_FILE = None

@@ -689,3 +689,25 @@ def test_run_dir_and_sync_workers_env(monkeypatch, tmp_path):
         monkeypatch.undo()
         importlib.reload(runplan)
     assert runplan.WORKERS['sync'] == 32
+
+
+def test_sigusr1_stack_dump_is_python_level_and_lists_all_threads(tmp_path):
+    import os
+    import signal as sig
+    import threading
+    import time as t
+    old = sig.getsignal(sig.SIGUSR1)
+    stop = threading.Event()
+    th = threading.Thread(target=stop.wait, name='worker-x', daemon=True)
+    th.start()
+    try:
+        runplan._stack_dumps(tmp_path)
+        os.kill(os.getpid(), sig.SIGUSR1)
+        t.sleep(0.2)
+        text = (tmp_path / 'stacks.log').read_text()
+        assert 'stack dump' in text and 'worker-x' in text and 'test_sigusr1_stack_dump' in text
+    finally:
+        stop.set()
+        sig.signal(sig.SIGUSR1, old)
+        import faulthandler
+        faulthandler.disable()
