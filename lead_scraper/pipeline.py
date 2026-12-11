@@ -1069,8 +1069,15 @@ def step_guard(db, batch, rescan=False):
             f.write(f"# {core.now()} roles.repair batch={batch}\n" + '\n'.join(lines) + '\n')
     ni = noinfo.apply(db, batch)              # PLAN 5.1 step 5b: no website, phone or e-mail -> Excluded (or back in)
     from lead_scraper import merge
-    mg = merge.run(db, batch)                 # PLAN 6e, merge point 3 of 3
-    return {'merge': {'merged': len(mg['applied']), 'new_group_links': mg['new_groups'], 'review_added': mg['review_added']}, 'no_information': {k: len(v) for k, v in ni.items()}, 'phones': ph, 'roles': {k: (len(v) if isinstance(v, set) else v) for k, v in ro.items() if k != 'changes'}}
+    if os.environ.get('LS_GUARD_MERGE', '1') == '0':
+        # 11 Dec 2026: group_links compares every Impressum parent name with every lead (21 min per city at 40k leads)
+        # and merged 4 leads in 7 batches; discovery dedup and the final cross-batch merge pass still run
+        mg = {'applied': [], 'new_groups': 0, 'review_added': 0}
+        merged = 'skipped (LS_GUARD_MERGE=0)'
+    else:
+        mg = merge.run(db, batch)             # PLAN 6e, merge point 3 of 3
+        merged = len(mg['applied'])
+    return {'merge': {'merged': merged, 'new_group_links': mg['new_groups'], 'review_added': mg['review_added']}, 'no_information': {k: len(v) for k, v in ni.items()}, 'phones': ph, 'roles': {k: (len(v) if isinstance(v, set) else v) for k, v in ro.items() if k != 'changes'}}
 
 
 def step_audit(db, batch):

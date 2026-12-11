@@ -534,3 +534,17 @@ def test_qualify_skips_urls_that_failed_in_prefetch(deep_db, monkeypatch):
          'seen': True} for i in range(4)])
     pipeline.step_qualify(deep_db, 'b1', workers=4)
     assert stored and all(len(u) == 2 and all('/ok/' in x for x in u) for u in stored)     # dead URLs not passed again
+
+
+def test_guard_merge_can_be_switched_off(deep_db, monkeypatch):
+    from lead_scraper import merge, noinfo, phone_repair, roles
+    called = []
+    monkeypatch.setattr(phone_repair, 'safety_net', lambda db, batch, rescan=False: {})
+    monkeypatch.setattr(roles, 'repair', lambda db, dry_run=False, log=None: {})
+    monkeypatch.setattr(noinfo, 'apply', lambda db, batch: {})
+    monkeypatch.setattr(merge, 'run', lambda db, batch: called.append(batch) or
+                        {'applied': [1], 'new_groups': 0, 'review_added': 0})
+    monkeypatch.setenv('LS_GUARD_MERGE', '0')
+    assert pipeline.step_guard(deep_db, 'b1')['merge']['merged'].startswith('skipped') and called == []
+    monkeypatch.delenv('LS_GUARD_MERGE')
+    assert pipeline.step_guard(deep_db, 'b1')['merge']['merged'] == 1 and called == ['b1']
