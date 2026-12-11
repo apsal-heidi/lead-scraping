@@ -212,16 +212,29 @@ def build(db, run_dir: Path | str | None = None, now: datetime | None = None, sc
     eta, basis = None, 'no run started'
     if elapsed > 600 and timeline:
         hrs = elapsed / 3600
-        lph = round(timeline[-1]['leads'] / hrs, 1)
         uph = round(tot['usd'] / hrs, 2)
+        # rate over a rolling window across restarts (11 Dec 2026: the rate since the latest resume was ~1 lead/h while both
+        # batches were mid-Qualify, the ETA showed 9 years): leads researched in the last RATE_WINDOW_H hours of activity
+        win = (now - timedelta(hours=RATE_WINDOW_H)).isoformat(timespec='seconds')
+        first = q('SELECT min(at) a FROM usage WHERE at>=?', (win,))[0]['a']
+        wh = max(((now - _parse(first)).total_seconds() / 3600) if first and _parse(first) else hrs, 0.25)
+        done_w = q(f"SELECT count(*) n FROM leads l WHERE excluded IS NULL AND research_status!='not_started' "
+                   f"AND updated_at>=?{sl[0]}", (win, *sl[1]))[0]['n']
+        lph = round(done_w / wh, 1)
         if sb:
             remaining = q(f"SELECT count(*) n FROM leads l WHERE excluded IS NULL AND research_status='not_started'{sl[0]}", sl[1])[0]['n']
+            label = 'leads still to research'
         else:
-            remaining = sum(int((c['population'] or 0) * pilot['leads_per_1000_pop'] / 1000) for b in allb if bstat[b['key']] != 'done'
-                            for c in b['cities'] if not c['done'])
+            # current wave only (the next waves are separate budget decisions); open batches at pilot density
+            open_w = sorted({b.get('wave') or 0 for b in allb if bstat[b['key']] != 'done'})
+            wv = open_w[0] if open_w else None
+            remaining = sum(int((c['population'] or 0) * pilot['leads_per_1000_pop'] / 1000) for b in allb
+                            if bstat[b['key']] != 'done' and (b.get('wave') or 0) == wv for c in b['cities'] if not c['done'])
+            label = f'leads still to research in wave {wv}'
         if lph > 0:
-            eta, basis = int(remaining / lph * 3600), (f'{remaining} leads still to research (pilot density '
-                                                        f'{pilot["leads_per_1000_pop"]:.1f} per 1,000 inhabitants) at {lph} leads/h')
+            eta, basis = int(remaining / lph * 3600), (f'{remaining} {label} (pilot density '
+                                                        f'{pilot["leads_per_1000_pop"]:.1f} per 1,000 inhabitants) at '
+                                                        f'{lph} leads/h (last {RATE_WINDOW_H} h)')
     # ---- stop rules: latest batch that has rules, else the first open one
     rules: list[dict] = []
     cur = json.loads(runplan.ctl_get(db, 'current', '') or '{}') if runplan.ctl_get(db, 'current') else {}
@@ -337,6 +350,7 @@ def _timeline(db, since: str, now: datetime, slugs: list[str] | None = None) -> 
 
 
 # ---------------------------------------------------------------- privacy
+RATE_WINDOW_H = 12           # hours of activity the leads/h rate (ETA) is measured over
 _ID_RX = re.compile(r'\b[0-9a-f]{20}\b')
 _STATIC_ALLOW_MIN_LEN = 5
 
