@@ -636,3 +636,32 @@ def test_contact_phone_gate_cases():
     d = run('12.03.2024')
     assert d['phone'] is None and d['role'] == 'building_manager' and any('no valid number' in n for n in d['notes'])
     assert run('123456')['phone'] is None
+
+
+def test_repair_never_waits_for_write_lock_inside_a_transaction(tmp_path, monkeypatch):
+    """Lock order: an open SQLite write transaction must not wait for core.write_lock (two-batch deadlock)."""
+    import sqlite3
+    import threading
+    from lead_scraper import core, roles
+    db = sqlite3.connect(tmp_path / 'r.sqlite')
+    db.row_factory = sqlite3.Row
+    db.executescript("""CREATE TABLE leads(id TEXT, name TEXT, city TEXT);
+        CREATE TABLE pages(id TEXT, blocks_json TEXT);
+        CREATE TABLE contacts(id TEXT, lead_id TEXT, person TEXT, role TEXT, role_text TEXT, page_id TEXT,
+                              block_id TEXT, quote TEXT);""")
+    db.execute("INSERT INTO leads VALUES('L','Muster Verwaltung GmbH','Musterstadt')")
+    for i in range(3):
+        db.execute(f"INSERT INTO contacts VALUES('c{i}','L','Erika Muster{i}','CEO_owner','Vertreten durch',NULL,NULL,'x')")
+    db.commit()
+    inner, bad = threading.RLock(), []
+
+    class CheckedLock:
+        def __enter__(self):
+            bad.append(db.in_transaction)
+            return inner.__enter__()
+
+        def __exit__(self, *a):
+            return inner.__exit__(*a)
+    monkeypatch.setattr(core, 'write_lock', CheckedLock())
+    assert roles.repair(db, log=lambda s: None)['contacts'] == 3
+    assert bad and not any(bad) and not db.in_transaction

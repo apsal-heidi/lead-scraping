@@ -400,12 +400,14 @@ def repair(db, dry_run: bool = False, log=print, log_path=None) -> dict:
         log(f"{c['lead_id']}\t{c['id']}\t{c['person']}\t{c['role']}->{nrole}\t{c['role_text']!r}->{ntext!r}"
             + (f"\ttitle from page: {found!r}" if found else '') + ('\treverted owner promotion' if reverted else '') + ('\t' + '; '.join(notes) if notes else ''))
         if not dry_run:
+            # commit inside the lock: an open write transaction must never wait for write_lock (11 Dec 2026 deadlock:
+            # this loop held the SQLite write lock across rows while a Deep thread held write_lock and waited for SQLite)
+            if db.in_transaction:
+                db.commit()
             with core.write_lock:
                 db.execute('UPDATE contacts SET role=?, role_text=?, quote=? WHERE id=?',
                            (nrole, ntext or None, nquote, c['id']))
-    if not dry_run:
-        with core.write_lock:
-            db.commit()
+                db.commit()
     return stats
 
 
