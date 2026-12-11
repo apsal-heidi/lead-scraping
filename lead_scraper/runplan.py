@@ -1234,6 +1234,8 @@ def _stack_dumps(run_dir: Path) -> None:
     global _STACK_FILE
     _STACK_FILE = open(run_dir / 'stacks.log', 'a')
     faulthandler.register(signal.SIGUSR1, file=_STACK_FILE, all_threads=True)
+    # a native crash (SIGSEGV/SIGABRT/...) also writes every thread's stack there (11 Dec 2026: segfault, no trace)
+    faulthandler.enable(file=_STACK_FILE, all_threads=True)
 
 
 _STACK_FILE = None
