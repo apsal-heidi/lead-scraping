@@ -12,6 +12,7 @@ If the confirmed domain is the website of another non-excluded lead, the lead is
 Branch offices without website and phone ("X Verwalterbüro Y") are matched to a head office by brand + same city."""
 from __future__ import annotations
 
+import functools
 import json
 import re
 from collections import defaultdict
@@ -43,6 +44,15 @@ def own_site_host(url: str | None) -> bool:
 
 
 def _tokens(s: str | None) -> list[str]:
+    return list(_tokens_t(s)) if s is None or len(s) <= 300 else _tokens_raw(s)
+
+
+@functools.lru_cache(maxsize=400_000)
+def _tokens_t(s: str | None) -> tuple[str, ...]:
+    return tuple(_tokens_raw(s))
+
+
+def _tokens_raw(s: str | None) -> list[str]:
     return [t for t in re.sub(r'[^a-z0-9]+', ' ', fold(s).replace('&', ' ')).split() if t not in LEGAL_TOKENS and t != 'und']
 
 
@@ -61,6 +71,15 @@ _GENERICISH = re.compile(r'immobil|verwalt|wohnung|wohnbau|genoss|baugen|bauvere
 
 def _key_tokens(name: str | None) -> list[str]:
     """Distinctive name tokens: not legal form, not a generic real-estate / branch word, not a city."""
+    return list(_key_tokens_t(name)) if name is None or len(name) <= 300 else _key_tokens_raw(name)
+
+
+@functools.lru_cache(maxsize=400_000)
+def _key_tokens_t(name: str | None) -> tuple[str, ...]:
+    return tuple(_key_tokens_raw(name))
+
+
+def _key_tokens_raw(name: str | None) -> list[str]:
     return [t for t in _tokens(name) if len(t) >= 3 and t not in GENERIC_TOKENS and not _GENERICISH.match(t)
             and not t.isdigit()]
 

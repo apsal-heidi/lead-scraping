@@ -20,6 +20,7 @@ import contextvars
 import difflib
 import html
 import json
+import functools
 import re
 from collections import defaultdict
 
@@ -397,6 +398,15 @@ def blocked_pairs(db) -> set[frozenset]:
 
 
 def _words(s: str | None) -> list[str]:
+    return list(_words_t(s)) if s is None or len(s) <= 300 else _words_raw(s)
+
+
+@functools.lru_cache(maxsize=400_000)
+def _words_t(s: str | None) -> tuple[str, ...]:
+    return tuple(_words_raw(s))
+
+
+def _words_raw(s: str | None) -> list[str]:
     return [w for w in re.sub(r'[^a-z0-9]+', ' ', fold(s)).split() if w]
 
 
@@ -668,14 +678,19 @@ def _same_location(a: dict, b: dict) -> bool:
     return bool(ca) and ca == cb
 
 
-def _group_name_match(pw: set[str], entity: str, target: dict, lead: dict) -> tuple[bool, bool]:
+def _group_name_match(pw: set[str], entity: str, target: dict, lead: dict, memo: dict | None = None) -> tuple[bool, bool]:
     """-> (automatic link ok, review candidate). Automatic: the distinctive tokens of the shorter name all occur in the
     other (at least one), AND location: same domain, or same city. Stricter on thin evidence: a single token (or acronym
     only) matched by city alone needs identical distinctive token sets; acronym-only names need the domain. A holding /
     group name never links automatically to a plain firm name."""
     if not entity or entity[0].islower():                       # truncated fragment
         return False, False
-    ea, ta = distinctive_tokens(pw, entity), distinctive_tokens(pw, target['name'])
+    if memo is None:
+        ea, ta = distinctive_tokens(pw, entity), distinctive_tokens(pw, target['name'])
+    else:                           # group_links: pw is fixed for the call, a name's tokens are computed once
+        ea = memo[entity] if entity in memo else memo.setdefault(entity, distinctive_tokens(pw, entity))
+        tn = target['name']
+        ta = memo[tn] if tn in memo else memo.setdefault(tn, distinctive_tokens(pw, tn))
     loose = bool(_key_tokens(entity) and _key_tokens(target['name']) and name_match(entity, target['name']))
     if not ea or not ta or not (ea <= ta or ta <= ea):
         return False, loose
@@ -699,6 +714,7 @@ def group_links(db, leads: dict, reg: list[dict], own: dict, pair_keys: set, rev
         for r in rs:
             by_no.setdefault(k, r['lead_id'])
     pw = place_words(db)
+    memo: dict = {}                 # name -> distinctive tokens (11 Dec 2026: 7.5M name pairs, 21 min per call)
     out, seen = [], set()
     for r in reg:
         if r['role'] == 'own' or r['lead_id'] not in leads:
@@ -711,7 +727,7 @@ def group_links(db, leads: dict, reg: list[dict], own: dict, pair_keys: set, rev
             for i, l in leads.items():
                 if i == r['lead_id'] or (r['role'] == 'general_partner' and _legal_sig(l['name']) == 'kg'):
                     continue
-                ok, loose = _group_name_match(pw, r['entity_name'], l, leads[r['lead_id']])
+                ok, loose = _group_name_match(pw, r['entity_name'], l, leads[r['lead_id']], memo)
                 if ok:
                     target, via = i, f'{r["role"]} named in the Impressum'
                     break

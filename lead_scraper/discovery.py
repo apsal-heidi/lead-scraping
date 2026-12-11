@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import functools
 import json
 import random
 import re
@@ -166,8 +167,22 @@ def load_records(path: Path) -> list[dict]:
 
 
 # ---------------------------------------------------------------- text helpers
+_FOLD_CACHE_MAX_LEN = 300          # names / short strings are cached (merge compares millions of name pairs); page texts not
+
+
 def fold(s: str | None) -> str:
     """Lower-case, NFKC, umlauts transliterated, single spaces."""
+    if s is not None and len(s) <= _FOLD_CACHE_MAX_LEN:
+        return _fold_cached(s)
+    return _fold(s)
+
+
+@functools.lru_cache(maxsize=400_000)
+def _fold_cached(s: str) -> str:
+    return _fold(s)
+
+
+def _fold(s: str | None) -> str:
     s = core.norm(s).lower()
     for a, b in (('ä', 'ae'), ('ö', 'oe'), ('ü', 'ue'), ('ß', 'ss')):
         s = s.replace(a, b)
