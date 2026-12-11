@@ -393,7 +393,9 @@ def privacy_scan(text: str, db) -> list[str]:
                 if n >= 5:
                     return
     check('lead name', (r[0] for r in db.execute('SELECT name FROM leads')))
-    check('person', (r[0] for r in db.execute('SELECT person FROM contacts WHERE person IS NOT NULL')))
+    # persons: only full names (2+ tokens); a lone first name also occurs in place names ("Sankt Sebastian", 11 Dec 2026)
+    check('person', (r[0] for r in db.execute('SELECT person FROM contacts WHERE person IS NOT NULL')
+                     if len(re.findall(r'[a-zäöüß0-9]+', (r[0] or '').lower())) >= 2))
     check('e-mail', (r[0] for r in db.execute("SELECT general_email FROM leads WHERE general_email!=''")), 6, True)
     check('e-mail', (r[0] for r in db.execute("SELECT value FROM channels WHERE kind='email'")), 6, True)
     check('website', (core.domain(r[0]) for r in db.execute("SELECT website FROM leads WHERE website!=''")), 6, True)

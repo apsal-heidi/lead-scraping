@@ -288,10 +288,13 @@ def connect(path: Path | str = DB_PATH, isolation_level: str | None = '') -> sql
     """isolation_level: '' (default, deferred) or 'IMMEDIATE': an implicit transaction then starts with BEGIN IMMEDIATE and
     waits on busy_timeout instead of failing on a read-to-write upgrade (batch threads of the runner, LS_INFLIGHT>1)."""
     Path(path).parent.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(path, timeout=120, isolation_level=isolation_level)
+    # batch-thread connections (IMMEDIATE) wait up to 10 min: the other batch may hold the write lock for minutes
+    # (discover of a big city writes thousands of rows in one transaction; 'database is locked' on 11 Dec 2026)
+    bt = 600 if isolation_level == 'IMMEDIATE' else 120
+    db = sqlite3.connect(path, timeout=bt, isolation_level=isolation_level)
     db.row_factory = sqlite3.Row
     db.execute('PRAGMA journal_mode=WAL')
-    db.execute('PRAGMA busy_timeout=120000')
+    db.execute(f'PRAGMA busy_timeout={bt * 1000}')
     db.executescript(SCHEMA)
     # migrations for DBs created before a column existed
     cols = {r[1] for r in db.execute('PRAGMA table_info(usage)')}

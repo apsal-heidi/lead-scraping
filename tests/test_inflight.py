@@ -448,3 +448,17 @@ def test_drain_open_leaves_jobs_owned_by_another_batch_thread(db, monkeypatch, t
     finally:
         core.BATCH_CTX.key = None
         batchrun._release(j)
+
+
+def test_step_retried_when_database_is_locked(db, tmp_path, monkeypatch):
+    import sqlite3
+    monkeypatch.setattr(runplan.time, 'sleep', lambda s: None)
+    calls = []
+
+    def qualify(ctx):
+        calls.append(ctx.batch_key)
+        if calls.count(ctx.batch_key) == 1:
+            raise sqlite3.OperationalError('database is locked')
+        return {'ok': True}
+    r = make(db, tmp_path, {'qualify': qualify}, inflight=1)
+    assert r.run(wave=1, batches=1)['state'] == 'ok' and calls == ['w1-b01', 'w1-b01']

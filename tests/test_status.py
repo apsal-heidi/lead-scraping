@@ -240,3 +240,10 @@ def test_custom_batch_finished_before_run_start_is_hidden(db, tmp_path):
     runplan.ctl_set(db, 'run_started_at', '2026-12-10T17:00:00+00:00')
     db.commit()
     assert any(b['key'] == 'rehearsal' for b in status.build(db)['batches'])         # finished during this run: listed
+
+
+def test_privacy_scan_single_first_name_is_not_a_person_hit(db):
+    populated(db)
+    db.execute("INSERT INTO contacts(id, lead_id, person) VALUES ('c-x', (SELECT id FROM leads LIMIT 1), 'Sebastian')")
+    db.commit()
+    assert status.privacy_scan(json.dumps({'cities': ['Sankt Sebastian']}), db) == []

@@ -73,7 +73,8 @@ DIRECTORIES_FULL = True                 # complete member lists in the productio
 # Threads per step (10 Dec 2026: OpenAI gpt-5.4-mini limit 30k RPM measured, <0.2% used at 8 workers). Env override LS_WORKERS_<NAME>.
 WORKERS = {name: int(os.environ.get(f'LS_WORKERS_{name.upper()}', n))
            for name, n in (('find_website', 32), ('crawl', 16), ('deep', 24), ('sync', 32))}
-FILL_MAX_CALLS = 60                     # web searches per city for the gap fill (pipeline default)
+FILL_MAX_CALLS = 60
+LOCK_RETRIES = 3                        # a step that fails with 'database is locked' is retried (steps are idempotent)                     # web searches per city for the gap fill (pipeline default)
 
 # usage.step prefixes -> runner step (for cost estimates); anything else counts only in the pilot total
 USAGE_STEP = (('search.discovery', 'fill'), ('classify_names', 'classify'), ('extract_qualify', 'qualify'),
@@ -759,7 +760,19 @@ class Runner:
                     ctx.guard = self.guard = self._make_guard(left, batch, batch_started)
                     if self.stop:
                         self.guard.reason = 'stop requested'
-                report = self.adapters[step](ctx) or {}
+                for attempt in range(LOCK_RETRIES + 1):
+                    try:
+                        report = self.adapters[step](ctx) or {}
+                        break
+                    except sqlite3.OperationalError as e:    # the other batch held the write lock too long
+                        if 'locked' not in str(e) or attempt == LOCK_RETRIES:
+                            raise
+                        try:
+                            db.rollback()
+                        except Exception:  # noqa: BLE001
+                            pass
+                        self.out(f'{key}/{step}: database is locked, retry {attempt + 1}/{LOCK_RETRIES} in 30 s')
+                        time.sleep(30)
             g = (report.get('guard') if isinstance(report, dict) else None) or {}
             if g.get('stopped'):
                 status = 'interrupted'
