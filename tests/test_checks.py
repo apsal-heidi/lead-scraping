@@ -665,3 +665,15 @@ def test_repair_never_waits_for_write_lock_inside_a_transaction(tmp_path, monkey
     monkeypatch.setattr(core, 'write_lock', CheckedLock())
     assert roles.repair(db, log=lambda s: None)['contacts'] == 3
     assert bad and not any(bad) and not db.in_transaction
+
+
+def test_kpi_patterns_are_lowercase_so_case_free_matching_is_exact():
+    """kpi_score matches the KPI patterns without re.I on lowercased text: valid only while the patterns hold no
+    uppercase literal or uppercase escape (\\D, \\W, \\S, \\B would change meaning when lowercased)."""
+    import re
+    from lead_scraper import extract
+    for rx in (extract.KPI_STRONG_RE, extract.KPI_WEAK_RE):
+        assert not re.findall(r'\\[A-Z]', rx.pattern)
+        assert not any(c.isupper() for c in re.sub(r'\\.', '', rx.pattern))
+    assert extract.kpi_score('HEIZKOSTEN und Betriebskosten, 120 Wohnungen') == \
+        extract.kpi_score('heizkosten und betriebskosten, 120 wohnungen') > 0

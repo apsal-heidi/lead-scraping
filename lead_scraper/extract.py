@@ -11,6 +11,7 @@ Model calls run in worker threads; every DB read/write stays on the caller's thr
 """
 from __future__ import annotations
 
+import functools
 import json
 import os
 import re
@@ -138,10 +139,19 @@ HEAD_CHARS = 1500           # page head kept for identity / date
 SECTION_AFTER = 2           # blocks kept after a matching block
 
 
+# Same patterns without re.I, matched on lowercased text: all KPI patterns are lowercase (no uppercase escapes, see
+# test), and case-insensitive alternation of 100+ branches is ~2x slower in Python's re (11 Dec 2026, input prep was
+# CPU-bound with two batches in one process).
+_KPI_STRONG_LC = re.compile(KPI_STRONG_RE.pattern)
+_KPI_WEAK_LC = re.compile(KPI_WEAK_RE.pattern)
+
+
+@functools.lru_cache(maxsize=200_000)
 def kpi_score(text: str) -> int:
-    text = text.replace('\u00ad', '')                 # soft hyphens split keywords ("Be\u00adtriebskosten")
-    return 3 * len(set(m.group(0).lower() for m in KPI_STRONG_RE.finditer(text))) + \
-        len(set(m.group(0).lower() for m in KPI_WEAK_RE.finditer(text)))
+    """Pure function of the text, cached (called ~2x per block: drop_reason, clean_blocks, relevance_score)."""
+    text = text.replace('\u00ad', '').lower()        # soft hyphens split keywords ("Be\u00adtriebskosten")
+    return 3 * len(set(m.group(0) for m in _KPI_STRONG_LC.finditer(text))) + \
+        len(set(m.group(0) for m in _KPI_WEAK_LC.finditer(text)))
 
 
 def select_blocks(lines: list[str], room: int) -> list[int]:
@@ -216,6 +226,9 @@ NAV_WORDS = {
     'newsletter', 'weiter', 'vor', 'schließen', 'öffnen', 'navigation', 'hauptnavigation', 'mobile navigation',
     'barrierefreiheit', 'haftungsausschluss', 'urheberrecht', 'haftung für links', 'haftung für inhalte',
     'startseite | impressum | datenschutz', 'nachricht', 'anrede', 'name', 'e-mail', 'telefon', 'senden'}
+# built once (was rebuilt per block: ~10% of input prep time)
+_NAV_RUN_RE = re.compile(r'(\W*(' + '|'.join(re.escape(w) for w in sorted(NAV_WORDS, key=len, reverse=True))
+                         + r')\W*)+', re.I)
 SOCIAL_RE = re.compile(r'facebook|instagram|linkedin|xing|twitter|youtube|whatsapp|pinterest|tiktok|'
                        r'\bteilen\b|\bshare\b|folgen sie uns|follow us|\bdrucken\b|\bmerken\b', re.I)
 COPY_RE = re.compile(r'^\W*(©|\(c\)|copyright)|alle rechte vorbehalten|all rights reserved|realisiert (von|durch)|'
@@ -227,6 +240,7 @@ def _norm_key(text: str) -> str:
     return re.sub(r'\W+', ' ', text.replace('­', '')).strip().casefold()
 
 
+@functools.lru_cache(maxsize=200_000)
 def block_protected(text: str) -> bool:
     """Blocks cleanup must never drop: phone, e-mail, address, role words, any KPI keyword."""
     t = text.replace('­', '')
@@ -243,8 +257,7 @@ def drop_reason(text: str) -> str | None:
     if block_protected(t):
         return None
     k = _norm_key(t)
-    if k in NAV_WORDS or (len(t) <= 60 and re.fullmatch(r'(\W*(' + '|'.join(
-            re.escape(w) for w in sorted(NAV_WORDS, key=len, reverse=True)) + r')\W*)+', k + ' ', re.I)):
+    if k in NAV_WORDS or (len(t) <= 60 and _NAV_RUN_RE.fullmatch(k + ' ')):
         return 'nav'
     if len(t) <= 2000 and COOKIE_RE.search(t) and COOKIE_ACT_RE.search(t):
         return 'cookie'
