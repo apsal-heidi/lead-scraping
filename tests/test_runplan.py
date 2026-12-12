@@ -754,3 +754,58 @@ def test_stop_does_not_wait_for_a_running_backup(db, tmp_path):
     r._finish_backups()
     assert time.monotonic() - t < 1.0
     assert r.backups.thread.daemon
+
+
+def _spend_rows(db):
+    db.execute("INSERT INTO usage(at,step,model,cost_usd) VALUES(?,?,?,?)", (core.now(), 'x', 'm', 1.0))
+    db.commit()
+
+
+def test_clean_stop_and_resume_keep_run_started_at_and_budget(db, tmp_path):
+    f, r = setup_runner(db, tmp_path, budget_usd=100)
+    ad = f.adapters()
+
+    def spend(ctx):
+        _spend_rows(db)
+        return {}
+    ad['discover'] = spend
+    r.adapters = ad
+    r.on_step = lambda run: (run.run_dir / 'STOP').write_text('') if len(f.calls) == 2 else None
+    assert r.run(wave=1, batches=1)['state'] == 'stopped'
+    assert runplan.ctl_get(db, 'state') == 'stopped'
+    started, rid = runplan.ctl_get(db, 'run_started_at'), runplan.ctl_get(db, 'run_id')
+    spent = runplan.spent_since(db, started)
+    assert spent >= 1
+    r.on_step = None
+    r.run(wave=1, batches=1, new_run=False)                      # `resume`
+    assert runplan.ctl_get(db, 'run_started_at') == started and runplan.ctl_get(db, 'run_id') == rid
+    assert runplan.spent_since(db, runplan.ctl_get(db, 'run_started_at')) >= spent
+    r2 = runplan.Runner(db, run_dir=tmp_path / 'run', adapters=ad, out=lambda *a: None)
+    db.execute("UPDATE run_state SET status='pending'"); runplan.ctl_set(db, 'state', 'stopped'); db.commit()
+    r2.run(wave=1, batches=1)                                    # plain `run` after a stop is the same run too
+    assert runplan.ctl_get(db, 'run_started_at') == started
+
+
+def test_run_after_done_starts_a_new_run(db, tmp_path):
+    f, r = setup_runner(db, tmp_path)
+    runplan.ctl_set(db, 'run_started_at', '2026-01-01T00:00:00+00:00')
+    runplan.ctl_set(db, 'state', 'done')
+    db.commit()
+    r.run(wave=1, batches=1)
+    assert runplan.ctl_get(db, 'run_started_at') > '2026-01-01T00:00:00+00:00'
+
+
+def test_new_run_flag_resets_and_resume_never_does(db, tmp_path):
+    f, r = setup_runner(db, tmp_path)
+    old = '2026-01-01T00:00:00+00:00'
+    runplan.ctl_set(db, 'run_started_at', old)
+    runplan.ctl_set(db, 'state', 'stopped')
+    db.commit()
+    r.run(wave=1, batches=1, new_run=False)
+    assert runplan.ctl_get(db, 'run_started_at') == old
+    runplan.ctl_set(db, 'state', 'stopped')
+    db.commit()
+    r.run(wave=1, batches=1, new_run=True)
+    assert runplan.ctl_get(db, 'run_started_at') > old
+    with pytest.raises(SystemExit):
+        runplan.main(['resume', '--new-run'])

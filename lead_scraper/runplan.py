@@ -871,7 +871,9 @@ class Runner:
 
     # ---- main loop
     def run(self, wave: int | None = None, batches: int | None = None, until_step: str | None = None,
-            dry_run: bool = False, custom: list[dict] | None = None) -> dict:
+            dry_run: bool = False, custom: list[dict] | None = None, new_run: bool | None = None) -> dict:
+        """new_run: True = always start a fresh run (budget base and dashboard totals restart); False (`resume`) = never,
+        unless no run exists yet; None (`run`) = fresh only after a finished run (state None/''/idle/done)."""
         db = self.db
         if until_step and until_step not in STEP_NAMES:
             raise ValueError(f'unknown step {until_step!r}; steps: {", ".join(STEP_NAMES)}')
@@ -885,7 +887,10 @@ class Runner:
             return {'batches': 0}
         if dry_run:
             return self.dry_run(todo[:batches] if batches else todo, until_step)
-        if not ctl_get(db, 'run_started_at') or ctl_get(db, 'state') in (None, '', 'idle', 'done', 'stopped'):
+        # A stopped / paused / failed / crashed ('running') run that is started again is the SAME run: run_started_at is
+        # the base of the global budget guard and the dashboard totals and must survive a clean stop.
+        if (not ctl_get(db, 'run_started_at') or new_run
+                or (new_run is None and ctl_get(db, 'state') in (None, '', 'idle', 'done'))):
             ctl_set(db, 'run_started_at', core.now())
             ctl_set(db, 'run_id', core.ident('run', core.now()))
         self.stop = False
@@ -1276,6 +1281,10 @@ def _stack_dumps(run_dir: Path) -> None:
 _STACK_FILE = None
 
 
+def _new_run(a) -> bool | None:
+    return False if a.cmd == 'resume' else (True if a.new_run else None)
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog='lead_scraper.runplan')
     p.add_argument('cmd', choices=['plan', 'status', 'run', 'resume', 'skip', 'retry', 'final-export', 'check-osm'])
@@ -1297,10 +1306,16 @@ def main(argv=None) -> int:
     p.add_argument('--states', help='final-export: comma list of Bundesländer')
     p.add_argument('--sample', type=int, help='final-export: only the A/B/C test mix of N leads per state')
     p.add_argument('--refresh', action='store_true', help='plan: download the Destatis file again')
+    p.add_argument('--new-run', action='store_true',
+                   help='run: start a fresh run: the global budget (--budget-usd) and the dashboard totals count from now. '
+                        'Without it a run continues the earlier one after stopped/paused/failed/crashed (and `resume` never '
+                        'resets); only a run after state idle/done starts fresh')
     p.add_argument('--no-backup', action='store_true', help='run: no DB backups after batches / waves / daily')
     p.add_argument('--directories-rerun', action='store_true', help='run: fetch the national association lists again')
     p.add_argument('--county', default=CHECK_OSM_COUNTY, help='check-osm: 5-digit county AGS (default Kreis Mettmann)')
     a = p.parse_args(argv)
+    if a.new_run and a.cmd != 'run':
+        p.error('--new-run is only valid with `run` (resume always continues the same run)')
     db = core.connect()
     ensure(db)
     if a.cmd == 'plan':
@@ -1349,7 +1364,7 @@ def main(argv=None) -> int:
             if not a.dry_run:
                 ctl_set(db, f'custom:{name}', ','.join(slugs))
     if a.dry_run:
-        runner.run(a.wave, a.batches, a.until_step, dry_run=True, custom=custom)
+        runner.run(a.wave, a.batches, a.until_step, dry_run=True, custom=custom, new_run=_new_run(a))
         return 0
     lock = _lock(runner.run_dir)
     _stack_dumps(runner.run_dir)
@@ -1362,7 +1377,7 @@ def main(argv=None) -> int:
     signal.signal(signal.SIGINT, handler)
     signal.signal(signal.SIGTERM, handler)
     try:
-        res = runner.run(a.wave, a.batches, a.until_step, custom=custom)
+        res = runner.run(a.wave, a.batches, a.until_step, custom=custom, new_run=_new_run(a))
     finally:
         lock.unlink(missing_ok=True)
         _final_status(runner)
