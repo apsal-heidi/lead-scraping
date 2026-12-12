@@ -23,6 +23,7 @@ from types import SimpleNamespace
 
 from . import core
 from . import checks
+from . import prepool
 from .checks import Ctx, Page, check_output
 from .core import EXTRACT_MODEL, QUALIFY_MODEL, ident, jdump, log_usage, norm, now, rows
 from .prompts import FIELD_GUIDE, text_format
@@ -506,7 +507,8 @@ def prepare(db, lead_id: str, page_ids=None, pass_: str = 'qualify', today: date
         refs = None
     if deep_mode == 'unsent':
         kw['skip_ids'] = sent_block_ids(db, [p['id'] for p in pages])
-    text, ctx_pages = build_input(lead[0], pages, refs, **kw)
+    text, ctx_pages = prepool.run(build_input, lead[0], pages, refs, **kw,
+                                  size=sum(len(p.get('blocks_json') or '') for p in pages))
     if pass_ == 'deep':
         text += DEEP_CONTACT_RULE
         if page_ids is not None:

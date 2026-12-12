@@ -55,6 +55,7 @@ import requests
 import tldextract
 
 from . import core
+from . import prepool
 
 CACHE_DIR = core.CACHE / 'http'
 TIMEOUT = (10, 20)                 # connect, read (seconds)
@@ -1811,6 +1812,27 @@ def _is_pdf(res: FetchResult) -> bool:
     return 'pdf' in ct or res.body[:5] == b'%PDF-' or (is_pdf_url(res.final_url) and 'html' not in ct)
 
 
+def _html_page(body: bytes, ct: str, final_url: str, status: int, fetched_at: str, kind: str,
+               keep_footer: bool) -> Page:
+    """Pure-CPU part of build_page for HTML (runs in the prepool worker process when large)."""
+    html = decode_html(body, ct)
+    doc_raw = parse_html(html)
+    links = extract_links(doc_raw, final_url)
+    title = page_title(doc_raw)
+    refresh_to = meta_refresh(doc_raw, final_url)
+    blocks = html_to_blocks(html, keep_footer=keep_footer)
+    full_text = '\n'.join(b['text'] for b in blocks)
+    js_only = looks_js_only(doc_raw, blocks)
+    thin_home = kind == 'home' and len(blocks) < RENDER_HOME_BLOCKS and script_heavy(doc_raw)
+    pd, src = page_dating(kind, full_text, doc_raw, html)
+    page = Page(url=final_url, kind=kind, status=status, fetched_at=fetched_at, blocks=blocks,
+                page_date=pd, page_date_source=src, links=links, title=title,
+                js_only=js_only, needs_render=js_only or thin_home, refresh_to=refresh_to,
+                frames=[normalize_url(urljoin(final_url, fr.get('src'))) for fr in doc_raw.iter('frame', 'iframe')
+                        if fr.get('src') and not fr.get('src').strip().lower().startswith(('javascript:', 'data:', 'about:'))])
+    return page
+
+
 def build_page(res: FetchResult, kind: str, keep_footer: bool = False) -> tuple[Page | None, str | None]:
     """FetchResult -> Page (or None, error)."""
     if not res.ok:
@@ -1831,21 +1853,8 @@ def build_page(res: FetchResult, kind: str, keep_footer: bool = False) -> tuple[
         pd, src = page_dating(kind, text)
         return Page(url=res.final_url, kind=kind, status=res.status, fetched_at=res.fetched_at, blocks=blocks,
                     page_date=pd, page_date_source=src), None
-    html = decode_html(res.body, ct)
-    doc_raw = parse_html(html)
-    links = extract_links(doc_raw, res.final_url)
-    title = page_title(doc_raw)
-    refresh_to = meta_refresh(doc_raw, res.final_url)
-    blocks = html_to_blocks(html, keep_footer=keep_footer)
-    full_text = '\n'.join(b['text'] for b in blocks)
-    js_only = looks_js_only(doc_raw, blocks)
-    thin_home = kind == 'home' and len(blocks) < RENDER_HOME_BLOCKS and script_heavy(doc_raw)
-    pd, src = page_dating(kind, full_text, doc_raw, html)
-    page = Page(url=res.final_url, kind=kind, status=res.status, fetched_at=res.fetched_at, blocks=blocks,
-                page_date=pd, page_date_source=src, links=links, title=title,
-                js_only=js_only, needs_render=js_only or thin_home, refresh_to=refresh_to,
-                frames=[normalize_url(urljoin(res.final_url, fr.get('src'))) for fr in doc_raw.iter('frame', 'iframe')
-                        if fr.get('src') and not fr.get('src').strip().lower().startswith(('javascript:', 'data:', 'about:'))])
+    page = prepool.run(_html_page, res.body, ct, res.final_url, res.status, res.fetched_at, kind, keep_footer,
+                      size=len(res.body))
     return page, None
 
 
