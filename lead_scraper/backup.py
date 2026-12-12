@@ -31,6 +31,11 @@ DB_PATH = Path(os.environ.get("LEAD_DB", ROOT / "data" / "leads.sqlite"))
 BACKUP_DIR = ROOT / "data" / "backups"
 REMOTE = "heididrive:lead-scraper-backups"
 KEEP_LAST = 7
+# Work dir in RAM: the WSL virtual disk grows with every write even when files are deleted, so the ~1.6 GB temp
+# snapshot and the .gz are built in /dev/shm when memory allows. LS_BACKUP_TMP=<dir> picks a work dir, =disk forces disk.
+SHM_BASE = Path("/dev/shm")
+SHM_PREFIX = "leadbk-"
+STALE_SECONDS = 6 * 3600
 NAME_RE = re.compile(r"^leads-(\d{8}T\d{6}Z)(?:-(.+))?\.sqlite\.gz$")
 
 
@@ -80,18 +85,83 @@ def safe_name(s: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "-", s).strip("-")
 
 
+def _mem_available() -> int | None:
+    """MemAvailable from /proc/meminfo in bytes (None if unreadable)."""
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def _clean_stale(out_dir: Path, now: float | None = None) -> None:
+    """Remove leftovers of killed runs: /dev/shm/<prefix>* dirs and .snap-*/*.part files in out_dir, older than 6 h."""
+    cutoff = (now if now is not None else time.time()) - STALE_SECONDS
+    try:
+        for d in SHM_BASE.glob(SHM_PREFIX + "*"):
+            try:
+                if d.stat().st_mtime < cutoff:
+                    shutil.rmtree(d, ignore_errors=True) if d.is_dir() else d.unlink()
+            except OSError:
+                pass
+    except OSError:
+        pass
+    if out_dir.is_dir():
+        for pat in (".snap-*", "*.part"):
+            for p in out_dir.glob(pat):
+                try:
+                    if p.is_file() and p.stat().st_mtime < cutoff:
+                        p.unlink()
+                except OSError:
+                    pass
+
+
+def _make_workdir(db_path: Path) -> tuple[Path | None, str]:
+    """(private temp dir, label) for RAM mode, or (None, 'disk') for the classic on-disk behaviour."""
+    env = os.environ.get("LS_BACKUP_TMP", "").strip()
+    if env.lower() == "disk":
+        return None, "disk"
+    if env:
+        base = Path(env)
+        base.mkdir(parents=True, exist_ok=True)
+        return Path(tempfile.mkdtemp(prefix=SHM_PREFIX, dir=base)), f"tmp:{base}"
+    if not SHM_BASE.is_dir():
+        return None, "disk"
+    avail = _mem_available()
+    try:
+        size = db_path.stat().st_size
+    except OSError:
+        return None, "disk"
+    if avail is None or avail < 2 * size + (1 << 30):
+        return None, "disk"
+    try:
+        d = Path(tempfile.mkdtemp(prefix=SHM_PREFIX, dir=SHM_BASE))
+    except OSError:
+        return None, "disk"
+    os.chmod(d, 0o700)
+    return d, "ram"
+
+
 def snapshot(db_path: str | Path = DB_PATH, tag: str | None = None, out_dir: str | Path | None = None,
-             now: datetime | None = None) -> Path:
-    """Online-backup the DB into a temp file, gzip it, delete the temp file, return the .gz path."""
+             now: datetime | None = None, work_dir: str | Path | None = None) -> Path:
+    """Online-backup the DB into a temp file, gzip it, delete the temp file, return the .gz path.
+
+    With work_dir (RAM mode) the temp snapshot and the .gz live there and out_dir is not touched."""
     db_path = Path(db_path)
     out_dir = Path(out_dir) if out_dir else BACKUP_DIR
     if not db_path.exists():
         raise BackupError(f"database not found: {db_path}")
-    out_dir.mkdir(parents=True, exist_ok=True)
     size = db_path.stat().st_size
-    free = shutil.disk_usage(out_dir).free
-    if free < 2 * size:
-        raise BackupError(f"not enough free disk space: {free / 1e6:.0f} MB free, need {2 * size / 1e6:.0f} MB")
+    if work_dir is None:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        free = shutil.disk_usage(out_dir).free
+        if free < 2 * size:
+            raise BackupError(f"not enough free disk space: {free / 1e6:.0f} MB free, need {2 * size / 1e6:.0f} MB")
+    else:
+        out_dir = Path(work_dir)
     ts = (now or datetime.now(timezone.utc)).strftime("%Y%m%dT%H%M%SZ")
     name = f"leads-{ts}" + (f"-{safe_name(tag)}" if tag and safe_name(tag) else "") + ".sqlite.gz"
     final = out_dir / name
@@ -128,8 +198,9 @@ def remote_files(remote: str = REMOTE) -> list[dict]:
         raise BackupError(f"unreadable rclone listing: {e}") from e
 
 
-def upload(path: str | Path, remote: str = REMOTE, retries: int = 3, wait: float = 5.0) -> None:
-    """rclone copy with retries, verify remote size, then keep only the newest local .gz."""
+def upload(path: str | Path, remote: str = REMOTE, retries: int = 3, wait: float = 5.0,
+           keep_newest: bool = True) -> None:
+    """rclone copy with retries, verify remote size, then keep only the newest local .gz (unless keep_newest=False)."""
     path = Path(path)
     check_remote(remote)
     last = ""
@@ -138,7 +209,8 @@ def upload(path: str | Path, remote: str = REMOTE, retries: int = 3, wait: float
         if r.returncode == 0:
             match = [f for f in remote_files(remote) if f.get("Name") == path.name]
             if match and match[0].get("Size") == path.stat().st_size:
-                _keep_newest_local(path)
+                if keep_newest:
+                    _keep_newest_local(path)
                 return
             last = "remote size mismatch or file missing after copy"
         else:
@@ -209,25 +281,56 @@ def restore(name: str, to: str | Path, remote: str = REMOTE, force: bool = False
     return to
 
 
+def _rescue_or_drop(gz: Path, out_dir: Path) -> str:
+    """Failed upload in RAM mode: move the .gz to out_dir if the disk has room (>= 2x its size), else delete it."""
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        if shutil.disk_usage(out_dir).free >= 2 * gz.stat().st_size:
+            shutil.move(str(gz), str(out_dir / gz.name))
+            return f"snapshot kept locally: {out_dir / gz.name}"
+    except OSError:
+        pass
+    gz.unlink(missing_ok=True)
+    return "snapshot deleted (not enough disk space to keep it)"
+
+
 def run(tag: str | None = None, wave: int | None = None, db_path: str | Path = DB_PATH,
         remote: str = REMOTE, out_dir: str | Path | None = None) -> int:
     """snapshot + upload + prune. Returns 0 on success, non-zero otherwise. Never raises."""
+    work: Path | None = None
+    mode = "disk"
     try:
+        out = Path(out_dir) if out_dir else BACKUP_DIR
         check_remote(remote)  # fail fast, before spending disk/time
+        _clean_stale(out)
         full_tag = tag or (f"w{wave}" if wave else None)
         if tag and wave and not wave_of(tag):
             full_tag = f"w{wave}-{tag}"
-        path = snapshot(db_path, full_tag, out_dir)
-        upload(path, remote)
+        work, mode = _make_workdir(Path(db_path))
+        if work is None:
+            path = snapshot(db_path, full_tag, out_dir)
+            upload(path, remote)
+        else:
+            path = snapshot(db_path, full_tag, out, work_dir=work)  # uncompressed snapshot already deleted here
+            try:
+                upload(path, remote, keep_newest=False)
+            except BackupError as e:
+                raise BackupError(f"{e}; {_rescue_or_drop(path, out)}") from e
+            path.unlink(missing_ok=True)
+            for p in out.glob("leads-*.sqlite.gz"):  # already on Drive
+                p.unlink(missing_ok=True)
         prune(remote)
-        print(f"backup ok: {path.name}")
+        print(f"backup ok: {path.name} (work dir: {mode})")
         return 0
     except BackupError as e:
-        print(f"backup FAILED: {e}", file=sys.stderr)
+        print(f"backup FAILED (work dir: {mode}): {e}", file=sys.stderr)
         return 2
     except Exception as e:  # never break the pipeline
-        print(f"backup FAILED (unexpected): {type(e).__name__}: {e}", file=sys.stderr)
+        print(f"backup FAILED (unexpected, work dir: {mode}): {type(e).__name__}: {e}", file=sys.stderr)
         return 3
+    finally:
+        if work is not None:
+            shutil.rmtree(work, ignore_errors=True)
 
 
 run_safe = run

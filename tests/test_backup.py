@@ -2,7 +2,9 @@ import gzip
 import json
 import shutil
 import sqlite3
+import os
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -41,6 +43,15 @@ class FakeRclone:
         if cmd == "copyto":
             shutil.copy(self.dir / args[1].split("/")[-1], args[2]); return cp()
         return cp(1, err="unknown")
+
+
+@pytest.fixture(autouse=True)
+def _disk_by_default(monkeypatch, tmp_path):
+    """Old tests exercise the on-disk path; RAM tests override. Never touch the real /dev/shm."""
+    monkeypatch.setenv("LS_BACKUP_TMP", "disk")
+    shm = tmp_path / "shm"; shm.mkdir()
+    monkeypatch.setattr(backup, "SHM_BASE", shm)
+    return shm
 
 
 @pytest.fixture
@@ -123,3 +134,117 @@ def test_restore(tmp_path, fake):
     out = backup.restore(name, tmp_path / "new.sqlite", live_db=live)
     assert sqlite3.connect(out).execute("select count(*) from t").fetchone()[0] == 50
     assert live.read_bytes() == b"live"
+
+
+# ---------------------------------------------------------------- RAM work dir
+
+@pytest.fixture
+def ram(monkeypatch, _disk_by_default):
+    monkeypatch.delenv("LS_BACKUP_TMP")
+    monkeypatch.setattr(backup, "_mem_available", lambda: 10 * 2**30)
+    return _disk_by_default
+
+
+def test_workdir_choice(tmp_path, monkeypatch, ram):
+    db = tmp_path / "a.sqlite"; make_db(db)
+    w, label = backup._make_workdir(db)
+    assert label == "ram" and w.parent == ram and w.name.startswith(backup.SHM_PREFIX)
+    assert (w.stat().st_mode & 0o777) == 0o700
+    monkeypatch.setattr(backup, "_mem_available", lambda: 1000)
+    assert backup._make_workdir(db) == (None, "disk")
+    monkeypatch.setattr(backup, "_mem_available", lambda: None)
+    assert backup._make_workdir(db) == (None, "disk")
+    monkeypatch.setattr(backup, "_mem_available", lambda: 10 * 2**30)
+    monkeypatch.setenv("LS_BACKUP_TMP", "disk")
+    assert backup._make_workdir(db) == (None, "disk")
+    monkeypatch.delenv("LS_BACKUP_TMP")
+    monkeypatch.setattr(backup, "SHM_BASE", tmp_path / "nonexistent")
+    assert backup._make_workdir(db) == (None, "disk")
+
+
+def test_workdir_env_dir(tmp_path, monkeypatch, ram):
+    db = tmp_path / "a.sqlite"; make_db(db)
+    monkeypatch.setenv("LS_BACKUP_TMP", str(tmp_path / "custom"))
+    w, label = backup._make_workdir(db)
+    assert w.parent == tmp_path / "custom" and label.startswith("tmp:")
+
+
+def test_ram_run_leaves_nothing(tmp_path, fake, ram, capsys):
+    db = tmp_path / "a.sqlite"; make_db(db)
+    bk = tmp_path / "bk"; bk.mkdir()
+    old = bk / "leads-20200101T000000Z.sqlite.gz"; old.write_bytes(b"x")
+    assert backup.run("w1", None, db, out_dir=bk) == 0
+    assert "work dir: ram" in capsys.readouterr().out
+    assert list(ram.iterdir()) == []
+    assert list(bk.iterdir()) == []          # no .gz locally, old one removed
+    names = [f.name for f in fake.dir.iterdir()]
+    assert len(names) == 1
+    raw = tmp_path / "r.sqlite"
+    raw.write_bytes(gzip.open(fake.dir / names[0]).read())
+    assert sqlite3.connect(raw).execute("select count(*) from t").fetchone()[0] == 50
+
+
+def test_disk_fallback_and_forced_disk(tmp_path, fake, ram, monkeypatch, capsys):
+    db = tmp_path / "a.sqlite"; make_db(db)
+    bk = tmp_path / "bk"
+    monkeypatch.setattr(backup, "_mem_available", lambda: 10)
+    assert backup.run("w1", None, db, out_dir=bk) == 0
+    assert "work dir: disk" in capsys.readouterr().out
+    assert len(list(bk.glob("*.gz"))) == 1
+    monkeypatch.setattr(backup, "_mem_available", lambda: 10 * 2**30)
+    monkeypatch.setenv("LS_BACKUP_TMP", "disk")
+    assert backup.run("w2", None, db, out_dir=bk) == 0
+    assert "work dir: disk" in capsys.readouterr().out
+
+
+def test_ram_failed_upload_moves_gz_to_backups(tmp_path, fake, ram, monkeypatch, capsys):
+    monkeypatch.setattr(backup.time, "sleep", lambda s: None)
+    db = tmp_path / "a.sqlite"; make_db(db)
+    bk = tmp_path / "bk"
+    fake.fail_copy = 99
+    assert backup.run("w1", None, db, out_dir=bk) != 0
+    assert "kept locally" in capsys.readouterr().err
+    assert list(ram.iterdir()) == []
+    gz = list(bk.glob("*.sqlite.gz"))
+    assert len(gz) == 1
+    assert gzip.open(gz[0]).read(15) == b"SQLite format 3"
+
+
+def test_ram_failed_upload_no_disk_room_deletes(tmp_path, fake, ram, monkeypatch, capsys):
+    monkeypatch.setattr(backup.time, "sleep", lambda s: None)
+    db = tmp_path / "a.sqlite"; make_db(db)
+    bk = tmp_path / "bk"
+    fake.fail_copy = 99
+    monkeypatch.setattr(shutil, "disk_usage", lambda p: shutil._ntuple_diskusage(10**9, 10**9, 0))
+    assert backup.run("w1", None, db, out_dir=bk) != 0
+    assert "deleted" in capsys.readouterr().err
+    assert list(ram.iterdir()) == [] and list(bk.glob("*.gz")) == []
+
+
+def test_ram_exception_midway_cleans_workdir(tmp_path, fake, ram, monkeypatch):
+    db = tmp_path / "a.sqlite"; make_db(db)
+    def boom(*a, **k): raise RuntimeError("x")
+    monkeypatch.setattr(backup, "upload", boom)
+    assert backup.run("w1", None, db, out_dir=tmp_path / "bk") == 3
+    assert list(ram.iterdir()) == []
+    monkeypatch.setattr(backup, "upload", lambda *a, **k: (_ for _ in ()).throw(KeyboardInterrupt()))
+    with pytest.raises(KeyboardInterrupt):
+        backup.run("w1", None, db, out_dir=tmp_path / "bk")
+    assert list(ram.iterdir()) == []
+
+
+def test_stale_cleanup(tmp_path, fake, ram):
+    db = tmp_path / "a.sqlite"; make_db(db)
+    bk = tmp_path / "bk"; bk.mkdir()
+    old = time.time() - 7 * 3600
+    stale_dir = ram / (backup.SHM_PREFIX + "old"); stale_dir.mkdir(); (stale_dir / "f").write_text("x")
+    fresh_dir = ram / (backup.SHM_PREFIX + "new"); fresh_dir.mkdir()
+    other = ram / "unrelated"; other.mkdir()
+    s1 = bk / ".snap-abc.sqlite"; s1.write_text("x")
+    s2 = bk / "leads-1.sqlite.gz.part"; s2.write_text("x")
+    s3 = bk / ".snap-fresh.sqlite"; s3.write_text("x")
+    for p in (stale_dir, other, s1, s2):
+        os.utime(p, (old, old))
+    backup._clean_stale(bk)
+    assert not stale_dir.exists() and fresh_dir.exists() and other.exists()
+    assert not s1.exists() and not s2.exists() and s3.exists()
