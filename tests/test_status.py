@@ -258,3 +258,14 @@ def test_privacy_scan_one_word_lead_name_equal_to_place_name_word(db):
     db.commit()
     assert status.privacy_scan(json.dumps({'cities': [m + ' am Testfluss']}), db) == []
     assert status.privacy_scan(json.dumps({'x': 'Testfluss Verwaltung GmbH'}), db) != []   # full firm names still hit
+
+
+def test_privacy_scan_lead_name_inside_a_place_name(db):
+    populated(db)
+    m = db.execute('SELECT name FROM municipalities LIMIT 1').fetchone()[0]
+    db.execute("UPDATE municipalities SET name=? WHERE name=?", ('Testheim an der Testach', m))
+    db.execute("UPDATE leads SET name='An Der Testach' WHERE id=(SELECT id FROM leads LIMIT 1 OFFSET 1)")
+    db.execute("UPDATE leads SET name='Testach Hausverwaltung GmbH' WHERE id=(SELECT id FROM leads LIMIT 1 OFFSET 2)")
+    db.commit()
+    assert status.privacy_scan(json.dumps({'cities': ['Testheim an der Testach']}), db) == []
+    assert status.privacy_scan(json.dumps({'x': 'Testach Hausverwaltung GmbH'}), db) != []

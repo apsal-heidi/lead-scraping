@@ -391,6 +391,9 @@ def privacy_scan(text: str, db) -> list[str]:
     # single words of place names ("Kreis Mettmann", "Remseck am Neckar", "Birken-Honigsessen"): a one-word lead name equal
     # to such a word is no hit (11 Dec 2026: leads named "Kreis", "Remseck", "Birken" blocked the publish)
     allow_words = {w for a in allow for w in re.findall(r'[a-zäöüß0-9]+', a)}
+    # whole place names as word sequences: a lead name that is part of one ("An Der Ruhr" in "Mülheim an der Ruhr",
+    # 12 Dec 2026) is no hit either
+    place_seq = '|' + '|'.join(' ' + ' '.join(re.findall(r'[a-zäöüß0-9]+', a)) + ' ' for a in allow) + '|'
     words = re.findall(r'[a-zäöüß0-9]+', low)
     wset, norm_text = set(words), ' ' + ' '.join(words) + ' '
 
@@ -403,6 +406,8 @@ def privacy_scan(text: str, db) -> list[str]:
                 continue
             toks = re.findall(r'[a-zäöüß0-9]+', v)
             if not raw and len(toks) == 1 and toks[0] in allow_words:
+                continue
+            if not raw and toks and ' ' + ' '.join(toks) + ' ' in place_seq:
                 continue
             hit = v in low if raw else (bool(toks) and (toks[0] in wset if len(toks) == 1 else
                                                         ' ' + ' '.join(toks) + ' ' in norm_text))
