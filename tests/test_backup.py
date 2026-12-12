@@ -151,15 +151,27 @@ def test_workdir_choice(tmp_path, monkeypatch, ram):
     assert label == "ram" and w.parent == ram and w.name.startswith(backup.SHM_PREFIX)
     assert (w.stat().st_mode & 0o777) == 0o700
     monkeypatch.setattr(backup, "_mem_available", lambda: 1000)
-    assert backup._make_workdir(db) == (None, "disk")
+    w, label = backup._make_workdir(db)
+    assert w is None and label.startswith("disk, MemAvailable ") and "GB needed" in label
     monkeypatch.setattr(backup, "_mem_available", lambda: None)
-    assert backup._make_workdir(db) == (None, "disk")
+    assert backup._make_workdir(db) == (None, "disk, MemAvailable unknown")
     monkeypatch.setattr(backup, "_mem_available", lambda: 10 * 2**30)
     monkeypatch.setenv("LS_BACKUP_TMP", "disk")
     assert backup._make_workdir(db) == (None, "disk")
     monkeypatch.delenv("LS_BACKUP_TMP")
     monkeypatch.setattr(backup, "SHM_BASE", tmp_path / "nonexistent")
     assert backup._make_workdir(db) == (None, "disk")
+
+
+def test_workdir_threshold_boundary(tmp_path, monkeypatch, ram):
+    db = tmp_path / "a.sqlite"; make_db(db)
+    need = int(backup.SHM_RAM_FACTOR * db.stat().st_size + backup.SHM_RAM_MARGIN)
+    monkeypatch.setattr(backup, "_mem_available", lambda: need - 1)
+    w, label = backup._make_workdir(db)
+    assert w is None and label.startswith("disk")
+    monkeypatch.setattr(backup, "_mem_available", lambda: need)
+    w, label = backup._make_workdir(db)
+    assert label == "ram" and w is not None
 
 
 def test_workdir_env_dir(tmp_path, monkeypatch, ram):

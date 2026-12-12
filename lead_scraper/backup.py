@@ -35,6 +35,10 @@ KEEP_LAST = 7
 # snapshot and the .gz are built in /dev/shm when memory allows. LS_BACKUP_TMP=<dir> picks a work dir, =disk forces disk.
 SHM_BASE = Path("/dev/shm")
 SHM_PREFIX = "leadbk-"
+# RAM mode needs MemAvailable >= SHM_RAM_FACTOR x DB + SHM_RAM_MARGIN. Real peak use is the snapshot (1 x DB) plus the
+# .gz (~0.3 x DB, written while the snapshot still exists); the snapshot is deleted right after gzip, before the upload.
+SHM_RAM_FACTOR = 1.35
+SHM_RAM_MARGIN = 750 * 2**20
 STALE_SECONDS = 6 * 3600
 NAME_RE = re.compile(r"^leads-(\d{8}T\d{6}Z)(?:-(.+))?\.sqlite\.gz$")
 
@@ -120,7 +124,7 @@ def _clean_stale(out_dir: Path, now: float | None = None) -> None:
 
 
 def _make_workdir(db_path: Path) -> tuple[Path | None, str]:
-    """(private temp dir, label) for RAM mode, or (None, 'disk') for the classic on-disk behaviour."""
+    """(private temp dir, label) for RAM mode, or (None, 'disk[, reason]') for the classic on-disk behaviour."""
     env = os.environ.get("LS_BACKUP_TMP", "").strip()
     if env.lower() == "disk":
         return None, "disk"
@@ -135,8 +139,11 @@ def _make_workdir(db_path: Path) -> tuple[Path | None, str]:
         size = db_path.stat().st_size
     except OSError:
         return None, "disk"
-    if avail is None or avail < 2 * size + (1 << 30):
-        return None, "disk"
+    need = int(SHM_RAM_FACTOR * size + SHM_RAM_MARGIN)
+    if avail is None:
+        return None, "disk, MemAvailable unknown"
+    if avail < need:
+        return None, f"disk, MemAvailable {avail / 2**30:.1f} GB < {need / 2**30:.1f} GB needed"
     try:
         d = Path(tempfile.mkdtemp(prefix=SHM_PREFIX, dir=SHM_BASE))
     except OSError:
