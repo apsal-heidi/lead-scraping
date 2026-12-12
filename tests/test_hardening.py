@@ -568,3 +568,11 @@ def test_sitemap_index_with_many_dead_children_is_capped():
             return crawl.FetchResult(url=url, status=404, error='http_404')
     assert crawl.sitemap_urls(F(), 'https://muster-hv.example/') == []
     assert len(calls) <= crawl.MAX_SITEMAP_FETCHES
+
+
+def test_openai_client_has_a_bounded_read_timeout(monkeypatch):
+    """A silently dead connection must fail within minutes, not the SDK's 600 s x 5 attempts."""
+    from lead_scraper import core
+    monkeypatch.setattr(core, 'read_key', lambda p: 'sk-test')
+    t = core.openai_client().timeout
+    assert t.read <= 300 and t.connect <= 10

@@ -336,7 +336,11 @@ def read_key(path: Path) -> str:
 def openai_client():
     from openai import OpenAI
     # max_retries=0: with_retry below is the only retry layer (the SDK default would multiply attempts)
-    return OpenAI(api_key=read_key(OPENAI_KEY_FILE), max_retries=0)
+    from openai import Timeout
+    # the SDK default waits 600 s per read: a connection that silently died (network blip, 12 Dec 2026) held all 48
+    # find_website threads for 30+ min, x5 attempts. 300 s is far above the slowest normal call (web search).
+    t = float(os.environ.get('LS_OPENAI_TIMEOUT', '300'))
+    return OpenAI(api_key=read_key(OPENAI_KEY_FILE), max_retries=0, timeout=Timeout(t, connect=10.0))
 
 
 # ---------------------------------------------------------------- retries (7 Dec 2026)
