@@ -533,7 +533,8 @@ class Backups:
                 return
             self.queue.append(tag)
             if self.thread is None or not self.thread.is_alive():
-                self.thread = threading.Thread(target=self._work, name='backup', daemon=False)
+                # daemon: a stop request never waits for a running backup (it is its own process and finishes alone)
+                self.thread = threading.Thread(target=self._work, name='backup', daemon=True)
                 self.thread.start()
 
     def _work(self) -> None:
@@ -563,8 +564,23 @@ class Backups:
 
 
 def _default_backup():
-    from lead_scraper import backup
-    return lambda tag=None: backup.run_safe(tag=tag) if tag else backup.run_safe()
+    """Each backup in its own process (12 Dec 2026): snapshot + gzip + upload of a 1.6 GB DB took ~11 min inside the
+    runner process (GIL, page cache) and held its shutdown. Pinned to LS_BACKUP_CPUS (default 12-15, away from the
+    runner), nice 15, idle I/O class; own session, so stopping the runner does not kill a backup half-way."""
+    import shutil
+    import subprocess
+
+    def fn(tag=None):
+        cmd = [sys.executable, '-m', 'lead_scraper.backup', 'run'] + (['--tag', tag] if tag else [])
+        pre = []
+        cpus = os.environ.get('LS_BACKUP_CPUS', '12-15')
+        if cpus and shutil.which('taskset') and (os.cpu_count() or 1) > 12:
+            pre += ['taskset', '-c', cpus]
+        pre += ['nice', '-n', '15'] if shutil.which('nice') else []
+        pre += ['ionice', '-c', '3'] if shutil.which('ionice') else []
+        return subprocess.run(pre + cmd, cwd=str(Path(__file__).resolve().parent.parent), start_new_session=True,
+                              stdin=subprocess.DEVNULL).returncode
+    return fn
 
 
 # ---------------------------------------------------------------- the runner
@@ -906,10 +922,11 @@ class Runner:
             db.execute(f"UPDATE run_state SET status='skipped', finished_at=? WHERE batch_key=? AND status='pending' "
                        f"AND step IN ({','.join('?' * len(before))})", (core.now(), batch['key'], *before))
             db.commit()
+        was_complete = self._batch_complete(batch)
         verdict = self._run_batch(batch, until_step)
         if verdict != 'ok':
             return {'state': verdict}
-        if self._batch_complete(batch):
+        if self._batch_complete(batch) and not was_complete:     # a resume passing a finished batch takes no new backup
             self._batch_backups(batch)
         if until_step is None or self._batch_complete(batch):
             rules = evaluate_stop_rules(db, batch, ctl_get(db, f"batch_started:{batch['key']}"), pilot, scoped=self._threaded)
@@ -1030,7 +1047,13 @@ class Runner:
                 self.backups.request(f'w{w}')
 
     def _finish_backups(self) -> None:
-        self.backups.wait()
+        if self.stop or self.stop_file():                # stop requested: exit now; a running backup process finishes alone
+            with self.backups.lock:
+                dropped = list(self.backups.queue)
+            if dropped:
+                self.out(f'stop: {len(dropped)} queued backup(s) not taken: {dropped}')
+        else:
+            self.backups.wait()
         self.flush_backup()
 
     def _reset_running(self, key: str) -> None:

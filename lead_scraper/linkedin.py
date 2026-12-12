@@ -145,9 +145,14 @@ def trace_links(lead_id: str) -> set[str]:
     """linkedin.com/in/ links in the lead's cached search traces (sources, citations, opened pages).
     The cache is indexed once per process; later calls read only files written since."""
     with _TRACE_LOCK:
-        for path in search.SEARCH_CACHE.glob('*.json'):
-            if path.name in _TRACE_FILES:
-                continue
+        # os.listdir + a set difference: ~20 ms for 49k cache files; Path.glob took 1.5 s per call, once per Deep lead,
+        # under this lock, so all Deep workers queued here (12 Dec 2026)
+        try:
+            names = {n for n in os.listdir(search.SEARCH_CACHE) if n.endswith('.json')}
+        except OSError:
+            names = set()
+        for name in sorted(names - _TRACE_FILES):
+            path = search.SEARCH_CACHE / name
             try:
                 rec = json.loads(path.read_text())
             except (OSError, ValueError):

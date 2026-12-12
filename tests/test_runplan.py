@@ -711,3 +711,46 @@ def test_sigusr1_stack_dump_is_python_level_and_lists_all_threads(tmp_path):
         sig.signal(sig.SIGUSR1, old)
         import faulthandler
         faulthandler.disable()
+
+
+def test_resume_over_a_finished_batch_takes_no_new_backup(db, tmp_path):
+    geo.build_plan(db, munis())
+    f = Fake(db)
+    fb = FakeBackup()
+    r = runplan.Runner(db, run_dir=tmp_path / 'run', adapters=f.adapters(), out=lambda *a: None, backup_fn=fb)
+    assert r.run(wave=1)['state'] == 'ok'
+    r.backups.wait()
+    n = len(fb.calls)
+    b = geo.batches(db, 1)[0]
+    r._do_batch(b, None, runplan.pilot_stats(db))        # what a resume does with a batch it passes
+    r.backups.wait()
+    assert len(fb.calls) == n
+
+
+def test_default_backup_is_its_own_pinned_low_priority_process(monkeypatch):
+    import subprocess
+    seen = {}
+
+    def run(cmd, **kw):
+        seen['cmd'], seen['kw'] = cmd, kw
+        return subprocess.CompletedProcess(cmd, 0)
+    monkeypatch.setattr(subprocess, 'run', run)
+    monkeypatch.setattr(runplan.os, 'cpu_count', lambda: 16)
+    assert runplan._default_backup()(tag='w1-b01') == 0
+    cmd = seen['cmd']
+    assert cmd[cmd.index('-m') + 1:] == ['lead_scraper.backup', 'run', '--tag', 'w1-b01']
+    assert cmd[:3] == ['taskset', '-c', '12-15'] and 'nice' in cmd
+    assert seen['kw']['start_new_session'] is True
+
+
+def test_stop_does_not_wait_for_a_running_backup(db, tmp_path):
+    import time
+    fb = FakeBackup(delay=3.0)
+    r = runplan.Runner(db, run_dir=tmp_path / 'run', adapters=Fake(db).adapters(), out=lambda *a: None, backup_fn=fb)
+    r.backups.request('w1-b01')
+    r.backups.request('w1')
+    r.stop = True
+    t = time.monotonic()
+    r._finish_backups()
+    assert time.monotonic() - t < 1.0
+    assert r.backups.thread.daemon

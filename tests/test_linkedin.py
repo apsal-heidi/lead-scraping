@@ -93,3 +93,46 @@ def test_page_links_read_raw_html_bytes(tmp_path, monkeypatch):
     body = b'<a href="https://de.linkedin.com/in/anna-muster-1">LinkedIn</a> <a href="https://linkedin.com/company/x">'
     monkeypatch.setattr(crawl.Fetcher, '_cache_get', lambda self, url, *a, **k: SimpleNamespace(body=body))
     assert linkedin.page_links(db, 'L1') == {'https://de.linkedin.com/in/anna-muster-1'}
+
+
+def _trace(lead_id, *urls, step='search.contacts'):
+    return {'lead_id': lead_id, 'step': step, 'sources': list(urls), 'opened': [], 'citations': []}
+
+
+def test_trace_links_incremental_index_without_path_glob(tmp_path, monkeypatch):
+    import json
+    cache = tmp_path / 'search'
+    cache.mkdir()
+    monkeypatch.setattr(linkedin.search, 'SEARCH_CACHE', cache)
+    monkeypatch.setattr(linkedin, '_TRACE_INDEX', {})
+    monkeypatch.setattr(linkedin, '_TRACE_FILES', set())
+
+    def no_glob(self, *a, **k):
+        raise AssertionError('Path.glob on the search cache')
+    monkeypatch.setattr(type(cache), 'glob', no_glob)
+
+    max_url = 'https://www.linkedin.com/in/max-muster'
+    (cache / 'a.json').write_text(json.dumps(_trace('L1', max_url, 'https://example.com/team')))
+    (cache / 'b.json').write_text(json.dumps(_trace('L2', 'https://de.linkedin.com/in/erika-beispiel')))
+    (cache / 'skip.json').write_text(json.dumps(_trace('L1', 'https://www.linkedin.com/in/other-person', step='search.linkedin')))
+    (cache / 'note.txt').write_text('not json')
+    assert linkedin.trace_links('L1') == {max_url}
+    assert linkedin.trace_links('L2') == {'https://de.linkedin.com/in/erika-beispiel'}
+    assert linkedin.trace_links('L3') == set()
+
+    new_url = 'https://www.linkedin.com/in/max-muster-2'                  # added after the first call
+    (cache / 'c.json').write_text(json.dumps(_trace('L1', new_url)))
+    (cache / 'half.json').write_text('{"lead_id": "L1", "sour')            # half-written
+    assert linkedin.trace_links('L1') == {max_url, new_url}
+    assert 'half.json' not in linkedin._TRACE_FILES and 'c.json' in linkedin._TRACE_FILES
+
+    late_url = 'https://www.linkedin.com/in/max-muster-3'
+    (cache / 'half.json').write_text(json.dumps(_trace('L1', late_url)))   # finished later: retried
+    assert linkedin.trace_links('L1') == {max_url, new_url, late_url}
+
+
+def test_trace_links_missing_cache_dir_is_empty(tmp_path, monkeypatch):
+    monkeypatch.setattr(linkedin.search, 'SEARCH_CACHE', tmp_path / 'nope')
+    monkeypatch.setattr(linkedin, '_TRACE_INDEX', {})
+    monkeypatch.setattr(linkedin, '_TRACE_FILES', set())
+    assert linkedin.trace_links('L1') == set()
