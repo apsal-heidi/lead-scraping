@@ -2409,6 +2409,8 @@ KIND_CAP = {'job': 3, 'pdf': 3, 'tenant': 4, 'services': 2, 'news': 2,   # pages
             'about': 1, 'privacy': 1, 'impressum': 1}
 SITEMAP_PATHS = ('/sitemap.xml', '/sitemap_index.xml', '/wp-sitemap.xml')
 MAX_SITEMAPS = 6
+MAX_SITEMAP_FETCHES = 12            # all attempts, failed ones included: an index listing hundreds of dead child maps
+                                    # kept one Deep lead fetching for 40+ min (12 Dec 2026)
 MAX_SITEMAP_URLS = 3000
 TOPIC_BUDGET = 10
 LOC_RE = re.compile(rb'<loc>\s*(?:<!\[CDATA\[)?\s*([^<\]\s]+)\s*(?:\]\]>)?\s*</loc>', re.I)
@@ -2456,12 +2458,13 @@ def sitemap_urls(f: 'Fetcher', home_url: str) -> list[str]:
     origin = f'{s.scheme}://{s.netloc}'
     rp, _ = f.robots(home_url)
     todo = list((rp.site_maps() if rp else None) or []) + [origin + p for p in SITEMAP_PATHS]
-    seen, out, n = set(), [], 0
-    while todo and n < MAX_SITEMAPS and len(out) < MAX_SITEMAP_URLS:
+    seen, out, n, tries = set(), [], 0, 0
+    while todo and n < MAX_SITEMAPS and tries < MAX_SITEMAP_FETCHES and len(out) < MAX_SITEMAP_URLS:
         sm = todo.pop(0)
         if sm in seen or sm.endswith('.gz'):
             continue
         seen.add(sm)
+        tries += 1
         res = f.fetch(sm, max_bytes=MAX_HTML_BYTES)
         if not res.ok or b'<loc' not in res.body[:200000].lower():
             continue

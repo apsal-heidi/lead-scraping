@@ -548,3 +548,23 @@ def test_guard_merge_can_be_switched_off(deep_db, monkeypatch):
     assert pipeline.step_guard(deep_db, 'b1')['merge']['merged'].startswith('skipped') and called == []
     monkeypatch.delenv('LS_GUARD_MERGE')
     assert pipeline.step_guard(deep_db, 'b1')['merge']['merged'] == 1 and called == ['b1']
+
+
+def test_sitemap_index_with_many_dead_children_is_capped():
+    """An index listing hundreds of failing child sitemaps must not be fetched in full (one Deep lead hung 40+ min)."""
+    from lead_scraper import crawl
+    kids = ''.join(f'<sitemap><loc>https://muster-hv.example/page-sitemap{i}.xml</loc></sitemap>' for i in range(500))
+    index = f'<?xml version="1.0"?><sitemapindex>{kids}</sitemapindex>'.encode()
+    calls = []
+
+    class F:
+        def robots(self, url):
+            return None, None
+
+        def fetch(self, url, max_bytes=None):
+            calls.append(url)
+            if url.endswith('/sitemap.xml'):
+                return crawl.FetchResult(url=url, status=200, body=index)
+            return crawl.FetchResult(url=url, status=404, error='http_404')
+    assert crawl.sitemap_urls(F(), 'https://muster-hv.example/') == []
+    assert len(calls) <= crawl.MAX_SITEMAP_FETCHES
