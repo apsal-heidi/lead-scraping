@@ -13,7 +13,7 @@ import re
 from datetime import date
 from pathlib import Path
 
-from .core import DATA, KPI_NAMES, SEGMENTS, domain, norm, phone_key, rows
+from .core import DATA, KPI_NAMES, SEGMENTS, domain, norm, phone_key, rows, safe_tag
 from .roles import clean_role
 from .score import (ROLE_LABEL, _closeness, is_decision, TIER_ORDER, TYPE_LABEL, _personal_phone, is_in_house, analyse, context_source, fact_date,
                     fmt_int, fmt_month, score_lead, units_text)
@@ -572,7 +572,7 @@ def export_batch(db, batch: str | None = None, out_dir: Path | str | None = None
     holds every non-excluded lead of the batch (or of `lead_ids`, e.g. one research sample).
     """
     out = Path(out_dir) if out_dir else EXPORTS
-    tag = tag or (batch if batch is not None else 'all')
+    tag = safe_tag(tag or (batch if batch is not None else 'all'))
     sales = sales_rows(db, batch, sales_lead_ids, today)
     leads, contacts, evidence = full_rows(db, batch, today, lead_ids)
     _write_csv(out / f'sales-{tag}.csv', sales)

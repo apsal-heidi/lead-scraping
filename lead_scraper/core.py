@@ -275,6 +275,20 @@ def domain(url: str | None) -> str:
     return (urlsplit(u).hostname or '').lower().removeprefix('www.')
 
 
+def safe_tag(tag: str, max_len: int = 120) -> str:
+    """Length-safe form of a batch tag for file names. Short tags are returned unchanged; a long one (many city slugs
+    joined with '+' or ',') becomes '<first 3 slugs>+<N>-more-<sha1[:8] of the full tag>' (deterministic, no collisions)."""
+    tag = str(tag)
+    if len(tag.encode('utf-8')) <= max_len:
+        return tag
+    parts = [p for p in re.split(r'[+,]', tag) if p]
+    suffix = f"+{max(len(parts) - 3, 0)}-more-{hashlib.sha1(tag.encode('utf-8')).hexdigest()[:8]}"
+    head = '+'.join(parts[:3])
+    room = max_len - len(suffix.encode('utf-8'))
+    head = head.encode('utf-8')[:max(room, 1)].decode('utf-8', 'ignore')
+    return head + suffix
+
+
 def reports_dir(db) -> Path:
     """data/reports next to the database file (tests use a temp DB, so their reports stay in the temp dir).
     Env LS_REPORTS_DIR overrides it (a test rerun must not overwrite the real reports)."""

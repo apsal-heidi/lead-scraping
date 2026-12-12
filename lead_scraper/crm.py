@@ -216,7 +216,7 @@ def main(argv=None) -> int:
         if samples:
             sql += f" AND sample IN ({','.join('?' * len(samples))})"
             args += samples
-        out = core.DATA / 'exports' / f'monday-merge-{a.batch}.csv'
+        out = core.DATA / 'exports' / f'monday-merge-{core.safe_tag(a.batch)}.csv'
         out.parent.mkdir(parents=True, exist_ok=True)
         rows_ = merge_rows(db, a.export, [r['id'] for r in core.rows(db, sql, args)])
         with out.open('w', newline='', encoding='utf-8') as f:

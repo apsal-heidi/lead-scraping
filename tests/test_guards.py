@@ -1,5 +1,6 @@
 """Live-path phone guards, the pipeline safety net and the audit gate (8 Dec validation defects must not come back)."""
 import json
+from pathlib import Path
 
 from lead_scraper import audit, channels, core, discovery, osm, phone_repair, pipeline
 from test_osm import addr, el, HH
@@ -169,3 +170,32 @@ def test_audit_report_files_and_pipeline_exit_code(tmp_path):
     out = pipeline.step_audit(db, 'k')
     assert out['hard'] >= 1 and pipeline.AUDIT_HARD >= 1
     pipeline.AUDIT_HARD = 0
+
+
+# ---- length-safe batch tags in file names
+def _slugs(n):
+    return [f'stadt-{chr(97 + i % 26)}{i // 26 or ""}-lang-genug' for i in range(n)]
+
+
+def test_safe_tag_short_unchanged():
+    assert core.safe_tag('stadt-a+stadt-b') == 'stadt-a+stadt-b'
+    assert core.safe_tag('m4b') == 'm4b'
+
+
+def test_safe_tag_long_is_short_deterministic_and_distinct():
+    t1 = '+'.join(_slugs(40))
+    t2 = '+'.join(_slugs(39) + ['stadt-zz'])
+    a, b = core.safe_tag(t1), core.safe_tag(t1)
+    assert a == b and a != core.safe_tag(t2)
+    assert len(f'audit-{a}-20260101-000000.md'.encode()) <= 255
+    assert a.startswith('+'.join(_slugs(3))) and '+37-more-' in a
+
+
+def test_run_audit_with_long_tag_writes_report_with_full_city_list(tmp_path):
+    db = _clean_db(tmp_path, 'long.sqlite')
+    tag = '+'.join(_slugs(30))
+    assert len(tag) > 255
+    res = audit.run_audit(db, 'k', tag=tag)
+    p = Path(res['report'])
+    assert p.exists() and len(p.name.encode()) <= 255
+    assert tag in p.read_text(encoding='utf-8')

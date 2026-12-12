@@ -226,8 +226,8 @@ def roles_decision(title: str) -> bool:
 def write_report(res: dict, batch: str | None, out_dir=None, tag: str | None = None) -> str:
     d = Path(out_dir) if out_dir else core.DATA / 'reports'
     d.mkdir(parents=True, exist_ok=True)
-    stem = f"audit-{(tag or batch or 'all').replace(',', '+')}-{core.now().replace(':', '').replace(' ', '_')}"
-    lines = [f'# Audit {batch or "all"} ({core.now()})', '', res['summary'], '',
+    stem = f"audit-{core.safe_tag((tag or batch or 'all').replace(',', '+'))}-{core.now().replace(':', '').replace(' ', '_')}"
+    lines = [f'# Audit {batch or "all"} ({core.now()})', '', f'Cities/batch: {(tag or batch or "all").replace(",", "+")}', '', res['summary'], '',
              '| check | kind | leads/rows | what |', '|---|---|---|---|']
     for k, t in TITLES.items():
         lines.append(f"| {k} | {'hard' if k in HARD else 'soft'} | {res['counts'][k]} | {t} |")
