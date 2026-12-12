@@ -128,6 +128,10 @@ def repair(db, apply: bool = True, log=print, batch: str | None = None, rescan: 
                         db.execute('DELETE FROM channels WHERE id=?', (r['id'],))       # the corrected number already exists
                     else:
                         db.execute('UPDATE channels SET value=?, id=? WHERE id=?', (new, nid, r['id']))
+        if apply and db.in_transaction:
+            # per lead: never hold the write lock across the scan of the remaining leads (two batches in flight,
+            # 12 Dec 2026: Deep writers of the other batch timed out with 'database is locked')
+            db.commit()
     if apply:
         db.commit()
     # --- 2. relabel third-party / emergency numbers: A) by the lead's own rescan / the block, B) shared between leads
@@ -157,6 +161,8 @@ def repair(db, apply: bool = True, log=print, batch: str | None = None, rescan: 
                 relabel(l, r, scan[k]['reason'])
             elif ch.THIRD_PARTY_BLOCK.search(_block_text(db, r)):
                 relabel(l, r, 'block names an authority / data-protection officer / chamber')
+        if apply and db.in_transaction:
+            db.commit()
     if apply:
         db.commit()
     shared, kept = shared_numbers(db)
@@ -168,6 +174,8 @@ def repair(db, apply: bool = True, log=print, batch: str | None = None, rescan: 
             if k in shared and k != core.phone_key(l['main_phone']):
                 relabel(l, r, f'number shared by {len(shared[k])} leads with different domains, on none of their own '
                               'Impressum / Kontakt pages')
+        if apply and db.in_transaction:
+            db.commit()
     # --- 3. a shared number is no main phone either
     for k, ls in shared.items():
         for l in ls:

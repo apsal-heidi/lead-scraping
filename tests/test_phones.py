@@ -162,3 +162,25 @@ def test_shared_number_on_three_domains_is_third_party_group_kept(tmp_path):
     mp = dict(db.execute('SELECT id, main_phone FROM leads').fetchall())
     assert mp['L0'] is None and mp['L1'] is None and mp['L2'] is None
     assert mp['G0'] == '+4940111222'                                # same name token: a group switchboard
+
+
+def test_repair_commits_per_lead_not_across_the_scan(tmp_path, monkeypatch):
+    """No write transaction may stay open while the next lead is processed (two batches in flight: lock timeouts)."""
+    from lead_scraper import channels as chm, core, phone_repair
+    db = core.connect(tmp_path / 't.sqlite')
+    for i in 'abc':
+        db.execute("INSERT INTO leads(id, name, batch, postcode, main_phone) VALUES(?, ?, 'b', '10115', ?)",
+                   (i, f'Muster {i} GmbH', f'030 12345{ord(i)}'))
+    db.commit()
+    open_at_lead_start = []
+
+    def norm(v, pc=None):
+        if v and v.startswith('030'):
+            open_at_lead_start.append(db.in_transaction)      # first call per lead: its main phone
+            return '+49 30 ' + v[4:] + '9'                      # changed value -> an UPDATE for every lead
+        return v
+    monkeypatch.setattr(core, 'normalize_phone', norm)
+    monkeypatch.setattr(chm, 'sane_phone', lambda v: True)
+    phone_repair.repair(db, apply=True, log=lambda *a: None, batch='b', rescan=False)
+    assert len(open_at_lead_start) == 3 and not any(open_at_lead_start)
+    assert {r[0] for r in db.execute('SELECT main_phone FROM leads')} != {'030 1234597'}
