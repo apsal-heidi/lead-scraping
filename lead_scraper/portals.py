@@ -98,7 +98,30 @@ def set_places(names) -> None:
     _places = None if names is None else {s for n in names for s in spellings(n)}
 
 
+_PORTAL_CACHE: dict = {}
+_PORTAL_CACHE_PLACES = None          # the place set the cached answers were computed with (identity)
+_PORTAL_CACHE_MAX = 262144
+
+
 def is_city_portal(host_or_url: str | None) -> bool:
+    """Memoised _is_city_portal. The answer is a pure function of the string and the place list, so the cache is
+    dropped whenever the place set object changes (set_places, first load of the BKG names)."""
+    global _PORTAL_CACHE_PLACES
+    if _places is not _PORTAL_CACHE_PLACES:
+        _PORTAL_CACHE.clear()
+        _PORTAL_CACHE_PLACES = _places
+    if not isinstance(host_or_url, str):
+        return _is_city_portal(host_or_url)
+    hit = _PORTAL_CACHE.get(host_or_url)
+    if hit is None:
+        hit = _is_city_portal(host_or_url)
+        if len(_PORTAL_CACHE) >= _PORTAL_CACHE_MAX:
+            _PORTAL_CACHE.clear()
+        _PORTAL_CACHE[host_or_url] = hit
+    return hit
+
+
+def _is_city_portal(host_or_url: str | None) -> bool:
     h = core.domain(host_or_url)
     if not h or '.' not in h:
         return False

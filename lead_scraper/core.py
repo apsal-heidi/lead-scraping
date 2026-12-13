@@ -266,7 +266,23 @@ def phone_key(p: str | None) -> str:
     return d if len(d) >= 6 else ''
 
 
+_DOMAIN_CACHE: dict = {}
+
+
 def domain(url: str | None) -> str:
+    """Host of a URL / bare host, lower-case, without 'www.'. Pure function of the string, memoised (bounded)."""
+    if not isinstance(url, str):
+        return _domain(url)
+    hit = _DOMAIN_CACHE.get(url)
+    if hit is None:
+        hit = _domain(url)
+        if len(_DOMAIN_CACHE) >= 262144:
+            _DOMAIN_CACHE.clear()
+        _DOMAIN_CACHE[url] = hit
+    return hit
+
+
+def _domain(url: str | None) -> str:
     u = (url or '').strip()
     if not u:
         return ''
@@ -334,6 +350,9 @@ def connect(path: Path | str = DB_PATH, isolation_level: str | None = '') -> sql
     for col in ('name_label', 'sample', 'crm_match', 'broker', 'broker_relation', 'broker_link'):
         if col not in lcols:
             db.execute(f'ALTER TABLE leads ADD COLUMN {col} TEXT')
+    # per-batch lookups (discover / merge / cross-city: WHERE batch=? [AND excluded IS NULL]) were full scans of leads
+    if 'batch' in lcols:
+        db.execute('CREATE INDEX IF NOT EXISTS leads_batch_excluded ON leads(batch, excluded)')
     db.commit()
     return db
 

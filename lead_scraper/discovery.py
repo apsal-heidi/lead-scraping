@@ -344,7 +344,23 @@ def is_platform_domain(d: str) -> bool:
 _tld = None
 
 
+_REG_CACHE: dict = {}
+
+
 def registrable(host_or_url: str | None) -> str:
+    """Registrable domain of a host / URL. Pure function of the string (bundled PSL), memoised (bounded)."""
+    if not isinstance(host_or_url, str):
+        return _registrable(host_or_url)
+    hit = _REG_CACHE.get(host_or_url)
+    if hit is None:
+        hit = _registrable(host_or_url)
+        if len(_REG_CACHE) >= 262144:
+            _REG_CACHE.clear()
+        _REG_CACHE[host_or_url] = hit
+    return hit
+
+
+def _registrable(host_or_url: str | None) -> str:
     global _tld
     h = core.domain(host_or_url)
     if not h:
@@ -698,6 +714,59 @@ class DedupResult:
     group_review: list[dict] = field(default_factory=list)
 
 
+def _dedup_domain_keys(r: dict):
+    return domain_keys(r.get('website'), r.get('general_email'))
+
+
+def _dedup_phone_keys(r: dict):
+    return [core.phone_key(r.get('main_phone'))]
+
+
+def _dedup_name_keys(r: dict):
+    return [f'{name_key(r["name"])}|{r["postcode"]}'] if r.get('postcode') and name_key(r['name']) else []
+
+
+def dedup_candidates(mine: list[dict], others: list[dict]) -> list[dict]:
+    """The members of `others` that can influence dedup(mine + others) as far as the clusters of `mine` go, in the
+    original order of `others`.
+
+    Completeness proof. dedup() only ever unions two rows that are members of one groups_by() group, i.e. rows that
+    share a key from _dedup_domain_keys, _dedup_phone_keys or _dedup_name_keys (the three keyf of the three link()
+    passes; nothing else unions). So every cluster, and every doms / owns set a guard reads, lives inside one connected
+    component of the "shares a key" graph. The result for a component depends only on its own members: groups_by
+    keeps the sorted-id order inside each group and between groups, link() reads and unions only the members' roots, and
+    the rep is a max over the component. Hence dedup(mine + candidates) gives the same clusters, for every row of
+    `mine`, as dedup(mine + others) when `candidates` contains every row of `others` that lies in a component
+    that contains a row of `mine`. That set is computed here as the transitive closure over shared keys (a chain
+    mine -- other A -- other B is followed), so no possible link is dropped. Components without a row of `mine` are
+    irrelevant to the callers (they only read clusters that hold a row of `mine`)."""
+    keyf = (_dedup_domain_keys, _dedup_phone_keys, _dedup_name_keys)
+
+    def keys(r):
+        return [(n, k) for n, f in enumerate(keyf) for k in f(r) if k]
+
+    index: dict = {}                              # key -> positions of `others` carrying it
+    okeys = []
+    for pos, r in enumerate(others):
+        ks = keys(r)
+        okeys.append(ks)
+        for k in ks:
+            index.setdefault(k, []).append(pos)
+    seen_keys: set = set()
+    take: set[int] = set()
+    todo = [k for r in mine for k in keys(r)]
+    while todo:
+        k = todo.pop()
+        if k in seen_keys:
+            continue
+        seen_keys.add(k)
+        for pos in index.get(k, ()):
+            if pos not in take:
+                take.add(pos)
+                todo.extend(okeys[pos])
+    return [others[pos] for pos in sorted(take)]
+
+
 def dedup(rows: list[dict], own_reason: dict[str, str | None] | None = None) -> DedupResult:
     """Cluster rows by registrable domain -> phone key -> name key + postcode (PLAN 4.3.1).
 
@@ -753,10 +822,9 @@ def dedup(rows: list[dict], own_reason: dict[str, str | None] | None = None) -> 
                     g.setdefault(k, []).append(i)
         return {k: v for k, v in g.items() if len(v) > 1}
 
-    link(groups_by(lambda r: domain_keys(r.get('website'), r.get('general_email'))), 'domain', guard=False)
-    link(groups_by(lambda r: [core.phone_key(r.get('main_phone'))]), 'phone', guard=True)
-    link(groups_by(lambda r: [f'{name_key(r["name"])}|{r["postcode"]}'] if r.get('postcode') and name_key(r['name']) else []),
-         'name_postcode', guard=True)
+    link(groups_by(_dedup_domain_keys), 'domain', guard=False)
+    link(groups_by(_dedup_phone_keys), 'phone', guard=True)
+    link(groups_by(_dedup_name_keys), 'name_postcode', guard=True)
 
     clusters: dict[str, list[str]] = {}
     for i in ids:
@@ -957,8 +1025,17 @@ def apply_cross_city(db, batch: str, fetch_impressum: bool = False, fetcher=None
         if (r.get('excluded') or '').startswith(OFFICE_PREFIX) and not r.get('exclusion_evidence'):
             db.execute('UPDATE leads SET excluded=NULL, cluster_id=id WHERE id=?', (r['id'],))
             r['excluded'] = None
-    earlier = [r for r in core.rows(db, 'SELECT * FROM leads WHERE batch != ? AND excluded IS NULL ORDER BY rowid',
-                                    (batch,)) if rank.get(r['batch'], 1e9) < rank[batch]]
+    # light columns for the key index; a matched main lead is loaded in full (_main_full) when it is used
+    earlier = [r for r in core.rows(db, 'SELECT id, batch, cluster_id, website, main_phone FROM leads '
+                                        'WHERE batch != ? AND excluded IS NULL ORDER BY rowid', (batch,))
+               if rank.get(r['batch'], 1e9) < rank[batch]]
+    _full: dict[str, dict] = {}
+
+    def _main_full(light: dict) -> dict:
+        if light['id'] not in _full:
+            _full[light['id']] = core.rows(db, 'SELECT * FROM leads WHERE id=?', (light['id'],))[0]
+        return _full[light['id']]
+
     index: dict[str, dict] = {}
     for r in earlier:                                  # rowid order: first (earliest batch) wins
         if r['cluster_id'] not in (None, r['id']):
@@ -976,7 +1053,7 @@ def apply_cross_city(db, batch: str, fetch_impressum: bool = False, fetcher=None
         main, via = None, None
         for k in _match_keys(r):
             if k in index:
-                main, via = index[k], k
+                main, via = _main_full(index[k]), k
                 break
         if not main or not r.get('city') or core.norm(r['city']).casefold() == core.norm(main.get('city')).casefold():
             continue

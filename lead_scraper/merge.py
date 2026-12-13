@@ -1005,7 +1005,18 @@ def match_existing(db, batch: str, only_ids=None) -> list[dict]:
     if not mine:
         return []
     mine_ids = {r['id'] for r in mine}
-    others = core.rows(db, "SELECT * FROM leads WHERE batch!=? AND excluded IS NULL AND COALESCE(cluster_id, id)=id ORDER BY rowid", (batch,))
+    # light columns (every key dedup links on) for all other active leads, full rows only for the candidates that can link
+    others = core.rows(db, "SELECT id, name, website, general_email, main_phone, postcode FROM leads "
+                           "WHERE batch!=? AND excluded IS NULL AND COALESCE(cluster_id, id)=id ORDER BY rowid", (batch,))
+    cand = {r['id'] for r in discovery.dedup_candidates(mine, others)}       # only rows that can link to `mine` (proof there)
+    others = [r for r in others if r['id'] in cand]
+    full = {}
+    ids_ = [r['id'] for r in others]
+    for i in range(0, len(ids_), 500):
+        part = ids_[i:i + 500]
+        for r in core.rows(db, f"SELECT * FROM leads WHERE id IN ({','.join('?' * len(part))})", part):
+            full[r['id']] = r
+    others = [full[i] for i in ids_]
     res = discovery.dedup(mine + others)
     by_id = {r['id']: r for r in mine + others}
     out, ts = [], core.now()
