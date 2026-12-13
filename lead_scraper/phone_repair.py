@@ -31,38 +31,89 @@ def _name_tokens(name: str) -> set[str]:
     return {t for t in re.split(r'[^a-z0-9]+', ch.fold(name)) if len(t) >= 5 and t not in GENERIC_NAME}
 
 
+class SharedIndex:
+    """In-memory view of everything shared_numbers() reads (leads' name / website / main_phone, page kinds, phone
+    channels). Built with one pass over the DB and kept current with refresh(): a batch step that repairs many towns
+    one after the other (pipeline.step_guard_batch) then pays the whole-DB load once instead of once per town, and
+    still sees exactly what a fresh shared_numbers(db) would see after each town (its own changes are refreshed)."""
+
+    def __init__(self, db):
+        self.leads_of: dict[str, set] = defaultdict(set)      # phone key -> lead ids holding it
+        self.own_n: dict[str, int] = defaultdict(int)         # phone key -> (lead, key) pairs printed on an own office page
+        self.keys: dict[str, tuple[frozenset, frozenset]] = {}  # lead id -> (keys held, keys on own office pages)
+        # channels first, leads second: a lead created in between is then known, never a dangling channel row
+        self.pages = {r['id']: r['kind'] for r in core.rows(db, 'SELECT id, kind FROM pages')}
+        chans: dict[str, list] = defaultdict(list)
+        for r in core.rows(db, "SELECT lead_id, value, page_id, label, url FROM channels WHERE kind='phone'"):
+            chans[r['lead_id']].append(r)
+        self.leads = {r['id']: r for r in core.rows(db, 'SELECT id, name, website, main_phone FROM leads')}
+        for i in set(chans) | set(self.leads):
+            self._set(i, chans.get(i, ()))
+        self.n_load = 1
+
+    def _set(self, lead_id, chan_rows) -> None:
+        held, own = set(), set()
+        for r in chan_rows:
+            k = core.phone_key(r['value'])
+            if not k:
+                continue
+            if r['label'] != 'third_party':
+                held.add(k)
+            if self.pages.get(r['page_id']) in ch.OFFICE_KINDS and r['label'] != 'third_party' \
+                    and not ch.EMERGENCY_PAGE.search((r['url'] or '').split('://', 1)[-1].split('/', 1)[-1]):
+                own.add(k)
+        mk = core.phone_key((self.leads.get(lead_id) or {}).get('main_phone'))
+        if mk:
+            held.add(mk)
+        old_held, old_own = self.keys.get(lead_id, (frozenset(), frozenset()))
+        for k in old_held - held:
+            self.leads_of[k].discard(lead_id)
+        for k in held - old_held:
+            self.leads_of[k].add(lead_id)
+        for k in old_own - own:
+            self.own_n[k] -= 1
+        for k in own - old_own:
+            self.own_n[k] += 1
+        self.keys[lead_id] = (frozenset(held), frozenset(own))
+
+    def refresh(self, db, lead_ids, chunk: int = 400) -> None:
+        """Re-read leads and phone channels of these leads (after a repair changed them). Page kinds are static."""
+        ids = list(lead_ids)
+        for n in range(0, len(ids), chunk):
+            part = ids[n:n + chunk]
+            q = ','.join('?' * len(part))
+            for r in core.rows(db, f'SELECT id, name, website, main_phone FROM leads WHERE id IN ({q})', part):
+                self.leads[r['id']] = r
+            chans: dict[str, list] = defaultdict(list)
+            for r in core.rows(db, f"SELECT lead_id, value, page_id, label, url FROM channels WHERE kind='phone' "
+                                   f"AND lead_id IN ({q})", part):
+                chans[r['lead_id']].append(r)
+            for i in part:
+                self._set(i, chans.get(i, ()))
+
+    def shared(self, min_domains: int = 3) -> tuple[dict[str, list[dict]], list[tuple[str, list[str]]]]:
+        leads = self.leads
+        shared, kept = {}, []
+        for k, ids in self.leads_of.items():
+            if len(ids) < min_domains:
+                continue
+            ids = [i for i in ids if i in leads]
+            doms = {ch.reg_domain(core.domain(leads[i]['website'])) for i in ids if leads[i]['website']}
+            if len(doms) < min_domains:
+                continue
+            toks = [_name_tokens(leads[i]['name']) for i in ids]
+            group = any(a & b for n, a in enumerate(toks) for b in toks[n + 1:])
+            if group or self.own_n.get(k, 0) > 0:
+                kept.append((k, sorted(leads[i]['name'] for i in ids)))
+            else:
+                shared[k] = [leads[i] for i in ids]
+        return shared, kept
+
+
 def shared_numbers(db, min_domains: int = 3) -> tuple[dict[str, list[dict]], list[tuple[str, list[str]]]]:
     """({key: [leads]} for numbers printed / listed for >= min_domains leads with different website domains and on
     none of their own Impressum / Kontakt pages, [(key, names)] of group switchboards that were kept)."""
-    leads = {r['id']: r for r in core.rows(db, 'SELECT id, name, website, main_phone FROM leads')}
-    pages = {r['id']: r['kind'] for r in core.rows(db, 'SELECT id, kind FROM pages')}
-    leads_of: dict[str, set] = defaultdict(set)
-    own_page: set[str] = set()
-    for r in core.rows(db, "SELECT lead_id, value, page_id, label, url FROM channels WHERE kind='phone'"):
-        k = core.phone_key(r['value'])
-        if not k:
-            continue
-        if r['label'] != 'third_party':
-            leads_of[k].add(r['lead_id'])
-        if pages.get(r['page_id']) in ch.OFFICE_KINDS and r['label'] != 'third_party' \
-                and not ch.EMERGENCY_PAGE.search((r['url'] or '').split('://', 1)[-1].split('/', 1)[-1]):
-            own_page.add(k)
-    for i, l in leads.items():
-        k = core.phone_key(l['main_phone'])
-        if k:
-            leads_of[k].add(i)
-    shared, kept = {}, []
-    for k, ids in leads_of.items():
-        doms = {ch.reg_domain(core.domain(leads[i]['website'])) for i in ids if leads[i]['website']}
-        if len(doms) < min_domains:
-            continue
-        toks = [_name_tokens(leads[i]['name']) for i in ids]
-        group = any(a & b for n, a in enumerate(toks) for b in toks[n + 1:])
-        if group or k in own_page:
-            kept.append((k, sorted(leads[i]['name'] for i in ids)))
-        else:
-            shared[k] = [leads[i] for i in ids]
-    return shared, kept
+    return SharedIndex(db).shared(min_domains)
 
 
 def _block_text(db, row) -> str:
@@ -78,10 +129,12 @@ def _block_text(db, row) -> str:
     return row['quote'] or ''
 
 
-def repair(db, apply: bool = True, log=print, batch: str | None = None, rescan: bool = True) -> dict:
+def repair(db, apply: bool = True, log=print, batch: str | None = None, rescan: bool = True,
+           index: SharedIndex | None = None) -> dict:
     """batch (one tag or a comma list) limits what is changed to those leads (shared numbers are still found over the
     whole DB); rescan=False skips the per-lead page rescan (slow, ~0.2 s per lead: the pipeline's own channel scan has
-    just done it) and keeps the SQL-only rules."""
+    just done it) and keeps the SQL-only rules. index: a SharedIndex kept across several repair() calls (one per town of a
+    batch step); it is refreshed for this call's leads before and after, so the result equals the one without it."""
     n = defaultdict(int)
 
     def change(kind: str, lead: dict, old, new, why: str = '') -> None:
@@ -165,7 +218,11 @@ def repair(db, apply: bool = True, log=print, batch: str | None = None, rescan: 
             db.commit()
     if apply:
         db.commit()
-    shared, kept = shared_numbers(db)
+    if index is not None:
+        index.refresh(db, in_scope or [l['id'] for l in leads])       # stage 1 / 2A changed these leads
+        shared, kept = index.shared()
+    else:
+        shared, kept = shared_numbers(db)
     for k, names in kept:
         log(f'shared_number_kept\t{k}\t{len(names)} leads, group switchboard or printed on an own Impressum page\t{names[:5]}')
     for l in leads:
@@ -185,15 +242,18 @@ def repair(db, apply: bool = True, log=print, batch: str | None = None, rescan: 
                     db.execute('UPDATE leads SET main_phone=NULL, updated_at=? WHERE id=?', (now, l['id']))
     if apply:
         db.commit()
+    if index is not None:
+        index.refresh(db, in_scope or [l['id'] for l in leads])       # stage 2B / 3 changed them again
     return dict(n)
 
 
-def safety_net(db, batch: str | None = None, rescan: bool = False, log=None) -> dict:
+def safety_net(db, batch: str | None = None, rescan: bool = False, log=None, index: SharedIndex | None = None) -> dict:
     """The live-run form of the repair: normalise / drop impossible phones, relabel third-party numbers, drop numbers
     shared by >= 3 unrelated leads. Idempotent, SQL only (no page rescan unless rescan=True), restricted to the batch.
     Run by the pipeline before scoring and before export (pipeline.step_guard)."""
     lines: list[str] = []
-    res = repair(db, apply=True, log=log or lines.append, batch=batch, rescan=rescan)
+    res = repair(db, apply=True, log=log or lines.append, batch=batch, rescan=rescan,
+                 index=index)
     lines = [x for x in lines if not x.startswith('shared_number_kept')]
     if lines and log is None:
         out = core.reports_dir(db) / 'phone_guard.log'

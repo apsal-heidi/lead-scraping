@@ -1080,6 +1080,59 @@ def step_guard(db, batch, rescan=False):
     return {'merge': {'merged': merged, 'new_group_links': mg['new_groups'], 'review_added': mg['review_added']}, 'no_information': {k: len(v) for k, v in ni.items()}, 'phones': ph, 'roles': {k: (len(v) if isinstance(v, set) else v) for k, v in ro.items() if k != 'changes'}}
 
 
+def step_guard_batch(db, batches, rescan=False):
+    """step_guard for the several towns of one batch step (runplan guard1 / guard2), with the same end state as
+    `{b: step_guard(db, b) for b in batches}` but the whole-DB work done once, not once per town:
+      * phone_repair.shared_numbers read ALL leads / pages / phone channels per call: one SharedIndex is built once and
+        refreshed for each town's own leads (the towns still run one after the other in the old order, because a town's
+        relabelled numbers can lower another town's shared count below 3, so the order is part of the result);
+      * roles.repair works on the whole DB and converges: it is repeated until a pass changes nothing (at most once per
+        town, as the loop would); the passes after that are no-ops with identical results, so they are not run but their
+        report is reused. It reads leads' name / city, contacts' role fields and page blocks only; phone_repair writes
+        main_phone / channels / contacts.phone and noinfo leads.excluded, none of which it reads, so its position
+        relative to them does not matter;
+      * noinfo.apply(b) looks only at the leads of b (own website / phone / e-mail / channels / contacts / pages) and phone
+        repair of another town changes only that town's leads, so one call over all towns equals the per-town calls
+        (the excluded / lifted ids are split per town again).
+    With the merge pass on (LS_GUARD_MERGE not 0) merge.run of town A can change what town B's repair sees, so that
+    setting keeps the exact per-town loop. Returns {town: report} like step_guard (a single town: its report)."""
+    from lead_scraper import noinfo, phone_repair, roles
+    batches = list(batches)
+    if len(batches) <= 1 or os.environ.get('LS_GUARD_MERGE', '1') != '0':
+        out = {b: step_guard(db, b, rescan=rescan) for b in batches}
+        return out[batches[0]] if len(out) == 1 else out
+    joined = ','.join(batches)
+    index = phone_repair.SharedIndex(db)
+    ph = {b: phone_repair.safety_net(db, b, rescan=rescan, index=index) for b in batches}
+    lines: list[str] = []
+    roles_reps: list[dict] = []
+    for _ in batches:                      # the per-town loop calls it once per town; a pass without a change is a fixpoint
+        ro = roles.repair(db, dry_run=False, log=lines.append)
+        roles_reps.append({k: (len(v) if isinstance(v, set) else v) for k, v in ro.items() if k != 'changes'})
+        if not ro['contacts']:
+            break
+    roles_reps += [roles_reps[-1]] * (len(batches) - len(roles_reps))      # every later pass would be the same no-op
+    if lines:
+        out_f = core.reports_dir(db) / 'guard.log'
+        out_f.parent.mkdir(parents=True, exist_ok=True)
+        with out_f.open('a') as f:
+            f.write(f"# {core.now()} roles.repair batch={joined}\n" + '\n'.join(lines) + '\n')
+    ni = noinfo.apply(db, joined)
+    by_batch: dict = {}
+    for key in ('excluded', 'lifted'):
+        ids = ni[key]
+        for n in range(0, len(ids), 400):
+            part = ids[n:n + 400]
+            for r in core.rows(db, f"SELECT id, batch FROM leads WHERE id IN ({','.join('?' * len(part))})", part):
+                by_batch.setdefault(r['batch'], {'excluded': [], 'lifted': []})[key].append(r['id'])
+    out = {}
+    for n, b in enumerate(batches):
+        nb = by_batch.get(b, {'excluded': [], 'lifted': []})
+        out[b] = {'merge': {'merged': 'skipped (LS_GUARD_MERGE=0)', 'new_group_links': 0, 'review_added': 0},
+                  'no_information': {k: len(v) for k, v in nb.items()}, 'phones': ph[b], 'roles': roles_reps[n]}
+    return out
+
+
 def step_audit(db, batch):
     """Audit gate (lead_scraper.audit): one summary line; hard findings are printed loudly and make main() exit 2."""
     global AUDIT_HARD

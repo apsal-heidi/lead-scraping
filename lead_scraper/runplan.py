@@ -333,7 +333,7 @@ def ad_channels(ctx):
 
 
 def ad_guard(ctx):
-    return _each_slug(ctx, lambda s: _pipe().step_guard(ctx.db, s))
+    return _pipe().step_guard_batch(ctx.db, ctx.slugs)           # whole-DB repairs once per batch step, not per town
 
 
 def ad_deep(ctx):
