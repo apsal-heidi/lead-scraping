@@ -390,7 +390,9 @@ No model calls, except the web-search gap fill (4.2) and the name classifier (4.
   postcode areas from OpenStreetMap. Used to order the work and to assign leads to cities.
   - **Wave 1:** the ~80 cities with 100k+ inhabitants, largest first, in batches of 10 cities.
   - **Wave 2:** cities with 20k–100k inhabitants.
-  - **Wave 3:** everything else, by county (Landkreis).
+  - **Wave 3:** everything else, by county (Landkreis). Runs with `--min-pop 5000` (2,231 of
+    10,045 towns, 13 Dec 2026). Towns below 5,000 inhabitants stay in the database and are
+    reassessed after this pass. The web-search gap fill (4.2) is off for Wave 3.
 - Overture is a bulk download, so there is no per-query result cap and no need to search
   postcode by postcode. The whole of Germany is one local query per monthly release. Waves
   control only the order of research and publishing.
