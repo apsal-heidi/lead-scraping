@@ -228,6 +228,8 @@ def _each_slug(ctx: Ctx, fn):
 
 
 FORCE_NATIONAL = False     # --directories-rerun: fetch the national member lists again
+_OSM_COUNTY_FAILED: dict[str, float] = {}   # county -> time.monotonic() of an Overpass failure in this process
+OSM_COUNTY_COOLDOWN = 600.0                 # seconds: towns of a failed county skip instead of hammering Overpass
 _ONCE_LOCK = threading.Lock()   # once-per-run fetches (national lists, a county's OSM query) must not run twice in two batch threads
 
 
@@ -271,7 +273,15 @@ def ad_osm(ctx):
     with _ONCE_LOCK:
         if ctl_get(ctx.db, key):
             return {'skipped': f'county {county} already queried'}
-        rep = osm.run_area(ctx.db, county, waves=(3,))
+        failed = _OSM_COUNTY_FAILED.get(county)
+        if failed is not None and time.monotonic() - failed < OSM_COUNTY_COOLDOWN:
+            return {'skipped': f'overpass unavailable (county {county} failed recently); marked osm_retry_county:{county}'}
+        try:
+            rep = osm.run_area(ctx.db, county, waves=(3,))
+        except osm.OverpassError as e:            # never stop a batch for OSM; osm_county stays unset so a later run retries
+            _OSM_COUNTY_FAILED[county] = time.monotonic()
+            ctl_set(ctx.db, f'osm_retry_county:{county}', core.now())
+            return {'skipped': f'overpass unavailable ({e}); marked osm_retry_county:{county}'}
         ctl_set(ctx.db, key, core.now())
         return rep
 
