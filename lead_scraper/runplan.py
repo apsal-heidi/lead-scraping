@@ -346,7 +346,11 @@ def ad_context(ctx):
 
 
 def ad_score(ctx):
-    return _each_slug(ctx, lambda s: _pipe().step_score(ctx.db, s))
+    # whole-DB repairs once per batch step (step_score's own per-town guard re-scanned the whole DB for every town)
+    g = _pipe().step_guard_batch(ctx.db, ctx.slugs)
+    if len(ctx.slugs) == 1:
+        g = {ctx.slugs[0]: g}
+    return _each_slug(ctx, lambda s: {**_pipe().step_score(ctx.db, s, guard=False), 'guard': g.get(s)})
 
 
 def ad_audit(ctx):

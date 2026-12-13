@@ -1146,9 +1146,11 @@ def step_audit(db, batch):
     return {'counts': res['counts'], 'hard': res['hard'], 'report': res['report']}
 
 
-def step_score(db, batch):
+def step_score(db, batch, guard=True):
+    """guard=False: the caller already ran the repairs (runplan ad_score: step_guard_batch once per batch step);
+    the result's 'guard' is then None."""
     from lead_scraper import emailguess, score
-    guard = step_guard(db, batch)                        # repairs first: Fit / Access / best contact see clean data
+    guard = step_guard(db, batch) if guard else None     # repairs first: Fit / Access / best contact see clean data
     r = score.score_all(db, batch=batch, sample=SAMPLE)  # writes Fit, Access, tier, gaps and call notes
     # step 8b: guessed e-mail for the best contact per type, after Access is known (never part of it)
     guesses = 0
