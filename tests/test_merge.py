@@ -356,3 +356,103 @@ def test_same_firm_other_spelling_still_merges(tmp_path):
     r = merge.run(db, 'hh')
     assert len(r['applied']) == 2 and r['doubtful'] == []
     assert db.execute("SELECT count(*) FROM leads WHERE excluded LIKE 'duplicate of %'").fetchone()[0] == 2
+
+
+# ------------------------------------------------------------------ group_links (pinned behaviour)
+def _group_links_reference(db, leads, reg, own, pair_keys, review=None):
+    """The pre-index implementation (every register entry against every lead), kept to pin the result."""
+    by_no = {}
+    for k, rs in own.items():
+        for r in rs:
+            by_no.setdefault(k, r['lead_id'])
+    pw = merge.place_words(db)
+    memo: dict = {}
+    out, seen = [], set()
+    for r in reg:
+        if r['role'] == 'own' or r['lead_id'] not in leads:
+            continue
+        target, via = None, None
+        if merge.court_key(r['court']) and (r['reg_type'], merge.re.sub(r'[^0-9A-Za-z]', '', r['reg_no']).upper(), merge.court_key(r['court'])) in by_no:
+            target = by_no[(r['reg_type'], merge.re.sub(r'[^0-9A-Za-z]', '', r['reg_no']).upper(), merge.court_key(r['court']))]
+            via = f'register number {r["reg_type"]} {r["reg_no"]} {r["court"]}'
+        if not target and r['role'] in ('general_partner', 'parent') and r['entity_name']:
+            for i, l in leads.items():
+                if i == r['lead_id'] or (r['role'] == 'general_partner' and merge._legal_sig(l['name']) == 'kg'):
+                    continue
+                ok, loose = merge._group_name_match(pw, r['entity_name'], l, leads[r['lead_id']], memo)
+                if ok:
+                    target, via = i, f'{r["role"]} named in the Impressum'
+                    break
+                if loose and review is not None and frozenset((i, r['lead_id'])) not in pair_keys:
+                    review.append({'ids': [r['lead_id'], i], 'stem': f'group {r["entity_name"]}',
+                                   'reason': f'possible group link (name only): {r["entity_name"]} ~ {l["name"]}'})
+        if not target or target == r['lead_id'] or frozenset((target, r['lead_id'])) in pair_keys:
+            continue
+        if (r['lead_id'], target) in seen:
+            continue
+        seen.add((r['lead_id'], target))
+        out.append({'lead': r['lead_id'], 'target': target, 'relation': r['role'], 'via': via, 'quote': r['quote'],
+                    'entity': r['entity_name'], 'page_id': r['page_id'], 'block_id': r['block_id']})
+    return out
+
+
+def _rr(lead_id, role, entity=None, reg_type='HRB', reg_no='1', court='Köln'):
+    return {'lead_id': lead_id, 'role': role, 'entity_name': entity, 'reg_type': reg_type, 'reg_no': reg_no, 'court': court,
+            'quote': 'q', 'page_id': 'p', 'block_id': 'b'}
+
+
+def _gl(db, leads_spec, reg, own=None):
+    """-> (out, review) of the new and the reference implementation, asserted identical."""
+    for i, name, kw in leads_spec:
+        _lead(db, i, name, **kw)
+    leads = {l['id']: l for l in core.rows(db, 'SELECT rowid AS rid, * FROM leads ORDER BY rowid')}
+    own = own or {}
+    rn, ro = [], []
+    n = merge.group_links(db, leads, reg, own, set(), rn)
+    o = _group_links_reference(db, leads, reg, own, set(), ro)
+    assert n == o and rn == ro
+    return n, rn
+
+
+def test_group_links_register_number(tmp_path):
+    db = core.connect(tmp_path / 'g.sqlite')
+    own = {('HRB', '4711', 'koeln'): [_rr('b', 'own', reg_no='4711')]}
+    reg = [_rr('a', 'parent', 'Zeta Holding GmbH', reg_no='4711')]
+    out, review = _gl(db, [('a', 'Alpha Wohnen GmbH', {}), ('b', 'Beta Immo GmbH', {})], reg, own)
+    assert [(x['lead'], x['target'], x['via']) for x in out] == [('a', 'b', 'register number HRB 4711 Köln')]
+
+
+def test_group_links_general_partner_domain(tmp_path):
+    db = core.connect(tmp_path / 'g.sqlite')
+    reg = [_rr('a', 'general_partner', 'Quarzfeld Verwaltungs GmbH', reg_no='', court='')]
+    out, review = _gl(db, [('a', 'Quarzfeld Objekt GmbH & Co. KG', {'website': 'https://quarzfeld-gruppe.de', 'city': 'Köln'}),
+                           ('b', 'Quarzfeld GmbH', {'website': 'https://www.quarzfeld-gruppe.de', 'city': 'Bonn'})], reg)
+    assert [(x['lead'], x['target'], x['relation']) for x in out] == [('a', 'b', 'general_partner')]
+
+
+def test_group_links_loose_name_only_review(tmp_path):
+    db = core.connect(tmp_path / 'g.sqlite')
+    reg = [_rr('a', 'parent', 'Quarzfeld GmbH', reg_no='', court='')]
+    out, review = _gl(db, [('a', 'Alpha Wohnen GmbH', {'city': 'Köln'}),
+                           ('b', 'Quarzfeld GmbH', {'city': 'Bonn', 'website': 'https://b-quarz.de'})], reg)
+    assert out == []
+    assert [(x['ids'], x['stem']) for x in review] == [(['a', 'b'], 'group Quarzfeld GmbH')]
+    assert 'name only' in review[0]['reason']
+
+
+def test_group_links_general_partner_skips_kg_target(tmp_path):
+    db = core.connect(tmp_path / 'g.sqlite')
+    spec = [('a', 'Alpha Wohnen GmbH', {}), ('b', 'Quarzfeld Objekt GmbH & Co. KG', {})]
+    out, review = _gl(db, spec, [_rr('a', 'general_partner', 'Quarzfeld Objekt', reg_no='', court='')])
+    assert out == [] and review == []
+    # a parent entity is not subject to that rule
+    out, review = _gl(core.connect(tmp_path / 'g2.sqlite'), spec, [_rr('a', 'parent', 'Quarzfeld Objekt', reg_no='', court='')])
+    assert [(x['lead'], x['target']) for x in out] == [('a', 'b')]
+
+
+def test_group_links_first_match_in_leads_order(tmp_path):
+    db = core.connect(tmp_path / 'g.sqlite')
+    reg = [_rr('a', 'parent', 'Quarzfeld GmbH', reg_no='', court='')]
+    spec = [('a', 'Alpha Wohnen GmbH', {}), ('c', 'Quarzfeld GmbH', {}), ('b', 'Quarzfeld GmbH', {})]
+    out, review = _gl(db, spec, reg)
+    assert [(x['lead'], x['target']) for x in out] == [('a', 'c')]      # c was inserted before b

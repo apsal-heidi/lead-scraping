@@ -714,7 +714,8 @@ def group_links(db, leads: dict, reg: list[dict], own: dict, pair_keys: set, rev
         for r in rs:
             by_no.setdefault(k, r['lead_id'])
     pw = place_words(db)
-    memo: dict = {}                 # name -> distinctive tokens (11 Dec 2026: 7.5M name pairs, 21 min per call)
+    memo: dict = {}                 # name -> distinctive tokens
+    index = None
     out, seen = [], set()
     for r in reg:
         if r['role'] == 'own' or r['lead_id'] not in leads:
@@ -724,7 +725,19 @@ def group_links(db, leads: dict, reg: list[dict], own: dict, pair_keys: set, rev
             target = by_no[(r['reg_type'], re.sub(r'[^0-9A-Za-z]', '', r['reg_no']).upper(), court_key(r['court']))]
             via = f'register number {r["reg_type"]} {r["reg_no"]} {r["court"]}'
         if not target and r['role'] in ('general_partner', 'parent') and r['entity_name']:
-            for i, l in leads.items():
+            if index is None:       # name token -> positions in `leads` order, built once on first use
+                ids, index = list(leads), defaultdict(list)
+                for pos, i in enumerate(ids):
+                    nm = leads[i]['name']
+                    for t in set(_key_tokens(nm)) | (memo[nm] if nm in memo else memo.setdefault(nm, distinctive_tokens(pw, nm))):
+                        index[t].append(pos)
+            ent = r['entity_name']
+            toks = set(_key_tokens(ent)) | (memo[ent] if ent in memo else memo.setdefault(ent, distinctive_tokens(pw, ent)))
+            # a pair can only be ok / loose when the two names share a key or distinctive token (both tests need a
+            # non-empty subset relation); candidates stay in `leads` order, so the first match wins as before
+            for pos in sorted({p for t in toks for p in index.get(t, ())}):
+                i = ids[pos]
+                l = leads[i]
                 if i == r['lead_id'] or (r['role'] == 'general_partner' and _legal_sig(l['name']) == 'kg'):
                     continue
                 ok, loose = _group_name_match(pw, r['entity_name'], l, leads[r['lead_id']], memo)
