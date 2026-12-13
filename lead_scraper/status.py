@@ -96,7 +96,8 @@ def build(db, run_dir: Path | str | None = None, now: datetime | None = None, sc
     customs = custom_batches(db)
     sb = next((b for b in customs if b['key'] == scope), None) if scope else None
     scope_slugs = [c['slug'] for c in sb['cities']] if sb else None
-    allb = [sb] if sb else geo.batches(db)
+    min_pop = runplan.stored_min_pop(db)
+    allb = [sb] if sb else runplan.wave_batches(db, None, min_pop)
     # unscoped: custom batches show up under "batches" (status, steps) but not in plan / city counts (their cities are
     # already part of the regular batches)
     # custom batches finished before this run started (rehearsal, tests) are hidden from the unscoped view
@@ -162,7 +163,7 @@ def build(db, run_dir: Path | str | None = None, now: datetime | None = None, sc
     rank = {'failed': 4, 'running': 3, 'pending': 2, 'done': 0, 'skipped': 0}
     batches = []
     for b in listed:
-        rows = rs_by_batch.get(b['key'], [])
+        rows = [r for r in rs_by_batch.get(b['key'], []) if r['ags'] not in (b.get('skip_ags') or ())]
         steps: dict[str, dict] = {}
         for r in rows:
             s = steps.setdefault(r['step'], {'status': 'done', 'seconds': 0.0, 'count': 0})
@@ -256,7 +257,7 @@ def build(db, run_dir: Path | str | None = None, now: datetime | None = None, sc
         except ValueError:
             b = None
     if b is None and key:
-        b = next((x for x in geo.batches(db) if x['key'] == key), None)
+        b = next((x for x in runplan.wave_batches(db) if x['key'] == key), None)
     if b is not None:
         rules = runplan.evaluate_stop_rules(db, b, runplan.ctl_get(db, f'batch_started:{key}'), pilot)
     # ---- errors

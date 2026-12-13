@@ -372,9 +372,44 @@ def tag_smoke(db, slug: str, n: int) -> list[str]:
 
 
 # ---------------------------------------------------------------- state helpers
-def batch_rows(db, key: str) -> list[dict]:
-    """run_state rows of a batch; rows of steps that no longer exist (the old per-batch 'export') are ignored."""
-    return [r for r in core.rows(db, 'SELECT * FROM run_state WHERE batch_key=?', (key,)) if r['step'] in STEP_NAMES + (SMOKE,)]
+def batch_rows(db, key: str, skip_ags=()) -> list[dict]:
+    """run_state rows of a batch; rows of steps that no longer exist (the old per-batch 'export') are ignored. skip_ags:
+    towns left out by --min-pop: their per-city rows do not count (they may still be 'pending' from an earlier run)."""
+    return [r for r in core.rows(db, 'SELECT * FROM run_state WHERE batch_key=?', (key,))
+            if r['step'] in STEP_NAMES + (SMOKE,) and not (skip_ags and r['ags'] in skip_ags)]
+
+
+# ---------------------------------------------------------------- --min-pop (towns below a population are left out)
+def stored_min_pop(db) -> int:
+    """The population floor of the current run (run_control 'min_pop'); 0 = off."""
+    try:
+        return max(0, int(ctl_get(db, 'min_pop', 0) or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def apply_min_pop(batches: list[dict], min_pop: int) -> list[dict]:
+    """THE central filter for wave batches: towns with population < min_pop are dropped from 'cities' (so every step,
+    per-city and per-batch, only sees the included towns), 'population' and 'done' are recomputed over the rest, and a
+    batch left without towns is dropped. 'skip_ags' (the left-out towns) lets batch_status / _batch_complete ignore their
+    run_state rows; 'cities_all' keeps the original count. min_pop <= 0 returns the batches untouched."""
+    if not min_pop or min_pop <= 0:
+        return batches
+    out = []
+    for b in batches:
+        keep = [c for c in b['cities'] if (c['population'] or 0) >= min_pop]
+        if not keep:
+            continue
+        skip = frozenset(c['ags'] for c in b['cities'] if (c['population'] or 0) < min_pop)
+        out.append({**b, 'cities': keep, 'population': sum(c['population'] or 0 for c in keep),
+                    'done': all(c['done'] for c in keep), 'skip_ags': skip, 'cities_all': len(b['cities']),
+                    'min_pop': min_pop})
+    return out
+
+
+def wave_batches(db, wave: int | None = None, min_pop: int | None = None) -> list[dict]:
+    """geo.batches with the --min-pop filter (min_pop None = the stored value of the run)."""
+    return apply_min_pop(geo.batches(db, wave), stored_min_pop(db) if min_pop is None else min_pop)
 
 
 def open_cities(batch: dict) -> list[dict]:
@@ -458,13 +493,25 @@ def sync_batch(db, batch: dict, smoke: int | None = None) -> None:
     for step, ags, _ in plan_items(batch, smoke):
         db.execute("INSERT OR IGNORE INTO run_state(batch_key,ags,step,status,attempts) VALUES(?,?,?,'pending',0)",
                    (batch['key'], ags, step))
+    # Towns that were left out (--min-pop) and come back (a later run with a lower / no floor) need the batch-level steps
+    # again: their leads did not exist when qualify ... report ran. Those steps only touch leads that still need them.
+    city_steps = [s.name for s in STEPS if s.scope == 'city']
+    batch_steps = [s.name for s in STEPS if s.scope != 'city']
+    ags_in = [c['ags'] for c in open_cities(batch)]
+    if ags_in and db.execute(f"SELECT 1 FROM run_state WHERE batch_key=? AND status NOT IN ('done','skipped') "
+                             f"AND ags IN ({','.join('?' * len(ags_in))}) "
+                             f"AND step IN ({','.join('?' * len(city_steps))}) LIMIT 1",
+                             (batch['key'], *ags_in, *city_steps)).fetchone() and any(
+            r['status'] == 'done' for r in batch_rows(db, batch['key'], batch.get('skip_ags') or ()) if r['step'] in batch_steps):
+        db.execute(f"UPDATE run_state SET status='pending', attempts=0 WHERE batch_key=? AND status='done' "
+                   f"AND step IN ({','.join('?' * len(batch_steps))})", (batch['key'], *batch_steps))
     db.commit()
 
 
 def batch_status(db, batch: dict) -> str:
     if batch['done']:
         return 'done'
-    rows = batch_rows(db, batch['key'])
+    rows = batch_rows(db, batch['key'], batch.get('skip_ags') or ())
     if not rows:
         return 'pending'
     st = {r['status'] for r in rows}
@@ -588,7 +635,7 @@ class Runner:
     def __init__(self, db, run_dir: Path | str | None = None, adapters: dict | None = None,
                  budget_usd: float | None = None, batch_budget_usd: float | None = None,
                  on_step=None, smoke: int | None = None, out=print, from_step: str | None = None, backup_fn=None,
-                 inflight: int | None = None):
+                 inflight: int | None = None, min_pop: int | None = None):
         self._tl = threading.local()                     # per batch thread: .db, .key (LS_INFLIGHT>1)
         self._main_db = db
         self.run_dir = Path(run_dir) if run_dir else RUN_DIR
@@ -598,6 +645,8 @@ class Runner:
         if from_step and from_step not in STEP_NAMES:
             raise ValueError(f'unknown step {from_step!r}; steps: {", ".join(STEP_NAMES)}')
         self.from_step = from_step
+        self.min_pop_arg = min_pop                       # None = the stored run value; 0 clears it
+        self.min_pop = 0
         self.stop = False
         self._guards: dict[int, core.Guard] = {}         # thread id -> the guard of the step that thread runs
         self.inflight = max(1, int(os.environ.get('LS_INFLIGHT', 1) if inflight is None else inflight))
@@ -871,13 +920,17 @@ class Runner:
 
     # ---- main loop
     def run(self, wave: int | None = None, batches: int | None = None, until_step: str | None = None,
-            dry_run: bool = False, custom: list[dict] | None = None, new_run: bool | None = None) -> dict:
+            dry_run: bool = False, custom: list[dict] | None = None, new_run: bool | None = None, min_pop: int | None = None) -> dict:
         """new_run: True = always start a fresh run (budget base and dashboard totals restart); False (`resume`) = never,
         unless no run exists yet; None (`run`) = fresh only after a finished run (state None/''/idle/done)."""
         db = self.db
         if until_step and until_step not in STEP_NAMES:
             raise ValueError(f'unknown step {until_step!r}; steps: {", ".join(STEP_NAMES)}')
-        todo = list(custom) if custom else [b for b in geo.batches(db, wave) if not b['done']]
+        self.min_pop = 0
+        if not custom:
+            self.min_pop = self._resolve_min_pop(min_pop, persist=not dry_run)
+            self._announce_min_pop(wave)
+        todo = list(custom) if custom else [b for b in self._wave_batches(wave) if not b['done']]
         if not custom and wave in (None, 1):
             rem = remainder_batch(db, persist=not dry_run)
             if rem:
@@ -911,9 +964,27 @@ class Runner:
                 self._finish_backups()
                 return {'batches': n, **res}
         self._finish_backups()
-        self.set_state('done' if (custom or not any(not b['done'] for b in geo.batches(db, wave))) else 'idle',
+        self.set_state('done' if (custom or not any(not b['done'] for b in self._wave_batches(wave))) else 'idle',
                        f'{n} batch(es) processed')
         return {'batches': n, 'state': 'ok'}
+
+    def _resolve_min_pop(self, arg: int | None, persist: bool) -> int:
+        """--min-pop N: stored in run_control when given (0 clears); without it the stored value stays in force."""
+        if arg is None:
+            arg = self.min_pop_arg
+        if arg is None:
+            return stored_min_pop(self.db)
+        arg = max(0, int(arg))
+        if persist and arg != stored_min_pop(self.db):
+            ctl_set(self.db, 'min_pop', str(arg))
+        return arg
+
+    def _wave_batches(self, wave: int | None) -> list[dict]:
+        return apply_min_pop(geo.batches(self.db, wave), self.min_pop)
+
+    def _announce_min_pop(self, wave: int | None) -> None:
+        if self.min_pop > 0:
+            self.out(min_pop_line(geo.batches(self.db, wave), self.min_pop, wave))
 
     def _do_batch(self, batch: dict, until_step: str | None, pilot: dict) -> dict | None:
         """One batch from its first open step to the end (own connection when called in a batch thread). None = ok and
@@ -1027,7 +1098,7 @@ class Runner:
             return {'batches': n, 'state': state, **({'rules': rules} if rules else {})}
         self._threaded = False
         self._final_merge(n)
-        self.set_state('done' if (custom or not any(not b['done'] for b in geo.batches(db, wave))) else 'idle',
+        self.set_state('done' if (custom or not any(not b['done'] for b in self._wave_batches(wave))) else 'idle',
                        f'{n} batch(es) processed')
         return {'batches': n, 'state': 'ok'}
 
@@ -1048,7 +1119,7 @@ class Runner:
         self.backups.request(tag)
         w = batch.get('wave')
         if w and not batch.get('custom'):
-            if all(b['done'] or batch_status(self.db, b) == 'done' for b in geo.batches(self.db, w)):
+            if all(b['done'] or batch_status(self.db, b) == 'done' for b in self._wave_batches(w)):
                 self.backups.request(f'w{w}')
 
     def _finish_backups(self) -> None:
@@ -1067,7 +1138,7 @@ class Runner:
         self.db.commit()
 
     def _batch_complete(self, batch) -> bool:
-        return all(r['status'] in ('done', 'skipped') for r in batch_rows(self.db, batch['key']))
+        return all(r['status'] in ('done', 'skipped') for r in batch_rows(self.db, batch['key'], batch.get('skip_ags') or ()))
 
     def _run_batch(self, batch: dict, until_step: str | None) -> str:
         db, key = self.db, batch['key']
@@ -1212,11 +1283,22 @@ def retry_batch(db, key: str) -> int:
     return cur.rowcount
 
 
+def min_pop_line(all_batches: list[dict], min_pop: int, wave: int | None = None) -> str:
+    """'min population 5,000: 2,231 of 5,000 towns in wave 3 (N of M batches)'"""
+    tot = sum(len(b['cities']) for b in all_batches)
+    kept = apply_min_pop(all_batches, min_pop)
+    return (f"min population {min_pop:,}: {sum(len(b['cities']) for b in kept):,} of {tot:,} towns in "
+            f"{'wave ' + str(wave) if wave else 'all waves'} ({len(kept)} of {len(all_batches)} batches)")
+
+
 def status_text(db) -> str:
     ensure(db)
     lines = [f"run: {ctl_get(db, 'state', 'idle')}  {ctl_get(db, 'message', '')}"]
+    mp = stored_min_pop(db)
+    if mp:
+        lines.append(min_pop_line(geo.batches(db), mp))
     waves = {}
-    allb = geo.batches(db)
+    allb = apply_min_pop(geo.batches(db), mp)
     for b in allb:
         w = waves.setdefault(b['wave'], [0, 0])
         w[0] += 1
@@ -1301,6 +1383,9 @@ def main(argv=None) -> int:
     p.add_argument('--batches-custom', metavar='NAME=slug,slug', action='append',
                    help='ad-hoc batch of existing city slugs, e.g. rehearsal=koeln,duesseldorf; repeat for several batches '
                         '(they run in plan order, LS_INFLIGHT at a time)')
+    p.add_argument('--min-pop', type=int, default=None, metavar='N',
+                   help='run/resume/dry-run: leave out wave-batch towns with population < N (0 = off, clears the stored value; '
+                        'without it the stored value stays in force). The towns stay untouched for a later run')
     p.add_argument('--from-step', help='skip the steps before this one (e.g. qualify: no re-discovery of the cities)')
     p.add_argument('--out', help='final-export: output directory (default data/exports/final-<date>/)')
     p.add_argument('--states', help='final-export: comma list of Bundesländer')
@@ -1354,7 +1439,7 @@ def main(argv=None) -> int:
     FORCE_NATIONAL = a.directories_rerun
     runner = Runner(db, budget_usd=a.budget_usd, batch_budget_usd=a.batch_budget_usd, on_step=on_step, smoke=a.smoke,
                     from_step=a.from_step, backup_fn=None if (a.no_backup or a.dry_run) else _default_backup(),
-                    inflight=int(os.environ.get('LS_INFLIGHT', INFLIGHT_DEFAULT)))
+                    inflight=int(os.environ.get('LS_INFLIGHT', INFLIGHT_DEFAULT)), min_pop=a.min_pop)
     custom = None
     if a.batches_custom:
         custom = []
