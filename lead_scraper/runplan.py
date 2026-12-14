@@ -350,7 +350,9 @@ def ad_score(ctx):
     g = _pipe().step_guard_batch(ctx.db, ctx.slugs)
     if len(ctx.slugs) == 1:
         g = {ctx.slugs[0]: g}
-    return _each_slug(ctx, lambda s: {**_pipe().step_score(ctx.db, s, guard=False), 'guard': g.get(s)})
+    from lead_scraper import phone_repair
+    index = phone_repair.SharedIndex(ctx.db)      # one whole-DB load per batch step; step_score refreshes it per town
+    return _each_slug(ctx, lambda s: {**_pipe().step_score(ctx.db, s, guard=False, index=index), 'guard': g.get(s)})
 
 
 def ad_audit(ctx):

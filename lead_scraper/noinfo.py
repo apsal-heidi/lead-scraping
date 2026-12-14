@@ -17,22 +17,35 @@ def find(db, lead_ids) -> set[str]:
     ids = set(lead_ids)
     if not ids:
         return set()
+    todo = list(ids)
+    parts = [todo[n:n + 400] for n in range(0, len(todo), 400)]
+
+    def sel(sql, part, extra=''):
+        return core.rows(db, f"{sql} IN ({','.join('?' * len(part))}){extra}", part)
+
     # a city / county / regional portal link is a cited listing, not the firm's website (portals.is_city_portal, M3)
-    have = {r['id'] for r in core.rows(db, 'SELECT id, website, main_phone, general_email FROM leads')
-            if (r['main_phone'] or '').strip() or (r['general_email'] or '').strip()
-            or ((r['website'] or '').strip() and not portals.is_city_portal(r['website']))}
+    have = set()
+    for part in parts:
+        have |= {r['id'] for r in sel('SELECT id, website, main_phone, general_email FROM leads WHERE id', part)
+                 if (r['main_phone'] or '').strip() or (r['general_email'] or '').strip()
+                 or ((r['website'] or '').strip() and not portals.is_city_portal(r['website']))}
     # a stored page counts only when it sits on a domain that confirms the firm (sitelink): search pages of random
     # hosts (news, references, authorities) do not make a lead reachable
-    page_ids = {r['lead_id'] for r in core.rows(db, 'SELECT DISTINCT lead_id FROM pages')} & (ids - have)
-    for l in core.rows(db, f"SELECT * FROM leads WHERE id IN ({','.join('?' * len(page_ids))})", list(page_ids)) if page_ids else []:
-        if sitelink.confirm_domain(db, l):
-            have.add(l['id'])
-    have |= {r['lead_id'] for r in core.rows(
-        db, "SELECT lead_id FROM contacts WHERE COALESCE(status,'found')='found' "
-            "AND (TRIM(COALESCE(phone,''))!='' OR TRIM(COALESCE(email,''))!='')")}
-    have |= {r['lead_id'] for r in core.rows(
-        db, "SELECT lead_id FROM channels WHERE status='confirmed' AND label!='third_party' "
-            "AND TRIM(COALESCE(value,''))!=''")}
+    page_ids: set = set()
+    for part in parts:
+        page_ids |= {r['lead_id'] for r in sel('SELECT DISTINCT lead_id FROM pages WHERE lead_id', part)} & (ids - have)
+    page_list = list(page_ids)
+    for n in range(0, len(page_list), 400):
+        for l in sel('SELECT * FROM leads WHERE id', page_list[n:n + 400]):
+            if sitelink.confirm_domain(db, l):
+                have.add(l['id'])
+    for part in parts:
+        have |= {r['lead_id'] for r in sel(
+            "SELECT lead_id FROM contacts WHERE COALESCE(status,'found')='found' "
+            "AND (TRIM(COALESCE(phone,''))!='' OR TRIM(COALESCE(email,''))!='') AND lead_id", part)}
+        have |= {r['lead_id'] for r in sel(
+            "SELECT lead_id FROM channels WHERE status='confirmed' AND label!='third_party' "
+            "AND TRIM(COALESCE(value,''))!='' AND lead_id", part)}
     return ids - have
 
 

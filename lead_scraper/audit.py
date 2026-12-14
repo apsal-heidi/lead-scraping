@@ -64,9 +64,25 @@ def _issue(out: dict, check: str, lead: dict, detail: str, example: str = '') ->
                                  'detail': detail, 'example': example})
 
 
+def _rows_of(db, sql: str, by_id, chunk: int = 400) -> list[dict]:
+    """`sql` (a WHERE clause, selecting rowid AS _rid) restricted to the audited leads in SQL, in table (rowid) order
+    like the whole-table scan it replaces."""
+    ids = list(by_id)
+    out: list[dict] = []
+    for n in range(0, len(ids), chunk):
+        part = ids[n:n + chunk]
+        out += core.rows(db, f"{sql} AND lead_id IN ({','.join('?' * len(part))})", part)
+    out.sort(key=lambda r: r['_rid'])
+    for r in out:
+        del r['_rid']
+    return out
+
+
 def run_audit(db, batch: str | None = None, lead_ids=None, out_dir: Path | str | None = None, write: bool = True,
-              tag: str | None = None) -> dict:
-    """Run all checks over the non-excluded leads of the batch (comma list) or `lead_ids`. Returns
+              tag: str | None = None, index=None) -> dict:
+    """index: a phone_repair.SharedIndex already current for the audited leads (a batch step that audits many towns
+    builds it once); None = a fresh shared_numbers(db) scan.
+    Run all checks over the non-excluded leads of the batch (comma list) or `lead_ids`. Returns
     {'counts': {check: n}, 'hard': n, 'issues': {check: [rows]}, 'summary': one line, 'report': path or None}."""
     bs = [b for b in str(batch or '').split(',') if b]
     sql = 'SELECT * FROM leads WHERE excluded IS NULL' + (f" AND batch IN ({','.join('?' * len(bs))})" if bs else '')
@@ -82,9 +98,8 @@ def run_audit(db, batch: str | None = None, lead_ids=None, out_dir: Path | str |
         why = _phone_defect(l['main_phone'], l['postcode'])
         if why:
             _issue(out, '1', l, f'leads.main_phone: {why}', l['main_phone'])
-    chan_rows = [r for r in core.rows(db, "SELECT * FROM channels WHERE kind='phone'") if r['lead_id'] in by_id]
-    ctc_rows = [r for r in core.rows(db, "SELECT * FROM contacts WHERE phone IS NOT NULL AND phone!=''")
-                if r['lead_id'] in by_id]
+    chan_rows = _rows_of(db, "SELECT rowid AS _rid, * FROM channels WHERE kind='phone'", by_id)
+    ctc_rows = _rows_of(db, "SELECT rowid AS _rid, * FROM contacts WHERE phone IS NOT NULL AND phone!=''", by_id)
     for r in ctc_rows:
         why = _phone_defect(r['phone'], by_id[r['lead_id']]['postcode'])
         if why:
@@ -130,7 +145,7 @@ def run_audit(db, batch: str | None = None, lead_ids=None, out_dir: Path | str |
             _issue(out, '2a', l, f'office channel {r["value"]}: {why}' + (f" (fresh scan: {fresh['reason']})" if fresh else ''), quote[:160])
 
     # ---- 2b. shared numbers
-    shared, _kept = phone_repair.shared_numbers(db)
+    shared, _kept = index.shared() if index is not None else phone_repair.shared_numbers(db)
     for k, ls in shared.items():
         for l in ls:
             if l['id'] in by_id:
@@ -138,9 +153,8 @@ def run_audit(db, batch: str | None = None, lead_ids=None, out_dir: Path | str |
 
     # ---- 3 / 4 / 5 per lead
     contacts_of: dict[str, list[dict]] = defaultdict(list)
-    for r in core.rows(db, "SELECT * FROM contacts WHERE COALESCE(status,'found')='found'"):
-        if r['lead_id'] in by_id:
-            contacts_of[r['lead_id']].append(r)
+    for r in _rows_of(db, "SELECT rowid AS _rid, * FROM contacts WHERE COALESCE(status,'found')='found'", by_id):
+        contacts_of[r['lead_id']].append(r)
     pages: dict[str, list] = {}
 
     def block(c) -> str:

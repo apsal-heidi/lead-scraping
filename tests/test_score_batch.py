@@ -58,7 +58,7 @@ def test_ad_score_guards_once_and_scores_without_town_guard(tmp_path, monkeypatc
     calls = []
     monkeypatch.setattr(pipeline, 'step_guard_batch', lambda d, b, rescan=False: calls.append(('batch', list(b))) or {t: {'g': t} for t in b})
     monkeypatch.setattr(pipeline, 'step_guard', lambda *a, **k: calls.append(('town',)) or {})
-    monkeypatch.setattr(pipeline, 'step_score', lambda d, b, guard=True: calls.append(('score', b, guard)) or {'n': b, 'guard': None})
+    monkeypatch.setattr(pipeline, 'step_score', lambda d, b, guard=True, **k: calls.append(('score', b, guard)) or {'n': b, 'guard': None})
     out = runplan.ad_score(_ctx(db))
     assert calls == [('batch', TOWNS)] + [('score', t, False) for t in TOWNS]
     assert {t: out[t]['guard'] for t in TOWNS} == {t: {'g': t} for t in TOWNS}      # report['guard'] still present
@@ -67,7 +67,7 @@ def test_ad_score_guards_once_and_scores_without_town_guard(tmp_path, monkeypatc
 def test_ad_score_single_town(tmp_path, monkeypatch):
     db = _build(tmp_path / 'a.sqlite')
     monkeypatch.setattr(pipeline, 'step_guard_batch', lambda d, b, rescan=False: {'stopped': None})
-    monkeypatch.setattr(pipeline, 'step_score', lambda d, b, guard=True: {'guard': None})
+    monkeypatch.setattr(pipeline, 'step_score', lambda d, b, guard=True, **k: {'guard': None})
     assert runplan.ad_score(_ctx(db, ['t1'])) == {'guard': {'stopped': None}}
 
 

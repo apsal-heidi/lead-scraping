@@ -1133,11 +1133,19 @@ def step_guard_batch(db, batches, rescan=False):
     return out
 
 
-def step_audit(db, batch):
+def _audit_indexed(db, batch, index):
+    """step_audit with a shared phone index brought up to date for this town (its leads' phones / channels may have
+    changed since the index was built); the index then equals a fresh shared_numbers(db) scan."""
+    if index is not None:
+        index.refresh(db, [r['id'] for r in core.rows(db, 'SELECT id FROM leads WHERE batch=?', (batch,))])
+    return step_audit(db, batch, index=index)
+
+
+def step_audit(db, batch, index=None):
     """Audit gate (lead_scraper.audit): one summary line; hard findings are printed loudly and make main() exit 2."""
     global AUDIT_HARD
     from lead_scraper import audit
-    res = audit.run_audit(db, batch, lead_ids=_ids(db, batch), tag=_tag(batch))
+    res = audit.run_audit(db, batch, lead_ids=_ids(db, batch), tag=_tag(batch), index=index)
     print(res['summary'], file=sys.stderr)
     if res['hard']:
         AUDIT_HARD += res['hard']
@@ -1146,9 +1154,10 @@ def step_audit(db, batch):
     return {'counts': res['counts'], 'hard': res['hard'], 'report': res['report']}
 
 
-def step_score(db, batch, guard=True):
+def step_score(db, batch, guard=True, index=None):
     """guard=False: the caller already ran the repairs (runplan ad_score: step_guard_batch once per batch step);
-    the result's 'guard' is then None."""
+    the result's 'guard' is then None.
+    index: a phone_repair.SharedIndex for the audit; refreshed here for the town's leads before the audit."""
     from lead_scraper import emailguess, score
     guard = step_guard(db, batch) if guard else None     # repairs first: Fit / Access / best contact see clean data
     r = score.score_all(db, batch=batch, sample=SAMPLE)  # writes Fit, Access, tier, gaps and call notes
@@ -1159,7 +1168,7 @@ def step_score(db, batch, guard=True):
                          (batch, SAMPLE) if SAMPLE else (batch,)):
         guesses += len(emailguess.run_lead(db, row['lead_id'], json.loads(row['access_by_type'] or '{}'), commit=False))
     db.commit()
-    return {**r, 'email_guesses': guesses, 'guard': guard, 'audit': step_audit(db, batch)}
+    return {**r, 'email_guesses': guesses, 'guard': guard, 'audit': _audit_indexed(db, batch, index)}
 
 
 def step_reviews(db, batch, max_requests, dry_run=False):
