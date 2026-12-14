@@ -356,6 +356,32 @@ _ID_RX = re.compile(r'\b[0-9a-f]{20}\b')
 _STATIC_ALLOW_MIN_LEN = 5
 
 
+_OWN_VOCAB: set[str] | None = None
+
+
+def _own_vocab() -> set[str]:
+    """Words of the string literals in this module (the text our own code writes into the dashboard: labels, eta_basis,
+    ...). A one-word lead name equal to one of them ("Research", 14 Dec 2026) is no hit. Built from the source, never
+    from the generated JSON."""
+    global _OWN_VOCAB
+    if _OWN_VOCAB is None:
+        import ast
+        words: set[str] = set()
+        tree = ast.parse(Path(__file__).read_text())
+        docs = set()
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and node.body \
+                    and isinstance(node.body[0], ast.Expr) and isinstance(node.body[0].value, ast.Constant):
+                docs.add(id(node.body[0].value))
+        for node in ast.walk(tree):
+            if id(node) in docs:
+                continue
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                words.update(re.findall(r'[a-zäöüß0-9]+', node.value.lower()))
+        _OWN_VOCAB = words
+    return _OWN_VOCAB
+
+
 def privacy_scan(text: str, db) -> list[str]:
     """Hits of firm data in the JSON text: lead names, contact persons, phones, e-mails, URLs, lead ids.
     Empty list = clean. Names equal to a city / state name are not hits (the JSON legitimately has those).
@@ -391,7 +417,7 @@ def privacy_scan(text: str, db) -> list[str]:
 
     # single words of place names ("Kreis Mettmann", "Remseck am Neckar", "Birken-Honigsessen"): a one-word lead name equal
     # to such a word is no hit (11 Dec 2026: leads named "Kreis", "Remseck", "Birken" blocked the publish)
-    allow_words = {w for a in allow for w in re.findall(r'[a-zäöüß0-9]+', a)}
+    allow_words = {w for a in allow for w in re.findall(r'[a-zäöüß0-9]+', a)} | _own_vocab()
     # whole place names as word sequences: a lead name that is part of one ("An Der Ruhr" in "Mülheim an der Ruhr",
     # 12 Dec 2026) is no hit either
     place_seq = '|' + '|'.join(' ' + ' '.join(re.findall(r'[a-zäöüß0-9]+', a)) + ' ' for a in allow) + '|'

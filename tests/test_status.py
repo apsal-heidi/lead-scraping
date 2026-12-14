@@ -85,10 +85,10 @@ def test_privacy_scan_no_false_hit_on_city_substring(db):
 
 def test_privacy_scan_ignores_json_keys(db):
     add_leads(db, 'x', 1)
-    db.execute("UPDATE leads SET name='Value' WHERE id='x-000'")
+    db.execute("UPDATE leads SET name='Quixotel' WHERE id='x-000'")
     db.commit()
-    assert status.privacy_scan(json.dumps({'stop_rules': [{'value': 0.03, 'limit': 0.05}]}), db) == []
-    assert status.privacy_scan(json.dumps({'x': 'Value'}), db)                 # as a value it is still a hit
+    assert status.privacy_scan(json.dumps({'stop_rules': [{'quixotel': 0.03, 'limit': 0.05}]}), db) == []
+    assert status.privacy_scan(json.dumps({'x': 'Quixotel'}), db)              # as a value it is still a hit
 
 def test_write_refuses_on_hit(db, tmp_path, monkeypatch):
     populated(db)
@@ -269,3 +269,15 @@ def test_privacy_scan_lead_name_inside_a_place_name(db):
     db.commit()
     assert status.privacy_scan(json.dumps({'cities': ['Testheim an der Testach']}), db) == []
     assert status.privacy_scan(json.dumps({'x': 'Testach Hausverwaltung GmbH'}), db) != []
+
+
+def test_privacy_scan_own_vocabulary_word_is_not_a_lead_name_hit(db):
+    populated(db)
+    db.execute("UPDATE leads SET name='Research' WHERE id=(SELECT id FROM leads LIMIT 1)")
+    db.execute("UPDATE leads SET name='Quixotel' WHERE id=(SELECT id FROM leads LIMIT 1 OFFSET 1)")
+    db.execute("UPDATE leads SET name='Muster Hausverwaltung' WHERE id=(SELECT id FROM leads LIMIT 1 OFFSET 2)")
+    db.commit()
+    own = json.dumps({'eta_basis': '10912 leads still to research in wave 3 (pilot density 3.0 per 1,000 inhabitants)'})
+    assert status.privacy_scan(own, db) == []
+    assert status.privacy_scan(json.dumps({'x': 'Quixotel'}), db) != []
+    assert status.privacy_scan(json.dumps({'x': 'Muster Hausverwaltung'}), db) != []
