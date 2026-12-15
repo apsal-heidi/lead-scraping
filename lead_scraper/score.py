@@ -473,6 +473,38 @@ def is_decision(c: dict) -> bool:
     return bool(norm(c.get('person'))) and _closeness(c) >= ROLE_POINTS['building_manager']
 
 
+# Hierarchy for the Sales tab ranks and the e-mail guess cap (user, 15 Dec 2026): owner / founder / managing
+# director / board titles first (in this order), then other CEO_owner titles, head of department, building
+# manager, billing staff, other staff, caretakers.
+TOP_TITLES = tuple(re.compile(p, re.I) for p in (
+    r'inhaber', r'gr[uü]nder|gruender', r'gesch[aä]ftsf[uü]hrer|geschaeftsfuehrer|managing director|\bceo\b',
+    r'vorstandsvorsitz', r'vorstand', r'gesch[aä]ftsf[uü]hrung|geschaeftsfuehrung'))
+_GROUP = {'CEO_owner': 1, 'head_of_department': 2, 'building_manager': 3, 'billing_staff': 4}
+CARETAKER_GROUP = 6
+
+
+def hierarchy_rank(c: dict) -> tuple[int, int]:
+    """(group, title index): group 0 = top owner/GF/board titles, 1 other CEO_owner, 2 head of department,
+    3 building manager, 4 billing staff, 5 other staff, 6 caretaker."""
+    if is_caretaker(c):
+        return CARETAKER_GROUP, 0
+    role = _role(c)
+    if c.get('same_as_owner') and role not in ('CEO_owner', 'head_of_department'):
+        role = 'CEO_owner'
+    group = _GROUP.get(role, 5)
+    if group == 1:
+        text = c.get('role_text') or ''
+        for i, rx in enumerate(TOP_TITLES):
+            if rx.search(text):
+                return 0, i
+    return group, 0
+
+
+def hierarchy_key(c: dict, acc: dict | None = None) -> tuple:
+    g, i = hierarchy_rank(c)
+    return g, i, -(acc or {}).get(c.get('id'), 0), bool(c.get('historical')), c.get('id') or ''
+
+
 def _closeness(c: dict) -> int:
     if not norm(c.get('person')):
         return 0

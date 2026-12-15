@@ -453,7 +453,9 @@ def test_non_decision_never_above_decision_in_other_contacts(fx):
     bil = fx.contact('Bea Billing', 'billing_staff', phone='0171 6666666', phone_type='mobile')
     an = fx.an()
     assert an['best']['contact_id'] == best
-    assert [c['id'] for c in other_contacts_list(an)] == [ceo, bil]
+    from lead_scraper.export import ranked_contacts
+    assert [c['id'] for c in ranked_contacts(an)] == [ceo, best, bil]     # by hierarchy, not by Access
+    assert other_contacts_list(an) == []                                # all within the ranked three
 
 
 @pytest.mark.parametrize('text', ['Talent Acquisition Manager', 'Head of Communication', 'Leitung Abteilung Kommunikation',

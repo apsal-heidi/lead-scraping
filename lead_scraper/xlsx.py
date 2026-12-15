@@ -24,7 +24,7 @@ YELLOW = PatternFill('solid', fgColor='FFF2CC')
 LINK = Font(color='1155CC', underline='single')
 WRAP = Alignment(wrap_text=True, vertical='top')
 CLIP = Alignment(wrap_text=False, vertical='top')
-LINK_COLS = ('Website', 'website', 'LinkedIn')
+LINK_COLS = ('Website', 'website', 'LinkedIn', 'LinkedIn 2', 'LinkedIn 3')
 CELL_CAP = 32000                      # Excel limit 32,767
 SHEETS_MAX_CELLS = 10_000_000
 SHEETS_MAX_CELL_CHARS = 50_000

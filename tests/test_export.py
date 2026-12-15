@@ -8,8 +8,10 @@ from test_score import TODAY, Fx
 
 SALES_COLS = ['Tier', 'Firma', 'Bezirk/PLZ', 'Weitere Städte', 'Website', 'Segment', 'Wohnungen', 'Ablesung', 'Abrechnung',
               'Messdienst', 'Vertragsende', 'Software', 'Ansprechpartner', 'Rolle',
-              'Verwaltungsart', 'Zuständigkeit', 'Telefon direkt', 'E-Mail direkt', 'LinkedIn', 'Telefon Zentrale',
-              'E-Mail Zentrale', 'E-Mail (geraten)', 'Weitere Kontakte', 'Gesprächsnotizen', 'Fragen',
+              'Verwaltungsart', 'Zuständigkeit', 'Telefon direkt', 'E-Mail direkt', 'E-Mail (geraten)', 'LinkedIn',
+              'Ansprechpartner 2', 'Rolle 2', 'Telefon direkt 2', 'E-Mail direkt 2', 'E-Mail (geraten) 2', 'LinkedIn 2',
+              'Ansprechpartner 3', 'Rolle 3', 'Telefon direkt 3', 'E-Mail direkt 3', 'E-Mail (geraten) 3', 'LinkedIn 3',
+              'Telefon Zentrale', 'E-Mail Zentrale', 'Weitere Kontakte', 'Gesprächsnotizen', 'Fragen',
               'Muttergesellschaft / Gruppe', 'Ereignisse', 'Verband', 'Fit', 'Access', 'Quellen', 'Angerufen am', 'Richtige Person erreicht? (ja/nein)',
               'Lead wie beschrieben? (ja/nein)', 'Demo gebucht? (ja/nein)',
               'Notizen']
@@ -179,9 +181,10 @@ def test_other_contacts_column():
               {'id': 'c5', 'person': 'Eva Mai', 'role': 'head_of_department', 'role_text': 'Leiterin Mietverwaltung'},
           ]}
     lines = export.other_contacts(an).split('\n')
-    assert lines == ['Eva Mai – Leiterin Mietverwaltung',                                # decision power first
-                     'Ben Ott – WEG-Verwalter – Barmbek – 0171 222',
-                     'Cem Kaya – Betriebskostenabrechnung – 040 123456-9 (bei Name angegeben)']   # unconfirmed: marked
+    # ranks 1-3 (Eva head of dept, Anna and Ben building managers) have their own columns; rank 4+ stay here
+    assert [c['person'] for c in export.ranked_contacts(an)[:3]] == ['Eva Mai', 'Anna Schulz', 'Ben Ott']
+    assert lines == ['Cem Kaya – Betriebskostenabrechnung – 040 123456-9 (bei Name angegeben)',   # unconfirmed: marked
+                     'Dora Lenz – Mitarbeiter']
 
 
 def test_full_view_context_columns(fx):
@@ -257,7 +260,7 @@ def test_sales_verband_join(fx):
 def test_sales_contact_columns(fx):
     an = _an(fx)
     c = an['best_contact']
-    c['email_guess'] = '{"address": "a.schulz@muster-hv.de", "confidence": "high", "pattern": "first.last"}'
+    c['email_guess'] = '{"address": "a.schulz@muster-hv.de", "confidence": "high", "pattern": "first.last"}'   # old rows
     c['linkedin'] = 'https://linkedin.com/in/anna'
     an['channels'] = [{'kind': 'email', 'label': 'direct', 'value': 'anna@muster-hv.de', 'contact_id': c['id']},
                       {'kind': 'email', 'label': 'direct', 'value': 'other@muster-hv.de', 'contact_id': 'X'}]
@@ -265,7 +268,7 @@ def test_sales_contact_columns(fx):
     assert _cell(an, 'E-Mail direkt') == 'anna@muster-hv.de (direkt)'
     assert _cell(an, 'LinkedIn') == 'https://linkedin.com/in/anna'
     assert _cell(an, 'Verwaltungsart') == 'WEG' and _cell(an, 'Zuständigkeit') == 'Altona'
-    an['best_contact'] = {**c, 'mgmt_type': None, 'responsibility': None}
+    c.update(mgmt_type=None, responsibility=None)
     assert _cell(an, 'Verwaltungsart') == 'alle' and _cell(an, 'Zuständigkeit') == ''
 
 
@@ -285,7 +288,7 @@ def test_other_contacts_ceo_before_caretaker():
               {'id': 'c1', 'person': 'Chef Egon', 'role': 'CEO_owner', 'role_text': 'Geschäftsführer'},
               {'id': 'c2', 'person': 'Hans Wart', 'role': 'building_manager', 'role_text': 'Hauswart',
                'phone': '0171 1', 'phone_type': 'mobile'}]}
-    assert [c['person'] for c in export.other_contacts_list(an)] == ['Chef Egon', 'Hans Wart']
+    assert [c['person'] for c in export.ranked_contacts(an)] == ['Chef Egon', 'Hans Wart']     # caretaker last, though Access 100
 
 
 def test_muttergesellschaft_column(fx):
@@ -447,3 +450,46 @@ def test_sheets_limits_warn():
     assert xlsx.sheet_limits({'T': [['a'], ['x' * 60000]]}) and not xlsx.sheet_limits({'T': [['a'], ['b']]})
     big = {'T': [['c'] * 1000] * 10_001}
     assert any('10,000,000' in w for w in xlsx.sheet_limits(big))
+
+
+def _ranked_an(contacts, guesses=None, channels=None):
+    cs = [{'id': f'c{i}', 'person': p, 'role': r, 'role_text': t, **(guesses or {}).get(p, {})}
+          for i, (p, r, t) in enumerate(contacts)]
+    return {'lead': {'main_phone': '040 1'}, 'best_contact': cs[0], 'contact_access': {}, 'contacts': cs,
+            'channels': channels or []}
+
+
+def test_ranked_contacts_hierarchy_order():
+    an = _ranked_an([('Bea Bill', 'billing_staff', 'Abrechnung'), ('Hanna Hauswart', 'staff', 'Hauswart'),
+                     ('Bo Bau', 'building_manager', 'Objektbetreuer'), ('Dora Dep', 'head_of_department', 'Leiterin Verwaltung'),
+                     ('Vera Vorstand', 'CEO_owner', 'Vorstand'), ('Gero Geschaeftsf', 'CEO_owner', 'Geschäftsführer'),
+                     ('Ida Inhaber', 'CEO_owner', 'Inhaberin'), ('Pia Prokura', 'CEO_owner', 'Prokuristin')])
+    assert [c['person'] for c in export.ranked_contacts(an)] == [
+        'Ida Inhaber', 'Gero Geschaeftsf', 'Vera Vorstand', 'Pia Prokura', 'Dora Dep', 'Bo Bau', 'Bea Bill', 'Hanna Hauswart']
+
+
+def test_sales_rank_blocks_and_guess_only_in_guess_column(fx):
+    ids = {}
+    for p, r, t in [('Gero Geschaeftsf', 'CEO_owner', 'Geschäftsführer'), ('Dora Dep', 'head_of_department', 'Leiterin'),
+                    ('Bo Bau', 'building_manager', 'Objektbetreuer'), ('Bea Bill', 'billing_staff', 'Abrechnung')]:
+        ids[p] = fx.contact(p, r, role_text=t)
+    fx.db.execute('UPDATE contacts SET email_guess=? WHERE id=?',
+                  ('{"address": "g.geschaeftsf@muster-hv.de", "confidence": "single", "examples": 1}', ids['Gero Geschaeftsf']))
+    fx.db.execute('UPDATE contacts SET email_guess=? WHERE id=?',
+                  ('{"address": "d.dep@muster-hv.de", "confidence": "multi", "examples": 3}', ids['Dora Dep']))
+    anna = fx.db.execute("SELECT id FROM contacts WHERE person='Anna Schulz'").fetchone()[0]   # fixture contact, building manager
+    fx.chan(anna, 'anna.schulz@muster-hv.de')
+    row = dict(zip(SALES_COLS, export.sales_row(export._view(fx.db, 'L1', TODAY))))
+    assert row['Ansprechpartner'] == 'Gero Geschaeftsf' and row['Rolle'] == 'Geschäftsführer'
+    assert row['E-Mail (geraten)'] == 'g.geschaeftsf@muster-hv.de (geraten, 1 Beispiel)' and row['E-Mail direkt'] == ''
+    assert row['Ansprechpartner 2'] == 'Dora Dep' and row['E-Mail (geraten) 2'] == 'd.dep@muster-hv.de (geraten)'
+    assert row['E-Mail direkt 2'] == ''
+    assert row['Ansprechpartner 3'] == 'Anna Schulz' and row['E-Mail direkt 3'] == 'anna.schulz@muster-hv.de (direkt)'
+    assert row['Weitere Kontakte'].startswith('Bo Bau') and 'Bea Bill' in row['Weitere Kontakte']
+    assert not any('(geraten' in v for k, v in row.items() if k.startswith('E-Mail direkt'))
+
+
+def test_email_guess_text_labels():
+    assert export.email_guess_text('{"address": "a@b.de", "confidence": "single", "examples": 1}') == 'a@b.de (geraten, 1 Beispiel)'
+    assert export.email_guess_text('{"address": "a@b.de", "confidence": "multi", "examples": 2}') == 'a@b.de (geraten)'
+    assert export.email_guess_text(None) == ''

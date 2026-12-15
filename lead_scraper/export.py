@@ -15,16 +15,20 @@ from pathlib import Path
 
 from .core import DATA, KPI_NAMES, SEGMENTS, domain, norm, phone_key, rows, safe_tag
 from .roles import clean_role
-from .score import (ROLE_LABEL, _closeness, is_decision, TIER_ORDER, TYPE_LABEL, _personal_phone, is_in_house, analyse, context_source, fact_date,
+from .score import (ROLE_LABEL, _closeness, hierarchy_key, is_decision, TIER_ORDER, TYPE_LABEL, _personal_phone, is_in_house, analyse, context_source, fact_date,
                     fmt_int, fmt_month, score_lead, units_text)
 
 EXPORTS = DATA / 'exports'
 
 SALES_HEADER = [
     'Tier', 'Firma', 'Bezirk/PLZ', 'Weitere Städte', 'Website', 'Segment', 'Wohnungen', 'Ablesung', 'Abrechnung',
-    'Messdienst', 'Vertragsende', 'Software', 'Ansprechpartner', 'Rolle',
-    'Verwaltungsart', 'Zuständigkeit', 'Telefon direkt', 'E-Mail direkt', 'LinkedIn', 'Telefon Zentrale',
-    'E-Mail Zentrale', 'E-Mail (geraten)', 'Weitere Kontakte',
+    'Messdienst', 'Vertragsende', 'Software',
+    # rank 1: the most senior contact (hierarchy_key), then ranks 2 and 3 (15 Dec 2026)
+    'Ansprechpartner', 'Rolle', 'Verwaltungsart', 'Zuständigkeit', 'Telefon direkt', 'E-Mail direkt',
+    'E-Mail (geraten)', 'LinkedIn',
+    'Ansprechpartner 2', 'Rolle 2', 'Telefon direkt 2', 'E-Mail direkt 2', 'E-Mail (geraten) 2', 'LinkedIn 2',
+    'Ansprechpartner 3', 'Rolle 3', 'Telefon direkt 3', 'E-Mail direkt 3', 'E-Mail (geraten) 3', 'LinkedIn 3',
+    'Telefon Zentrale', 'E-Mail Zentrale', 'Weitere Kontakte',
     'Gesprächsnotizen', 'Fragen', 'Muttergesellschaft / Gruppe', 'Ereignisse', 'Verband',
     'Fit', 'Access', 'Quellen',
     # feedback, filled in by sales
@@ -32,6 +36,7 @@ SALES_HEADER = [
     'Demo gebucht? (ja/nein)', 'Notizen',
 ]
 FEEDBACK_COLS = 5
+SALES_RANKS = 3        # contacts with their own column block in the Sales tab; Weitere Kontakte = rank 4+
 OWNERSHIP_DE = {'independent': 'Unabhängig', 'group': 'Gruppe', 'vc_pe_owned': 'VC/PE-Eigentümer'}
 EVENT_DE = {'takeover': 'Übernahme', 'merger': 'Fusion', 'shareholder_change': 'Gesellschafterwechsel',
             'new_managing_director': 'Neuer GF', 'renaming': 'Umfirmierung', 'seat_change': 'Sitzverlegung',
@@ -166,26 +171,26 @@ def office_values(an: dict, kind: str, main: str = '', cap: int | None = None) -
 MAX_OTHER_CONTACTS = 3
 
 
-def other_contacts_list(an: dict, k: int = MAX_OTHER_CONTACTS) -> list[dict]:
-    """The contacts shown in Weitere Kontakte: up to k named people after the best one, best closeness first, then Access."""
-    best = an.get('best_contact') or {}
-    seen = {norm(best.get('person')).lower()}
+def ranked_contacts(an: dict) -> list[dict]:
+    """Named people of the lead, one row per person, most senior first (score.hierarchy_key: owner / GF / board titles,
+    other CEO_owner, head of department, building manager, billing, other staff, caretakers; then Access)."""
     acc = an.get('contact_access') or {}
-    cands = sorted((c for c in an.get('contacts') or [] if norm(c.get('person'))),
-                   key=lambda c: (not is_decision(c), -_closeness(c), -acc.get(c['id'], 0), bool(c.get('historical')), c['id']))
-    out = []
-    for c in cands:
-        if norm(c['person']).lower() in seen:
-            continue
-        seen.add(norm(c['person']).lower())
-        out.append(c)
-        if len(out) >= k:
-            break
+    seen, out = set(), []
+    for c in sorted((c for c in an.get('contacts') or [] if norm(c.get('person'))), key=lambda c: hierarchy_key(c, acc)):
+        k = norm(c['person']).lower()
+        if k not in seen:
+            seen.add(k)
+            out.append(c)
     return out
 
 
+def other_contacts_list(an: dict, k: int = MAX_OTHER_CONTACTS) -> list[dict]:
+    """The contacts shown in Weitere Kontakte: up to k named people after the first SALES_RANKS (rank 4+), by hierarchy."""
+    return ranked_contacts(an)[SALES_RANKS:SALES_RANKS + k]
+
+
 def other_contacts(an: dict, k: int = MAX_OTHER_CONTACTS) -> str:
-    """Up to k more named contacts after the best one, best Access first, one per line:
+    """Up to k more named contacts after the ranked three, most senior first, one per line:
     'Name – designation (as on the page) – area – number'. A number printed next to the person but not
     confirmed as personal is shown with '(bei Name angegeben)', as in Telefon Zentrale."""
     lines = []
@@ -298,8 +303,23 @@ def kpi_cells(an: dict) -> list[str]:
     return [meter, billing, provider, end, norm(f['v']['erp']) if f else '']
 
 
+def contact_cells(an: dict, c: dict | None, extra=None) -> list:
+    """Sales cells of one ranked contact: Name, Rolle, [Verwaltungsart, Zuständigkeit (rank 1 only)], Telefon direkt,
+    E-Mail direkt (published personal address only), E-Mail (geraten) (the only place a guess appears), LinkedIn."""
+    n = 6 + (len(extra) if extra else 0)
+    if not c:
+        return [''] * n
+    return [norm(c.get('person')), _role_text(c), *(extra or []),
+            norm(c.get('phone')) if _personal_phone(c, an['lead']) else '',
+            _direct_email(an, c),                                  # published personal e-mail only, never a guess
+            email_guess_text(c.get('email_guess')),                # always labelled as a guess
+            c.get('linkedin') or '']
+
+
 def sales_row(an: dict) -> list:
-    lead, s, c = an['lead'], an['score'], an['best_contact']
+    lead, s = an['lead'], an['score']
+    ranked = ranked_contacts(an)[:SALES_RANKS]
+    c = ranked[0] if ranked else None
     t = c.get('mgmt_type') if c else None
     vart = (TYPE_LABEL.get(t, t) if t else 'alle') if c else ''
     zust = norm(c.get('responsibility')) if c else ''
@@ -311,16 +331,12 @@ def sales_row(an: dict) -> list:
         ', '.join(SEGMENT_DE[x] for x in an['segments']),
         units_text(an['portfolio']['v']) if an['portfolio'] else '',
         *kpi_cells(an),
-        norm(c.get('person')) if c else '',
-        _role_text(c) if c else '',
-        vart, zust,
-        norm(c.get('phone')) if c and _personal_phone(c, lead) else '',
-        _direct_email(an, c) if c else '',                        # published personal e-mail only, never a guess
-        (c.get('linkedin') or '') if c else '',
+        *contact_cells(an, c, extra=[vart, zust]),
+        *contact_cells(an, ranked[1] if len(ranked) > 1 else None),
+        *contact_cells(an, ranked[2] if len(ranked) > 2 else None),
         '\n'.join(_zentrale_lines(lead, c, an)),
         '\n'.join([x for x in [lead.get('general_email') or ''] if x]
                   + [x['value'] for x in office_values(an, 'email', lead.get('general_email') or '')]),
-        email_guess_text(c.get('email_guess')) if c else '',      # best contact's guessed e-mail, always labelled as a guess
         other_contacts(an),
         '\n'.join(l for l in (s.get('call_notes') or '').splitlines() if not l.lstrip('• ').startswith('Fragen:')),
         gaps, _parent_text(an), _events_text(an), _association_text(an),
@@ -429,13 +445,16 @@ def fact_value_text(kpi: int, v: dict) -> str:
 
 
 def email_guess_text(raw) -> str:
-    """'max.muster@hv.de (geraten, hoch; Muster: first.last)'. Always labelled as a guess (5.1 step 8b)."""
+    """'max.muster@hv.de (geraten)' (2+ examples) or '... (geraten, 1 Beispiel)'; older rows: '(geraten, hoch; Muster: x)'.
+    Always labelled as a guess (5.1 step 8b); only ever shown in the E-Mail (geraten) cells."""
     try:
         g = json.loads(raw) if raw else None
     except (TypeError, ValueError):
         g = None
     if not g:
         return ''
+    if g.get('confidence') in ('single', 'multi'):                # 15 Dec 2026: 1 example vs 2 or more
+        return f"{g['address']} (geraten, 1 Beispiel)" if g['confidence'] == 'single' else f"{g['address']} (geraten)"
     conf = {'high': 'hoch', 'low': 'niedrig'}.get(g.get('confidence'), g.get('confidence') or '')
     return f"{g['address']} (geraten, {conf}; Muster: {g.get('pattern')})"
 

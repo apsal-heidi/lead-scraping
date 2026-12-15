@@ -200,7 +200,8 @@ def _fact_detail(f: dict) -> dict:
 
 def lead_candidates(db, an: dict, cache: dict) -> list[dict]:
     """All checkable facts of one lead, with shown text and evidence (empty cells and cells without a URL are skipped)."""
-    lead, s, c = an['lead'], an['score'], an.get('best_contact')
+    lead, s = an['lead'], an['score']
+    c = (export.ranked_contacts(an) or [None])[0]          # rank 1 of the Sales tab
     row = export.sales_row(an)
     cell = lambda h: row[HEADER[h]]
     base = {'lead_id': lead['id'], 'firma': lead['name'], 'website': lead.get('website') or '', 'tier': s['tier'],
