@@ -1059,6 +1059,7 @@ def parse_html(html: str | bytes, content_type: str = ''):
     if isinstance(html, bytes):
         html = decode_html(html, content_type)
     html = re.sub(r'^\s*<\?xml[^>]*\?>', '', html)
+    html = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f]', '', html)  # XML-illegal control chars break lxml text edits
     if not html.strip():
         html = '<html><body></body></html>'
     try:

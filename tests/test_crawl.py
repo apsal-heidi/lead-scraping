@@ -1076,3 +1076,11 @@ def test_pipeline_cache_compress_and_prune_size(tmp_path, monkeypatch, capsys):
     out = json.loads(capsys.readouterr().out)
     assert out['compress']['files'] == 1 and (d / 'abc.gz').exists() and not (d / 'abc').exists()
     assert out['prune_size']['deleted_entries'] == 0
+
+
+def test_html_to_blocks_control_characters():
+    html = ('<html><body><p>Hallo\x03 Welt Beispiel</p><script>x=1</script>Rest\x03text hier'
+            '<!-- c -->mehr\x0b Text</body></html>')
+    blocks = C.html_to_blocks(html)
+    assert blocks and all('\x03' not in b['text'] for b in blocks)
+    assert C.html_to_blocks(html.encode('utf-8'))
