@@ -229,6 +229,62 @@ def company_ok(company: str, profile_company: str, lead: dict | None = None, db=
     return bool(cands & set(short))
 
 
+SECTOR_WORDS = {'immobilien', 'immobilie', 'immo', 'verwaltung', 'verwaltungen', 'hausverwaltung', 'hausverwaltungen',
+                'wohnen', 'wohnungsbau', 'makler', 'hausverwalter',
+                'wohnungswirtschaft', 'immobilienverwaltung', 'grundbesitz', 'liegenschaften'}
+_NAME_LIKE: dict[int, set[str]] = {}
+
+
+def name_like_words(db) -> set[str]:
+    """Tokens that are first/last-name words of >= 3 different contacts: a firm named after a person is ambiguous."""
+    k = id(db)
+    if k not in _NAME_LIKE:
+        cnt: dict[str, set] = {}
+        for lid, person in db.execute("select lead_id, person from contacts where person is not null and person<>''"):
+            for t in set(_tokens(person)):
+                cnt.setdefault(t, set()).add(lid)
+        _NAME_LIKE.clear()
+        _NAME_LIKE[k] = {t for t, v in cnt.items() if len(v) >= 3}
+    return _NAME_LIKE[k]
+
+
+def company_match_strict(lead: dict, person: str, profile_company: str, db=None, name_like: set[str] | None = None) -> str:
+    """Verification-only company check. 'ok' = a distinctive firm token of the lead stands as a whole word in the
+    profile company, never counting the person's own name tokens, never a single generic/name-like word alone;
+    'none' = no overlap at all (a different firm); 'weak' = overlap that is not enough (single generic word)."""
+    own = set(_tokens(person))
+    pcw = [w for w in re.split(r'[^a-z0-9]+', unicodedata.normalize('NFKD', fold(profile_company))) if w and w not in own]
+    if not pcw:
+        return 'none'
+    dom = core.domain(lead.get('website'))
+    label = set(re.sub(r'[^a-z0-9]+', ' ', fold(dom.rsplit('.', 1)[0])).split()) if dom else set()
+    name_w = {w for w in re.sub(r'[^a-z0-9]+', ' ', fold(lead.get('name'))).split()}
+    firm = match_tokens(lead) - own                         # lead name + website label; never Impressum/(c) noise
+    if name_like is None:
+        name_like = name_like_words(db) if db is not None else set()
+    short_ok = short_tokens(lead, db)
+    whole = {w for w in pcw if w in firm}
+    short = {w for w in _short_words(' '.join(pcw)) if w in short_ok and w not in own}
+    own_hit = [w for w in re.split(r'[^a-z0-9]+', unicodedata.normalize('NFKD', fold(profile_company)))
+               if w in own and w in match_tokens(lead)]
+    if not (whole | short | {w for w in pcw if len(w) >= 5 and any(t.startswith(w) or w.startswith(t) for t in firm if len(t) >= 5)}):
+        return 'weak' if own_hit else 'none'                # only the person's own surname matches: a firm named after them
+    paths = short_paths(lead, db)
+    hit = {w for w in whole if w in name_w} | {w for w in short if paths.get(w) in ('a', 'c', 'd') or w in name_w}
+    strong = {w for w in hit if w not in GENERIC_TOKENS and w not in _SHORT_SKIP_WORDS
+              and (len(w) >= 6 or w in short or (w in label and w in name_w))}
+    if not strong:
+        return 'weak'                                        # nothing but the website label / a generic word overlaps
+    if len(hit) == 1:                                        # a single overlapping word must carry the match alone
+        w = next(iter(strong))
+        if not (set(pcw) & SECTOR_WORDS):
+            extra = [x for x in pcw if len(x) >= 4 and x != w and x not in GENERIC_TOKENS and x not in _SHORT_SKIP_WORDS
+                     and x not in SECTOR_WORDS and x not in STATE_TOKENS and not any(n.startswith(x) for n in name_w)]
+            if extra:
+                return 'weak'                                # 'Walter Tools' / 'Zapf Umzuege': probably another business
+    return 'ok'
+
+
 def find_profile(db, lead: dict, contact: dict, *, client=None) -> str | None:
     rec = search.run_search(db, 'search.linkedin', lead['id'],
                             prompt(contact['person'], contact.get('role_text'), lead['name'], lead.get('city')),
@@ -324,11 +380,15 @@ def verify_candidates_lead(db, lead: dict, cands: list[tuple[str, str]], client=
             pcomp = it.get('company_on_profile') or ''
             if not name_ok(person, it.get('name_on_profile') or '', iu):
                 res = 'contradicted'
-            elif company_ok(lead['name'], pcomp, lead, db):
-                res = 'verified'
-                break
-            elif pcomp.strip() and fold(pcomp).strip(' .') not in NO_COMPANY:
-                res = 'contradicted'
+            elif not pcomp.strip() or fold(pcomp).strip(' .') in NO_COMPANY:
+                continue
+            else:
+                m = company_match_strict(lead, person, pcomp, db)
+                if m == 'ok':
+                    res = 'verified'
+                    break
+                if m == 'none':
+                    res = 'contradicted'
         out[url] = res
     return out
 

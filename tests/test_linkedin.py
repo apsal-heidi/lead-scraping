@@ -224,11 +224,11 @@ def test_short_acronym_rejections():
 
 def test_verify_candidates_outcomes(tmp_path, monkeypatch):
     db = _db(tmp_path)
-    lead = {'id': 'L1', 'name': 'Muster Hausverwaltung GmbH', 'city': 'Hamburg'}
+    lead = {'id': 'L1', 'name': 'Nordlicht Hausverwaltung GmbH', 'city': 'Hamburg'}
     cands = [('Anna Muster', 'https://de.linkedin.com/in/anna-muster-1'), ('Ben Klein', 'https://www.linkedin.com/in/ben-klein-2'),
              ('Carla Weiss', 'https://www.linkedin.com/in/carla-weiss-3'), ('Dirk Nord', 'https://www.linkedin.com/in/dirk-nord-4')]
     items = [{'person': 'Anna Muster', 'url': 'https://www.linkedin.com/in/anna-muster-1', 'name_on_profile': 'Anna Muster',
-              'company_on_profile': 'Geschäftsführerin, Muster Hausverwaltung'},
+              'company_on_profile': 'Geschäftsführerin, Nordlicht Hausverwaltung'},
              {'person': 'Ben Klein', 'url': 'https://www.linkedin.com/in/ben-klein-2', 'name_on_profile': 'Ben Klein',
               'company_on_profile': 'Beispiel Podcast'},
              {'person': 'Carla Weiss', 'url': 'https://www.linkedin.com/in/carla-weiss-3', 'name_on_profile': 'Carla Weiss',
@@ -263,3 +263,15 @@ def test_unsure_column_migration_and_link_runs(tmp_path):
     assert xlsx.link_runs('https://www.linkedin.com/in/anna-1 (unsicher)') == ('https://www.linkedin.com/in/anna-1', ' (unsicher)')
     assert xlsx.link_runs('https://www.linkedin.com/in/anna-1') == ('https://www.linkedin.com/in/anna-1', '')
     assert xlsx.link_runs('–') == (None, '–')
+
+
+def test_company_match_strict():
+    lead = {'id': 'L1', 'name': 'Walter Hausverwaltung', 'city': 'Hamburg', 'website': 'https://walter-tools.com'}
+    f = linkedin.company_match_strict
+    assert f(lead, 'Anna Muster', 'Walter Hausverwaltung GmbH', None, set()) == 'ok'
+    assert f(lead, 'Anna Muster', 'Walter Tools', None, set()) == 'weak'                 # other business, same surname word
+    assert f(lead, 'Anna Muster', 'Vonovia SE', None, set()) == 'none'
+    lang = {'id': 'L2', 'name': 'Immobilienbuero Philip Lang', 'city': 'Kiel', 'website': None}
+    assert f(lang, 'Philip Lang', 'Voelkel und Lang Sachverstaendige', None, set()) == 'weak'   # person's own surname never verifies
+    dom = {'id': 'L3', 'name': 'Feldtange Immobilienverwaltung', 'city': 'Kiel', 'website': 'https://merz.com'}
+    assert f(dom, 'Jesko Giessen', 'Merz Group', None, set()) == 'weak'                  # website label alone is not enough
