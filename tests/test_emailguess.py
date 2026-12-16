@@ -172,11 +172,16 @@ def test_role_mailbox_on_ceo_is_not_published():
     assert {g['address'] for g in out} == {'m.chef@hv.de', 'e.chefin@hv.de'} and not skipped
 
 
-def test_hyphen_skip_and_mimic():
+def test_hyphen_rule_without_example_and_mimic():
     ceo = {'id': 'x', 'person': 'Eva Thiele-Lorenzen', 'role': 'CEO_owner', 'email': None}
     fl = [{'id': 'p1', 'person': 'Anna Alt', 'email': 'anna.alt@hv.de'}, {'id': 'p2', 'person': 'Bernd Bach', 'email': 'bernd.bach@hv.de'}]
-    out, sk = eg.plan_lead(fl + [ceo], None, lambda d: True)    # first.last, no hyphen example
-    assert not out and sk == [{'contact_id': 'x', 'reason': 'ambiguous_hyphen'}]
+    out, sk = eg.plan_lead(fl + [ceo], None, lambda d: True)    # first.last, no hyphen example -> rule: kept, sure for first.last
+    assert not sk and out[0]['address'] == 'eva.thiele-lorenzen@hv.de'
+    assert out[0]['basis'] == 'rule' and out[0]['rule_classes'] == ['hyphen'] and 'unsure' not in out[0]
+    # f.last: the rule is only 'unsicher', first part only offered as alternative
+    fli = [{'id': 'p1', 'person': 'Anna Alt', 'email': 'a.alt@hv.de'}]
+    out, _ = eg.plan_lead(fli + [ceo], None, lambda d: True)
+    assert out[0]['address'] == 'e.thiele-lorenzen@hv.de' and out[0]['unsure'] and out[0]['alt_address'] == 'e.thiele@hv.de'
     keep = {'id': 'h', 'person': 'Uwe Meyer-Lang', 'email': 'uwe.meyer-lang@hv.de'}
     out, _ = eg.plan_lead(fl[:1] + [keep, ceo], None, lambda d: True)
     assert out[0]['address'] == 'eva.thiele-lorenzen@hv.de'
@@ -197,3 +202,38 @@ def test_transliteration_forms():
     assert eg.match_pattern('Hans Groß', 'h.gross@hv.de') == ('f.last', 'ae')
     assert eg.match_pattern('Eva Thiele-Lorenzen', 'e.thielelorenzen@hv.de') == ('f.last', 'ae')
     assert eg.match_pattern('Eva Thiele-Lorenzen', 'e.thiele-lorenzen@hv.de') == ('f.last', 'ae')
+
+
+def test_evidence_beats_rule_per_class_and_basis_flags():
+    ceo = {'id': 'x', 'person': 'Jörg Groß-Lang', 'role': 'CEO_owner', 'email': None}
+    ex = [{'id': 'p1', 'person': 'Uwe Müller', 'email': 'uwe.mueller@hv.de'}]        # umlaut evidence only
+    out, _ = eg.plan_lead(ex + [ceo], None, lambda d: True)
+    assert out[0]['address'] == 'joerg.gross-lang@hv.de' and out[0]['basis'] == 'rule' and out[0]['rule_classes'] == ['sz', 'hyphen']
+    ex = [{'id': 'p1', 'person': 'Uwe Müller-Weiß', 'email': 'uwe.mullerweis@hv.de'}]   # a / s / joined
+    out, _ = eg.plan_lead(ex + [ceo], None, lambda d: True)
+    assert out[0]['address'] == 'jorg.groslang@hv.de'
+    assert out[0]['basis'] == 'domain' and out[0]['rule_classes'] == []
+    ex = [{'id': 'p1', 'person': 'Uwe Müller-Weiß', 'email': 'uwe.mueller_weiss@hv.de'}]   # umlaut ae, ss, underscore
+    out, _ = eg.plan_lead(ex + [ceo], None, lambda d: True)
+    assert out[0]['address'] == 'joerg.gross_lang@hv.de' and out[0]['basis'] == 'domain'
+
+
+def test_domain_evidence_that_disagrees_skips_contradicting():
+    ceo = {'id': 'x', 'person': 'Eva Thiele-Lorenzen', 'role': 'CEO_owner', 'email': None}
+    ex = [{'id': 'p1', 'person': 'Uwe Meyer-Lang', 'email': 'uwe.meyer-lang@hv.de'},
+          {'id': 'p2', 'person': 'Ina Roth-Klein', 'email': 'ina.rothklein@hv.de'}]
+    out, sk = eg.plan_lead(ex + [ceo], None, lambda d: True)
+    assert not out and sk == [{'contact_id': 'x', 'reason': 'contradicting'}]
+    # a class the name does not need is not checked
+    plain = {'id': 'y', 'person': 'Eva Plain', 'role': 'CEO_owner', 'email': None}
+    out, sk = eg.plan_lead(ex + [plain], None, lambda d: True)
+    assert out[0]['address'] == 'eva.plain@hv.de' and out[0]['basis'] == 'domain' and not sk
+
+
+def test_rule_umlaut_and_sz_without_example():
+    ceo = {'id': 'x', 'person': 'Jürgen Weiß', 'role': 'CEO_owner', 'email': None}
+    out, _ = eg.plan_lead(_staff(2, '{f}.{l}') + [ceo], None, lambda d: True)
+    assert out[0]['address'] == 'j.weiss@hv.de' and out[0]['rule_classes'] == ['sz']      # f.last: umlaut not rendered
+    ceo['person'] = 'Jürgen Müller-Weiß'
+    out, _ = eg.plan_lead([{'id': 'a', 'person': 'Anna Alt', 'email': 'anna.alt@hv.de'}] + [ceo], None, lambda d: True)
+    assert out[0]['address'] == 'juergen.mueller-weiss@hv.de' and out[0]['rule_classes'] == ['umlaut', 'sz', 'hyphen']

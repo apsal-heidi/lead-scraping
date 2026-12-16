@@ -10,8 +10,12 @@ of Access, no call-note point.
   on the domain contradict each other or fit no pattern.
 - Targets: every CEO_owner / head_of_department contact with a first and last name and no published personal
   address (cap 5 per lead, by hierarchy), plus the best Access contact per management type (old rule).
-- Names: titles dropped; umlauts written the way the firm's own addresses write them (oe/ue/ss or o/u/ss, accents
-  folded, apostrophes dropped); hyphenated surnames copy the hyphen style of a hyphenated example, else skipped.
+- Names: titles dropped, accents folded, apostrophes dropped. Umlauts (ae/oe/ue or a/o/u), ss (ss or s) and hyphens
+  (kept, joined, first part only, last part only, '.', '_') are written the way the firm's own addresses write them
+  (evidence, 'basis': 'domain'; examples of the same class that disagree -> skip 'contradicting'). Without an example on
+  the domain the global rule from the 16 Dec 2026 measurement applies ('basis': 'rule', classes in 'rule_classes'):
+  umlaut -> ae (99.7% of 3816 names), ss -> ss (99.8% of 594), hyphen -> kept (62% of 451 domains; only 'unsicher',
+  with the first part only as 'alt_address' (26%), except first.last with a hyphenated surname: 71%).
 - Role mailboxes (no name token) and mailboxes shared by 2+ persons are neither votes nor vetoes; a pattern with
   >= 3 addresses and <= 20% name-bearing outliers wins.
 - The domain must have an MX record. Mail servers are never probed; no test mail is sent.
@@ -69,10 +73,30 @@ def name_parts(person: str | None) -> tuple[str, str] | None:
     return toks[0].lower(), toks[-1].lower()
 
 
-def ascii_part(s: str, style: str, hyphen: bool = True) -> str:
-    s = s.lower().translate(UMLAUT_STYLES[style])
-    s = unicodedata.normalize('NFKD', s).encode('ascii', 'ignore').decode()
-    return re.sub(r'[^a-z0-9\-]' if hyphen else r'[^a-z0-9]', '', s.lower())
+HYPHEN_FORMS = ('keep', 'join', 'first', 'last', 'dot', 'us')
+CLASSES = ('umlaut', 'sz', 'hyphen')
+# Global fallbacks measured on the DB (16 Dec 2026, 5970 named personal addresses on firm domains, domain-weighted):
+# umlaut ae 1937/1942 domains, ss 445/446, hyphen kept 280/451 (first part only 118, last part only 42, joined 7, '.' 4).
+RULE = {'umlaut': 'ae', 'sz': 'ss', 'hyphen': 'keep'}
+RULE_ALT_HYPHEN = 'first'
+RULE_LABELS = {'umlaut': 'Umlaut-Regel', 'sz': 'ß-Regel', 'hyphen': 'Bindestrich-Regel'}
+
+
+def _hy_form(h) -> str:
+    return 'keep' if h is True else 'join' if h is False or h == 'drop' else h or 'keep'
+
+
+def ascii_part(s: str, style: str, hyphen=True, sz: str = 'ss') -> str:
+    """Lower-case ASCII local-part token. style 'ae'/'a' (umlauts), sz 'ss'/'s', hyphen: bool or one of HYPHEN_FORMS."""
+    form = _hy_form(hyphen)
+    pieces = []
+    for piece in s.lower().replace('ß', sz).split('-'):
+        piece = piece.translate(UMLAUT_STYLES[style])
+        piece = unicodedata.normalize('NFKD', piece).encode('ascii', 'ignore').decode()
+        pieces.append(re.sub(r'[^a-z0-9]', '', piece))
+    pieces = [x for x in pieces if x] or ['']
+    return {'keep': '-'.join(pieces), 'join': ''.join(pieces), 'first': pieces[0], 'last': pieces[-1],
+            'dot': '.'.join(pieces), 'us': '_'.join(pieces)}[form]
 
 
 def match_pattern(person: str, email: str) -> tuple[str, str] | None:
@@ -90,33 +114,48 @@ def has_mx(domain: str) -> bool:
         return False
 
 
-def _match_all(person: str, email: str) -> dict[str, tuple[str, str | None]]:
-    """pattern -> (umlaut style, hyphen style). hyphen style 'keep' / 'drop' only where the name has a hyphen that
-    the pattern renders (both renderings differ), else None."""
+def _combos(parts) -> list[tuple]:
+    """(style, sz, hyphen) combinations worth trying for the name; a class the name does not contain stays at its first value."""
+    txt = ''.join(parts)
+    st = ('ae', 'a') if re.search('[äöü]', txt) else ('ae',)
+    zs = ('ss', 's') if 'ß' in txt else ('ss',)
+    hs = HYPHEN_FORMS if '-' in txt else ('keep',)
+    return [(a, b, c) for a in st for b in zs for c in hs]
+
+
+def _match_all(person: str, email: str) -> dict[str, set]:
+    """pattern -> set of (umlaut style, sz form, hyphen form) renderings of the name that give the local part.
+    A class that the name does not contain (or the pattern does not render) shows all its values; callers treat
+    such a class as 'no evidence'."""
     parts = name_parts(person)
     if not parts or '@' not in (email or ''):
         return {}
     local = email.split('@')[0].lower()
-    out: dict[str, tuple[str, str | None]] = {}
-    for style in ('ae', 'a'):
-        for hy in ('keep', 'drop'):
-            f, l = (ascii_part(p, style, hy == 'keep') for p in parts)
-            if not f or not l:
-                continue
-            f2, l2 = (ascii_part(p, style, hy != 'keep') for p in parts)
-            for name, fn in PATTERNS.items():
-                if name in out or fn(f, l) != local:
-                    continue
-                differs = fn(f, l) != fn(f2, l2)
-                if hy == 'drop' and not differs:
-                    continue                                   # same as 'keep'; already tried
-                out[name] = (style, hy if differs else None)
+    out: dict[str, set] = {}
+    for style, sz, hy in _combos(parts):
+        f, l = (ascii_part(p, style, hy, sz) for p in parts)
+        if not f or not l:
+            continue
+        for name, fn in PATTERNS.items():
+            if fn(f, l) == local:
+                out.setdefault(name, set()).add((style, sz, hy))
     return out
+
+
+CLASS_CHARS = {'umlaut': 'äöü', 'sz': 'ß', 'hyphen': '-'}
+
+
+def _class_value(combos: set, cls: str, person: str | None) -> str | None:
+    """The single value of the class over all renderings that fit, None if the address cannot tell (or the name lacks it)."""
+    if not any(ch in ''.join(name_parts(person) or ()) for ch in CLASS_CHARS[cls]):
+        return None
+    vals = {c[CLASSES.index(cls)] for c in combos}
+    return next(iter(vals)) if len(vals) == 1 else None
 
 
 def match_patterns(person: str, email: str) -> dict[str, str]:
     """Every pattern that turns the person's name into the local part -> umlaut style ('ae' preferred)."""
-    return {k: v[0] for k, v in _match_all(person, email).items()}
+    return {k: min((c[0] for c in v), key=('ae', 'a').index) for k, v in _match_all(person, email).items()}
 
 
 def _name_tokens(person: str | None) -> list[str]:
@@ -170,6 +209,7 @@ def derive_pattern(contacts: list[dict], domain: str) -> tuple[dict | None, str]
     ambiguous. Role mailboxes (no name token) and shared mailboxes (2+ persons) are neither votes nor vetoes.
     Majority tolerance: a pattern fitting >= 3 addresses with <= 20% of the name-bearing addresses outside it wins."""
     seen: dict[str, dict] = {}
+    names: dict[str, str] = {}
     bad: set[str] = set()
     personal = False
     shared = shared_mailboxes(contacts)
@@ -183,6 +223,7 @@ def derive_pattern(contacts: list[dict], domain: str) -> tuple[dict | None, str]
         m = _match_all(c.get('person'), e)
         if m:
             seen.setdefault(e, {}).update({k: v for k, v in m.items() if k not in seen.get(e, {})})   # one vote per address
+            names[e] = c.get('person')
         elif name_bearing(c.get('person'), e):
             bad.add(e)                                     # a real personal address in a format we cannot read
     if not personal:
@@ -208,10 +249,13 @@ def derive_pattern(contacts: list[dict], domain: str) -> tuple[dict | None, str]
     pattern = next(iter(common))
     if len(fit) < MIN_EXAMPLES:
         return None, 'no_example'
-    styles = Counter(m[pattern][0] for m in fit.values())
-    hy = Counter(m[pattern][1] for m in fit.values() if m[pattern][1])
-    return {'pattern': pattern, 'style': styles.most_common(1)[0][0],
-            'hyphen': hy.most_common(1)[0][0] if hy else None,
+    evidence: dict[str, str] = {}                           # class -> value the domain's own addresses show / 'contradicting'
+    for cls in CLASSES:
+        vals = {_class_value(m[pattern], cls, names.get(e)) for e, m in fit.items()} - {None}
+        if vals:
+            evidence[cls] = next(iter(vals)) if len(vals) == 1 else 'contradicting'
+    return {'pattern': pattern, 'style': evidence.get('umlaut', 'ae'), 'sz': evidence.get('sz', 'ss'),
+            'hyphen': evidence.get('hyphen'), 'evidence': evidence,
             'confidence': 'multi' if len(fit) >= 2 else 'single', 'examples': len(fit),
             'example_addresses': sorted(fit)[:3]}, ''
 
@@ -221,26 +265,57 @@ def domain_pattern(contacts: list[dict], domain: str) -> dict | None:
     return derive_pattern(contacts, domain)[0]
 
 
-def hyphen_ambiguous(person: str, pat: dict) -> bool:
-    """The person's name has a hyphen that the pattern renders, and the domain has no hyphenated example to copy."""
+def needed_classes(person: str, pattern: str) -> list[str]:
+    """Classes (umlaut / sz / hyphen) whose rendering changes the guessed local part for this name and pattern."""
     parts = name_parts(person)
-    if not parts or pat.get('hyphen'):
-        return False
-    f, l = (ascii_part(p, pat['style']) for p in parts)
-    f2, l2 = (ascii_part(p, pat['style'], False) for p in parts)
-    fn = PATTERNS[pat['pattern']]
-    return bool(f and l) and fn(f, l) != fn(f2, l2)
+    if not parts:
+        return []
+    fn = PATTERNS[pattern]
+    base = fn(*(ascii_part(p, 'ae', 'keep', 'ss') for p in parts))
+    alt = {'umlaut': ('a', 'keep', 'ss'), 'sz': ('ae', 'keep', 's'), 'hyphen': ('ae', 'join', 'ss')}   # style, hyphen, sz
+    return [c for c in CLASSES
+            if fn(*(ascii_part(p, *alt[c]) for p in parts)) != base]
+
+
+def plan_guess(person: str, domain: str, pat: dict) -> tuple[str | None, dict]:
+    """(address, info). Per needed class the domain evidence wins, else the global RULE. info: basis 'domain'|'rule',
+    rule_classes, unsure (hyphen rule), alt_address; info['contradicting'] = class when the domain's examples of a
+    needed class disagree (address None)."""
+    parts = name_parts(person)
+    if not parts:
+        return None, {}
+    ev = pat.get('evidence')
+    if ev is None:                                          # hand-made pattern dicts (old keys)
+        ev = {'umlaut': pat.get('style', 'ae'), 'sz': pat.get('sz', 'ss')}
+        if pat.get('hyphen'):
+            ev['hyphen'] = _hy_form(pat['hyphen'])
+    need = needed_classes(person, pat['pattern'])
+    use, rule = {}, []
+    for cls in CLASSES:
+        v = ev.get(cls)
+        if cls in need and v == 'contradicting':
+            return None, {'contradicting': cls}
+        if cls in need and v is None:
+            rule.append(cls)
+        use[cls] = v if v and v != 'contradicting' else RULE[cls]
+    f, l = (ascii_part(p, use['umlaut'], use['hyphen'], use['sz']) for p in parts)
+    if not f or not l:
+        return None, {}
+    local = PATTERNS[pat['pattern']](f, l)
+    info = {'basis': 'rule' if rule else 'domain', 'rule_classes': rule}
+    if 'hyphen' in rule:
+        sure = pat['pattern'] == 'first.last' and '-' not in parts[0]       # 71% of 155 domains; every other case < 70%
+        if not sure:
+            info['unsure'] = True
+            f2, l2 = (ascii_part(p, use['umlaut'], RULE_ALT_HYPHEN, use['sz']) for p in parts)
+            alt = f"{PATTERNS[pat['pattern']](f2, l2)}@{domain}"
+            if alt != f'{local}@{domain}':
+                info['alt_address'] = alt
+    return f'{local}@{domain}', info
 
 
 def guess(person: str, domain: str, pat: dict) -> str | None:
-    parts = name_parts(person)
-    if not parts:
-        return None
-    keep = pat.get('hyphen') != 'drop'
-    f, l = (ascii_part(p, pat['style'], keep) for p in parts)
-    if not f or not l:
-        return None
-    return f"{PATTERNS[pat['pattern']](f, l)}@{domain}"
+    return plan_guess(person, domain, pat)[0]
 
 
 def senior(c: dict) -> bool:
@@ -251,8 +326,8 @@ def senior(c: dict) -> bool:
 def plan_lead(contacts: list[dict], access_by_type: dict | None = None, mx=has_mx) -> tuple[list[dict], list[dict]]:
     """(guesses, skipped) for one lead's contact rows (id, person, role, role_text, same_as_owner, email, mgmt_type).
     skipped: {'contact_id', 'reason'} for senior candidates without a guess; reason one of has_name_published,
-    no_full_name, no_domain, generic_only, no_example, contradicting, ambiguous, ambiguous_hyphen (hyphenated
-    surname, no hyphenated example on the domain to copy), no_mx, cap."""
+    no_full_name, no_domain, generic_only, no_example, contradicting (also: the domain's examples of a umlaut / ss /
+    hyphen style the name needs disagree), ambiguous, no_mx, cap."""
     from .score import hierarchy_key
     by_id = {c['id']: c for c in contacts}
     domains = Counter(d for d in ((c['email'] or '').lower().split('@')[-1] for c in contacts if c.get('email'))
@@ -286,15 +361,14 @@ def plan_lead(contacts: list[dict], access_by_type: dict | None = None, mx=has_m
                 pat, reason = derive_pattern([x for x in contacts if x['id'] != c['id']], domain)
                 if not pat:
                     continue
-                if hyphen_ambiguous(c['person'], pat):
-                    reason = 'ambiguous_hyphen'
-                    break
-                addr = guess(c['person'], domain, pat)
-                if addr and mx(domain):
+                addr, info = plan_guess(c['person'], domain, pat)
+                if info.get('contradicting'):
+                    reason = 'contradicting'                       # the domain's own examples of that class disagree
+                elif addr and mx(domain):
                     out.append({'contact_id': c['id'], 'address': addr, 'confidence': pat['confidence'],
                                 'pattern': pat['pattern'], 'examples': pat['examples'],
                                 'example_addresses': pat['example_addresses'], 'type': t or c.get('mgmt_type') or 'all',
-                                'person_key': key})
+                                **info, 'person_key': key})
                     reason = ''
                 else:
                     reason = 'no_mx'

@@ -510,4 +510,11 @@ def test_sales_contact_cells_no_contacts_empty(fx):
 def test_email_guess_text_labels():
     assert export.email_guess_text('{"address": "a@b.de", "confidence": "single", "examples": 1}') == 'a@b.de (geraten, 1 Beispiel)'
     assert export.email_guess_text('{"address": "a@b.de", "confidence": "multi", "examples": 2}') == 'a@b.de (geraten)'
+    assert export.email_guess_text('{"address": "a@b.de", "confidence": "single", "examples": 1, "basis": "rule", "rule_classes": ["hyphen"]}') \
+        == 'a@b.de (geraten, 1 Beispiel, Bindestrich-Regel)'
+    assert export.email_guess_text('{"address": "a@b.de", "confidence": "multi", "basis": "rule", "rule_classes": ["umlaut", "sz"]}') \
+        == 'a@b.de (geraten, Umlaut-Regel, ß-Regel)'
+    assert export.email_guess_text('{"address": "a@b.de", "confidence": "multi", "basis": "rule", "rule_classes": ["hyphen"], "unsure": true, "alt_address": "a@c.de"}') \
+        == 'a@b.de (geraten, Bindestrich-Regel unsicher; Alternative: a@c.de)'
+    assert export.email_guess_text('{"address": "a@b.de", "confidence": "multi", "basis": "domain", "rule_classes": []}') == 'a@b.de (geraten)'
     assert export.email_guess_text(None) == ''

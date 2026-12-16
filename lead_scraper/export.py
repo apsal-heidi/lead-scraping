@@ -445,7 +445,8 @@ def fact_value_text(kpi: int, v: dict) -> str:
 
 
 def email_guess_text(raw) -> str:
-    """'max.muster@hv.de (geraten)' (2+ examples) or '... (geraten, 1 Beispiel)'; older rows: '(geraten, hoch; Muster: x)'.
+    """'max.muster@hv.de (geraten)' (2+ examples) or '... (geraten, 1 Beispiel)'; no example for umlaut / ss / hyphen on the
+    domain: global rule, appended '..., Umlaut-Regel' / 'ß-Regel' / 'Bindestrich-Regel [unsicher; Alternative: x]'; older rows: '(geraten, hoch; Muster: x)'.
     Always labelled as a guess (5.1 step 8b); only ever shown in the E-Mail (geraten) cells."""
     try:
         g = json.loads(raw) if raw else None
@@ -454,7 +455,14 @@ def email_guess_text(raw) -> str:
     if not g:
         return ''
     if g.get('confidence') in ('single', 'multi'):                # 15 Dec 2026: 1 example vs 2 or more
-        return f"{g['address']} (geraten, 1 Beispiel)" if g['confidence'] == 'single' else f"{g['address']} (geraten)"
+        tags = (['1 Beispiel'] if g['confidence'] == 'single' else [])
+        rules = [{'umlaut': 'Umlaut-Regel', 'sz': 'ß-Regel', 'hyphen': 'Bindestrich-Regel'}.get(x, x)
+                 for x in g.get('rule_classes') or []]
+        if rules and g.get('unsure'):
+            rules[-1 if 'Bindestrich-Regel' not in rules else rules.index('Bindestrich-Regel')] += ' unsicher'
+        label = ', '.join(['geraten'] + tags + rules)
+        alt = f"; Alternative: {g['alt_address']}" if g.get('alt_address') else ''
+        return f"{g['address']} ({label}{alt})"
     conf = {'high': 'hoch', 'low': 'niedrig'}.get(g.get('confidence'), g.get('confidence') or '')
     return f"{g['address']} (geraten, {conf}; Muster: {g.get('pattern')})"
 
