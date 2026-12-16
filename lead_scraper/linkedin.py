@@ -204,8 +204,47 @@ def short_tokens(lead: dict, db=None, imprint: list[str] | None = None) -> set[s
     return set(short_paths(lead, db, imprint))
 
 
+_LEGAL_DROP = {'gmbh', 'mbh', 'kg', 'ag', 'ug', 'eg', 'ev', 'co', 'und', 'cokg', 'ek', 'ohg', 'gbr', 'kgaa', 'se', 'e', 'k',
+               'v', 'haftungsbeschraenkt', 'inh', 'inhaber'}
+
+
+def _alnum_words(s: str | None) -> list[str]:
+    return [w for w in re.split(r'[^a-z0-9]+', unicodedata.normalize('NFKD', fold(s))) if w]
+
+
+def alnum_or_contain_path(lead: dict, profile_company: str, person: str | None = None) -> str | None:
+    """Additive accept rules for firms with short alphanumeric brand names or only generic words.
+    'a' = brand token (3-6 chars with a digit, or an all-caps/camel brand in the lead name) of the lead name / website
+    label stands as a whole token in the profile company; 'b' = every non-legal token of the lead name is a whole
+    token of the profile company. The person's own name tokens never count."""
+    own = set(_tokens(person)) if person else set()
+    pcw = set(_alnum_words(profile_company)) - own
+    if not pcw or not lead:
+        return None
+    brand = set()
+    raw = lead.get('name') or ''
+    for m in re.findall(r'[A-Za-z0-9\u00c0-\u00ff]+', raw):
+        w = fold(m)
+        if not (3 <= len(w) <= 6) or w in _LEGAL_DROP or w in SHORT_STOP or w in GENERIC_TOKENS or w.isdigit():
+            continue
+        if any(c.isdigit() for c in w) or (m.isalpha() and (m.isupper() or re.search(r'[a-z][A-Z]', m))):
+            brand.add(w)
+    dom = core.domain(lead.get('website'))
+    if dom:
+        for w in re.sub(r'[^a-z0-9]+', ' ', fold(dom.rsplit('.', 1)[0])).split():
+            if 3 <= len(w) <= 6 and any(c.isdigit() for c in w) and not w.isdigit():
+                brand.add(w)
+    if (brand - own) & pcw:
+        return 'a'
+    lt = [w for w in _alnum_words(raw) if w not in _LEGAL_DROP]
+    if (len(lt) >= 2 or (len(lt) == 1 and len(lt[0]) >= 5 and lt[0] not in GENERIC_TOKENS)) \
+            and set(lt) <= pcw and set(lt) - own:
+        return 'b'
+    return None
+
+
 def company_ok(company: str, profile_company: str, lead: dict | None = None, db=None,
-               short: set[str] | dict | None = None) -> bool:
+               short: set[str] | dict | None = None, person: str | None = None) -> bool:
     """Existing rule (first distinctive word of the lead name in the profile company); with `lead` also any other
     distinctive name/website token. An empty profile company stays rejected."""
     pc = ' '.join(_tokens(profile_company))
@@ -213,6 +252,8 @@ def company_ok(company: str, profile_company: str, lead: dict | None = None, db=
     if lead is None:
         return bool(pc) and bool(stem) and stem in pc
     cands = _short_words(profile_company)                   # whole-token acronym match only, never a substring
+    if alnum_or_contain_path(lead, profile_company, person):
+        return True
     if not pc and not cands:
         return False
     if pc and stem and stem in pc and stem not in fold(lead.get('city')).split() and stem not in STATE_TOKENS:
@@ -307,7 +348,7 @@ def _accept(contact: dict, lead: dict, it: dict, seen: set, db=None) -> str | No
     if not PROFILE_RX.match(url + '/') or not search._seen_match(url, seen):
         return None
     if name_ok(contact['person'], it.get('name_on_profile') or '', url) and \
-            company_ok(lead['name'], it.get('company_on_profile') or '', lead, db):
+            company_ok(lead['name'], it.get('company_on_profile') or '', lead, db, person=contact['person']):
         return url
     return None
 

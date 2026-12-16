@@ -275,3 +275,20 @@ def test_company_match_strict():
     assert f(lang, 'Philip Lang', 'Voelkel und Lang Sachverstaendige', None, set()) == 'weak'   # person's own surname never verifies
     dom = {'id': 'L3', 'name': 'Feldtange Immobilienverwaltung', 'city': 'Kiel', 'website': 'https://merz.com'}
     assert f(dom, 'Jesko Giessen', 'Merz Group', None, set()) == 'weak'                  # website label alone is not enough
+
+
+def test_company_ok_alnum_and_containment():
+    ok = linkedin.company_ok
+    L = lambda n, w=None: {'id': 'x', 'name': n, 'city': 'Kiel', 'website': w}
+    l = L('zz7 Immobilien- und Hausverwaltung', 'https://zz7.de')
+    assert ok(l['name'], 'Zz7 Immobilien- Und Hausverwaltung GmbH', l, person='Max Muster')
+    assert linkedin.alnum_or_contain_path(l, 'Zz7 Immobilien- Und Hausverwaltung GmbH') == 'a'
+    l = L('Hausverwaltung Nord')
+    assert ok(l['name'], 'Hausverwaltung Nord GmbH', l, person='Max Muster')
+    assert linkedin.alnum_or_contain_path(l, 'Hausverwaltung Nord GmbH') == 'b'
+    assert not ok(l['name'], 'Hausverwaltung Sued', l, person='Max Muster')
+    l = L('Nord Immobilien')
+    assert not ok(l['name'], 'Nordsee Marketing', l, person='Max Muster')
+    l = L('Hausverwaltung Muster')
+    assert linkedin.alnum_or_contain_path(l, 'Hausverwaltung Muster', 'Max Muster') is None
+    assert linkedin.alnum_or_contain_path(L('ABC Hausverwaltung'), 'ABC Hausverwaltung GmbH') == 'a'
