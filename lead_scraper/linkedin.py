@@ -25,9 +25,10 @@ import os
 import re
 import threading
 import unicodedata
+from urllib.parse import unquote
 
 from lead_scraper import core, search
-from lead_scraper.discovery import fold, name_stem
+from lead_scraper.discovery import GENERIC_TOKENS, fold, name_stem
 
 SENIOR_ROLES = ('CEO_owner', 'head_of_department')
 MAX_PER_LEAD = 3
@@ -79,9 +80,42 @@ def name_ok(person: str, profile_name: str, url: str) -> bool:
     return len(toks) >= 2 and all(t in hay for t in toks)      # first + last name, never surname alone
 
 
-def company_ok(company: str, profile_company: str) -> bool:
+STATE_TOKENS = {'baden', 'wuerttemberg', 'bayern', 'berlin', 'brandenburg', 'bremen', 'hessen', 'mecklenburg',
+                'vorpommern', 'niedersachsen', 'nordrhein', 'rheinland', 'pfalz', 'saarland', 'sachsen', 'anhalt',
+                'schleswig', 'holstein', 'thueringen', 'deutschland', 'germany'}
+
+
+def match_tokens(lead: dict) -> set[str]:
+    """Distinctive firm tokens of a lead: non-generic words (>=4 letters) of its name, plus the words of its website
+    domain label (roeder-hausverwaltungen-gmbh.de -> roeder); never the lead's own city or a state name."""
+    skip = set(STATE_TOKENS)
+    for t in re.sub(r'[^a-z0-9]+', ' ', fold(lead.get('city'))).split():
+        skip.add(t)
+    out = set()
+    texts = [lead.get('name') or '']
+    dom = core.domain(lead.get('website'))
+    if dom:
+        texts.append(dom.rsplit('.', 1)[0].replace('-', ' ').replace('.', ' '))
+    for text in texts:
+        for t in re.sub(r'[^a-z0-9]+', ' ', fold(text)).split():
+            if len(t) >= 4 and not t.isdigit() and t not in GENERIC_TOKENS and t not in skip:
+                out.add(t)
+    return out
+
+
+def company_ok(company: str, profile_company: str, lead: dict | None = None) -> bool:
+    """Existing rule (first distinctive word of the lead name in the profile company); with `lead` also any other
+    distinctive name/website token. An empty profile company stays rejected."""
+    pc = ' '.join(_tokens(profile_company))
+    if not pc:
+        return False
     stem = name_stem(company)
-    return bool(stem) and stem in ' '.join(_tokens(profile_company))
+    if lead is None:
+        return bool(stem) and stem in pc
+    if stem and stem in pc and stem not in fold(lead.get('city')).split() and stem not in STATE_TOKENS:
+        return True
+    words = pc.split()
+    return any(w.startswith(t) for t in match_tokens(lead) for w in words)
 
 
 def find_profile(db, lead: dict, contact: dict, *, client=None) -> str | None:
@@ -96,7 +130,7 @@ def find_profile(db, lead: dict, contact: dict, *, client=None) -> str | None:
         if not search._seen_match(url, seen):
             continue
         if name_ok(contact['person'], it.get('name_on_profile') or '', url) and \
-                company_ok(lead['name'], it.get('company_on_profile') or ''):
+                company_ok(lead['name'], it.get('company_on_profile') or '', lead):
             return url
     return None
 
@@ -106,7 +140,7 @@ def _accept(contact: dict, lead: dict, it: dict, seen: set) -> str | None:
     if not PROFILE_RX.match(url + '/') or not search._seen_match(url, seen):
         return None
     if name_ok(contact['person'], it.get('name_on_profile') or '', url) and \
-            company_ok(lead['name'], it.get('company_on_profile') or ''):
+            company_ok(lead['name'], it.get('company_on_profile') or '', lead):
         return url
     return None
 
@@ -166,19 +200,124 @@ def trace_links(lead_id: str) -> set[str]:
         return set(_TRACE_INDEX.get(lead_id, ()))
 
 
+POST_RX = re.compile(r'https?://(?:([a-z]{2,3})\.)?(?:www\.)?linkedin\.com/(?:posts|pulse)/([a-z0-9\-%]+?)(?:_|-activity-|/)', re.I)
+POST_RX_B = re.compile(POST_RX.pattern.encode(), re.I)
+_HEXID = re.compile(r'-(?=[0-9a-f]*\d)[0-9a-f]{6,}$')
+_POST_INDEX: dict[str, dict[str, str]] = {}                  # lead_id -> {post url: citation title}
+_POST_FILES: set[str] = set()
+_COMPANY_INDEX: dict[str, set[str]] = {}                    # lead_id -> linkedin.com/company/<slug> urls seen in its traces
+COMPANY_RX = re.compile(r'https?://(?:[a-z]{2,3}\.)?(?:www\.)?linkedin\.com/company/[^/?#]+', re.I)
+
+
+def _post_slug(url: str) -> tuple[str, str] | None:
+    """(host prefix, author slug) of a linkedin.com/posts|pulse url when the slug is a person's (id suffix)."""
+    m = POST_RX.match(url or '')
+    if not m:
+        return None
+    slug = m.group(2).lower()
+    return ((m.group(1) or 'www').lower(), slug) if _HEXID.search(slug) else None
+
+
+def trace_posts(lead_id: str) -> dict[str, str]:
+    """{linkedin post/pulse url: page title (citation title, may be '')} in the lead's cached search traces
+    (all steps, including search.linkedin; no network)."""
+    with _TRACE_LOCK:
+        try:
+            names = {n for n in os.listdir(search.SEARCH_CACHE) if n.endswith('.json')}
+        except OSError:
+            names = set()
+        for name in sorted(names - _POST_FILES):
+            try:
+                text = (search.SEARCH_CACHE / name).read_text()
+            except OSError:
+                continue
+            if 'linkedin.com/' not in text:
+                _POST_FILES.add(name)
+                continue
+            try:
+                rec = json.loads(text)
+            except ValueError:
+                continue
+            _POST_FILES.add(name)
+            if not rec.get('lead_id'):
+                continue
+            titles = {c.get('url'): c.get('title') or '' for c in rec.get('citations') or [] if isinstance(c, dict)}
+            for u in list(rec.get('sources') or []) + list(rec.get('opened') or []) + list(titles):
+                if isinstance(u, str) and COMPANY_RX.match(u):
+                    _COMPANY_INDEX.setdefault(rec['lead_id'], set()).add(u)
+                if isinstance(u, str) and POST_RX.match(u):
+                    d = _POST_INDEX.setdefault(rec['lead_id'], {})
+                    d[u] = d.get(u) or titles.get(u, '')
+        return dict(_POST_INDEX.get(lead_id, {}))
+
+
+def page_posts(db, lead_id: str) -> set[str]:
+    """linkedin.com/posts|pulse links in the raw HTML of the lead's own crawled pages."""
+    from lead_scraper import crawl
+    f = crawl.Fetcher()
+    out = set()
+    for r in core.rows(db, 'SELECT url FROM pages WHERE lead_id=?', (lead_id,)):
+        res = f._cache_get(r['url'])
+        if res and res.body:
+            body = res.body if isinstance(res.body, bytes) else res.body.encode()
+            out |= {m.group(0).decode('utf-8', 'ignore') for m in POST_RX_B.finditer(body)}
+    return out
+
+
+def post_candidates(db, lead: dict, people: list[str], posts: dict[str, str] | None = None,
+                    own: set[str] | None = None, companies: set[str] | None = None) -> list[tuple[str, str, str]]:
+    """[(person, candidate profile url, tie)] from post/pulse urls whose author slug carries first AND last name.
+    tie = why the post belongs to the firm: 'own' (post linked on the firm's own pages), 'title' (post url/title names a
+    distinctive firm token or the website domain), 'company' (the same traces list the firm's LinkedIn company page,
+    slug with a firm token), or '' = unverified."""
+    if posts is None:
+        posts = trace_posts(lead['id'])
+    if own is None:
+        own = page_posts(db, lead['id'])
+    if companies is None:
+        trace_posts(lead['id'])
+        companies = set(_COMPANY_INDEX.get(lead['id'], ()))
+    toks = match_tokens(lead)
+    dom = core.domain(lead.get('website'))
+    ctext = re.sub(r'[^a-z0-9]+', ' ', fold(' '.join(unquote(re.sub(r'^.*/company/', '', c)) for c in companies)))
+    out = []
+    for person in people:
+        found = {}
+        for u, title in list(posts.items()) + [(u, '') for u in own]:
+            ps = _post_slug(u)
+            if not ps or not name_ok(person, '', ps[1]):
+                continue
+            rest = re.split(r'/(?:posts|pulse)/', u, 1)[-1]
+            rest = rest.split('_', 1)[1] if '_' in rest else ''           # post title words; the author slug itself ties nothing
+            hay = re.sub(r'[^a-z0-9]+', ' ', fold(unquote(rest) + ' ' + title))
+            ptoks = set(_tokens(person))                      # the person's own name ties nothing to the firm
+            tie = ('own' if u in own else 'title' if any(t in hay for t in toks - ptoks) or (bool(dom) and dom in fold(title))
+                   else 'company' if any(t in ctext for t in toks - ptoks) else '')
+            cand = f'https://{ps[0]}.linkedin.com/in/{ps[1]}'
+            found[cand] = found.get(cand) or tie
+        if len(found) == 1:                                 # ambiguous slugs are never taken
+            (cand, tie), = found.items()
+            out.append((person, cand, tie))
+    return out
+
+
+# ties written automatically; 'company' (only ~78% precise in the hand-check) stays computed but needs opt-in
+AUTO_TIES = ('own', 'title')
+
+
 def match_public(db, lead: dict, links: set[str] | None = None) -> int:
     """Set LinkedIn URLs from public links for every named contact (all roles) still without one.
     A link is used only when exactly one link carries the contact's first and last name."""
     if links is None:
         links = page_links(db, lead['id']) | trace_links(lead['id'])
     links = {search.clean_url(u).rstrip('/') for u in links if PROFILE_RX.match(search.clean_url(u).rstrip('/') + '/')}
-    if not links:
-        return 0
     n = 0
     cs = core.rows(db, "SELECT DISTINCT person FROM contacts WHERE lead_id=? AND COALESCE(status,'found')='found' "
                        "AND person IS NOT NULL AND person<>'' AND COALESCE(linkedin,'')=''", (lead['id'],))
     for c in cs:
         hits = [u for u in links if name_ok(c['person'], '', u)]
+        if not hits:                                        # profile slug from a post/pulse url, tied to the firm
+            hits = [u for _, u, tied in post_candidates(db, lead, [c['person']]) if tied in AUTO_TIES]
         if len(hits) == 1:
             db.execute('UPDATE contacts SET linkedin=? WHERE lead_id=? AND person=?', (hits[0], lead['id'], c['person']))
             n += 1

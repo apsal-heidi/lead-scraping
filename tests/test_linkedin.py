@@ -56,6 +56,16 @@ def test_public_links_match_any_role_by_full_name(tmp_path):
     assert got['Anna Muster'] is None and got['Carla Weiss'] is None
 
 
+def test_match_public_posts_only_auto_ties(tmp_path, monkeypatch):
+    db = _db(tmp_path)
+    lead = {'id': 'L1', 'name': 'Muster Hausverwaltung GmbH', 'city': 'Hamburg'}
+    cand = lambda tie: (lambda db, lead, people, *a, **k: [(p, 'https://de.linkedin.com/in/ben-klein-42', tie) for p in people if p == 'Ben Klein'])
+    monkeypatch.setattr(linkedin, 'post_candidates', cand('company'))
+    assert linkedin.match_public(db, lead, set()) == 0
+    monkeypatch.setattr(linkedin, 'post_candidates', cand('title'))
+    assert linkedin.match_public(db, lead, set()) == 1
+
+
 def test_explicit_search_only_for_senior_people(tmp_path, monkeypatch):
     db = _db(tmp_path)
     lead = {'id': 'L1', 'name': 'Muster Hausverwaltung GmbH', 'city': 'Hamburg'}
@@ -136,3 +146,31 @@ def test_trace_links_missing_cache_dir_is_empty(tmp_path, monkeypatch):
     monkeypatch.setattr(linkedin, '_TRACE_INDEX', {})
     monkeypatch.setattr(linkedin, '_TRACE_FILES', set())
     assert linkedin.trace_links('L1') == set()
+
+
+def test_company_ok_loose_tokens():
+    lead = {'name': 'Hausverwaltung Dortmund | WEG & Miete | Mustermann', 'city': 'Dortmund',
+            'website': 'https://www.mustermann-hausverwaltungen-gmbh.de'}
+    assert not linkedin.company_ok(lead['name'], 'Mustermann Hausverwaltungen GmbH')          # old rule: city token
+    assert linkedin.company_ok(lead['name'], 'Mustermann Hausverwaltungen GmbH', lead)
+    assert not linkedin.company_ok(lead['name'], 'Dortmund Immobilien AG', lead)             # city token never counts
+    assert not linkedin.company_ok(lead['name'], '', lead)                                   # empty stays rejected
+    assert linkedin.company_ok('Immo X', 'Roeder GmbH', {'name': 'Immo X', 'city': 'Y', 'website': 'https://roeder-hv.de'})
+    assert linkedin.match_tokens({'name': 'Hausverwaltung Dortmund', 'city': 'Dortmund', 'website': 'https://röder-hv.de'}) == {'roeder'}
+
+
+def test_post_candidates_need_firm_tie():
+    lead = {'id': 'L1', 'name': 'Alphabau Hausverwaltungen GmbH', 'city': 'Dortmund', 'website': 'alphabau-hv.de'}
+    base = 'https://de.linkedin.com/posts/max-peter-mustermann-2ab025216_'
+    tied = {base + 'neues-aus-der-alphabau-hausverwaltung-activity-1-x': ''}
+    r = linkedin.post_candidates(None, lead, ['Max Mustermann'], tied, set())
+    assert r == [('Max Mustermann', 'https://de.linkedin.com/in/max-peter-mustermann-2ab025216', 'title')]
+    untied = {base + 'happy-friday-activity-1-x': 'Max Mustermann on LinkedIn'}
+    assert linkedin.post_candidates(None, lead, ['Max Mustermann'], untied, set())[0][2] == ''
+    assert linkedin.post_candidates(None, lead, ['Max Mustermann'], {}, {base + 'x-activity-1'})[0][2] == 'own'
+    # company page slug (no id) and a different person are ignored
+    assert not linkedin.post_candidates(None, lead, ['Max Mustermann'], {'https://de.linkedin.com/posts/mustermann-gruppe_x-activity-1': ''}, set())
+    assert not linkedin.post_candidates(None, lead, ['Eva Meier'], tied, set())
+    comp = {'https://de.linkedin.com/company/alphabau-hausverwaltungen-gmbh'}
+    assert linkedin.post_candidates(None, lead, ['Max Mustermann'], untied, set(), comp)[0][2] == 'company'
+    assert linkedin.post_candidates(None, lead, ['Max Mustermann'], untied, set(), {'https://de.linkedin.com/company/other-gmbh'})[0][2] == ''
