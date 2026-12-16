@@ -1052,6 +1052,11 @@ def step_context(db, batch):
     return out
 
 
+def _batch_lead_ids(db, batch) -> list[str]:
+    bs = [b for b in str(batch).split(',') if b]
+    return [r[0] for r in db.execute(f"SELECT id FROM leads WHERE batch IN ({','.join('?' * len(bs))})", bs)]
+
+
 def step_guard(db, batch, rescan=False):
     """Safety net before scoring / export (PLAN 5.1 step 8a): the idempotent code-only repairs, so a writer that
     missed the gate still gets cleaned. Phones: normalise / drop impossible values, third-party labels, numbers shared by
@@ -1067,6 +1072,7 @@ def step_guard(db, batch, rescan=False):
         out.parent.mkdir(parents=True, exist_ok=True)
         with out.open('a') as f:
             f.write(f"# {core.now()} roles.repair batch={batch}\n" + '\n'.join(lines) + '\n')
+    roles.dedupe_contacts(db, _batch_lead_ids(db, batch))       # one contacts row per person (16 Dec 2026)
     ni = noinfo.apply(db, batch)              # PLAN 5.1 step 5b: no website, phone or e-mail -> Excluded (or back in)
     from lead_scraper import merge
     if os.environ.get('LS_GUARD_MERGE', '1') == '0':
@@ -1117,6 +1123,7 @@ def step_guard_batch(db, batches, rescan=False):
         out_f.parent.mkdir(parents=True, exist_ok=True)
         with out_f.open('a') as f:
             f.write(f"# {core.now()} roles.repair batch={joined}\n" + '\n'.join(lines) + '\n')
+    roles.dedupe_contacts(db, _batch_lead_ids(db, joined))
     ni = noinfo.apply(db, joined)
     by_batch: dict = {}
     for key in ('excluded', 'lifted'):

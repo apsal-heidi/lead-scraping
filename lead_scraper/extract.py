@@ -670,6 +670,8 @@ def apply(db, prep: Prepared, output: dict) -> dict:
         'contact_notes': sorted(set(notes)),
         'excluded': upd.get('excluded', lead['excluded']), 'caretaker_check': upd.get('caretaker_check'),
     }
+    from . import roles          # lazy: roles imports channels
+    roles.dedupe_contacts(db, [lead_id], commit=False)      # one row per person, also for a later deep round
     db.execute('INSERT OR REPLACE INTO runs(id,step,started_at,finished_at,report_json) VALUES(?,?,?,?,?)',
                (ident('extract', lead_id, pass_), f'extract_{pass_}', t, now(), jdump(summary)))
     db.commit()

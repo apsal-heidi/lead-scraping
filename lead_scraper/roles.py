@@ -411,6 +411,124 @@ def repair(db, dry_run: bool = False, log=print, log_path=None) -> dict:
     return stats
 
 
+# ---------------------------------------------------------------- one row per person (16 Dec 2026)
+_PERSON_TITLES = {'dr', 'prof', 'dipl', 'ing', 'herr', 'frau', 'mag', 'mba', 'med', 'jur', 'rer', 'nat'}
+_PERSONAL = ('mobile', 'direct_dial')
+_FILL = ('role_text', 'mgmt_type', 'responsibility', 'email', 'email_guess')
+
+
+def person_key(person: str | None) -> tuple[str, str] | None:
+    """(first, last) of a name, lower case, ascii folded, titles dropped; None for one-word names or when first / last
+    token has fewer than 2 letters (such rows are never merged)."""
+    toks = []
+    for t in re.split(r'[^a-z\-]+', fold(person or '')):
+        t = t.strip('-')
+        if t and t not in _PERSON_TITLES:
+            toks.append(t)
+    if len(toks) < 2 or len(toks[0]) < 2 or len(toks[-1]) < 2:
+        return None
+    return toks[0], toks[-1]
+
+
+def _empty(v) -> bool:
+    return v is None or (isinstance(v, str) and not v.strip())
+
+
+def _http(v) -> bool:
+    return isinstance(v, str) and v.startswith('http')
+
+
+def _merge_group(rows_: list[dict]) -> list[list[dict]]:
+    """Rows of one person -> sub-groups to merge (one per distinct non-null mgmt_type; NULL rows join the sub-group
+    of the best-ranked row), each sorted best first (survivor = first)."""
+    from . import score
+
+    def order(c):
+        filled = sum(not _empty(c.get(k)) for k in ('phone', 'email', 'role_text', 'mgmt_type'))
+        return (*score.hierarchy_rank(c), c.get('phone_type') not in _PERSONAL, not _http(c.get('linkedin')), -filled, c.get('created_at') or '', c['id'])
+    rows_ = sorted(rows_, key=order)
+    types = []
+    for c in rows_:
+        if not _empty(c['mgmt_type']) and c['mgmt_type'] not in types:
+            types.append(c['mgmt_type'])
+    if len(types) <= 1:
+        return [rows_]
+    groups = {t: [c for c in rows_ if c['mgmt_type'] == t] for t in types}
+    best = min(types, key=lambda t: order(groups[t][0]))
+    groups[best] += [c for c in rows_ if _empty(c['mgmt_type'])]
+    return [sorted(g, key=order) for g in groups.values()]
+
+
+def dedupe_contacts(db, lead_ids=None, commit: bool = True, snapshot: list | None = None) -> dict:
+    """One contacts row per person and lead: same normalised name (person_key) = same person. The survivor is the row
+    with the highest hierarchy (score.hierarchy_rank; tie: LinkedIn http, most filled fields, earliest); its empty
+    phone / e-mail / role text / mgmt type / responsibility / LinkedIn are filled from the others, its role, quote, url and
+    page stay. Rows with different non-null mgmt_type (the Miete / WEG split) stay apart. channels.contact_id of a deleted
+    row points to the survivor (channels is the only table that references contacts.id; scores.access_by_type is rebuilt
+    by score_lead). Idempotent. lead_ids None = all non-excluded leads. snapshot: list that receives, per merged group,
+    the full rows before the change and the repointed channel ids (for a roll-back)."""
+    if lead_ids is None:
+        lead_ids = [r[0] for r in db.execute('SELECT id FROM leads WHERE excluded IS NULL')]
+    lead_ids = list(lead_ids)
+    st = {'leads': set(), 'persons_merged': 0, 'rows_deleted': 0, 'channels_repointed': 0, 'survivors_changed': 0}
+    for n in range(0, len(lead_ids), 400):
+        part = lead_ids[n:n + 400]
+        q = ','.join('?' * len(part))
+        by: dict = {}
+        for r in core.rows(db, f"SELECT * FROM contacts WHERE lead_id IN ({q}) AND COALESCE(status,'found')='found' "
+                               "AND person IS NOT NULL AND person!='' ORDER BY lead_id, id", part):
+            k = person_key(r['person'])
+            if k:
+                by.setdefault((r['lead_id'], k), []).append(r)
+        with core.write_lock:
+            for (lead_id, _k), grp in by.items():
+                if len(grp) < 2:
+                    continue
+                for sub in _merge_group(grp):
+                    if len(sub) < 2:
+                        continue
+                    sv, others = sub[0], sub[1:]
+                    upd = {}
+                    for f in _FILL:
+                        if _empty(sv[f]):
+                            v = next((o[f] for o in others if not _empty(o[f])), None)
+                            if v is not None:
+                                upd[f] = v
+                    if sv['phone_type'] not in _PERSONAL or _empty(sv['phone']):
+                        # a personal number (mobile / direct dial) of another row beats an empty or office-type one:
+                        # merging must not turn a Durchwahl into a plain number (Access would drop)
+                        o = next((o for o in others if o['phone_type'] in _PERSONAL and not _empty(o['phone'])), None)
+                        if o is None and _empty(sv['phone']):
+                            o = next((o for o in others if not _empty(o['phone'])), None)
+                        if o:
+                            upd['phone'], upd['phone_type'] = o['phone'], o['phone_type']
+                    if not _http(sv['linkedin']):
+                        v = next((o['linkedin'] for o in others if _http(o['linkedin'])), None)
+                        if v:
+                            upd['linkedin'] = v
+                        elif sv['linkedin'] is None and any(o['linkedin'] is not None for o in others):
+                            upd['linkedin'] = ''
+                    oids = [o['id'] for o in others]
+                    ph = ','.join('?' * len(oids))
+                    chans = [r[0] for r in db.execute(f'SELECT id FROM channels WHERE contact_id IN ({ph})', oids)]
+                    if snapshot is not None:
+                        snapshot.append({'lead_id': lead_id, 'survivor_before': dict(sv), 'deleted': [dict(o) for o in others],
+                                         'channels_repointed': chans, 'survivor_update': upd})
+                    if upd:
+                        db.execute(f"UPDATE contacts SET {', '.join(k + '=?' for k in upd)} WHERE id=?", (*upd.values(), sv['id']))
+                        st['survivors_changed'] += 1
+                    if chans:
+                        db.execute(f'UPDATE channels SET contact_id=? WHERE contact_id IN ({ph})', (sv['id'], *oids))
+                    db.execute(f'DELETE FROM contacts WHERE id IN ({ph})', oids)
+                    st['leads'].add(lead_id)
+                    st['persons_merged'] += 1
+                    st['rows_deleted'] += len(oids)
+                    st['channels_repointed'] += len(chans)
+            if commit:
+                db.commit()
+    return st
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description='Code-only repair of contact roles (no model calls). Idempotent.')
     ap.add_argument('command', choices=['repair'])
