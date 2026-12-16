@@ -174,3 +174,49 @@ def test_post_candidates_need_firm_tie():
     comp = {'https://de.linkedin.com/company/alphabau-hausverwaltungen-gmbh'}
     assert linkedin.post_candidates(None, lead, ['Max Mustermann'], untied, set(), comp)[0][2] == 'company'
     assert linkedin.post_candidates(None, lead, ['Max Mustermann'], untied, set(), {'https://de.linkedin.com/company/other-gmbh'})[0][2] == ''
+
+
+def _short_db(tmp_path, texts):
+    import json, sqlite3
+    db = sqlite3.connect(':memory:')
+    db.execute('create table pages (id text, lead_id text, url text, kind text, blocks_json text)')
+    db.execute('insert into pages values (?,?,?,?,?)', ('p', 'L1', 'u', 'impressum', json.dumps([{'id': 'b0', 'text': t} for t in texts])))
+    return db
+
+
+def test_short_acronym_paths():
+    # (a) literal token of the lead name
+    lead = {'id': 'L1', 'name': 'BKM Immobilien', 'city': 'Dortmund', 'website': None}
+    assert linkedin.short_paths(lead) == {'bkm': 'a'}
+    assert linkedin.company_ok(lead['name'], 'BKM | Geschaeftsfuehrer', lead)
+    # (b) website domain stem / stem followed by a generic word
+    lead = {'id': 'L1', 'name': 'Muster Verwaltung', 'city': 'Dortmund', 'website': 'https://www.hwg-immobilien.de'}
+    assert linkedin.short_paths(lead).get('hwg') == 'b'
+    lead2 = dict(lead, website='https://hwgimmobilien.de')
+    assert linkedin.short_paths(lead2).get('hwg') == 'b'
+    assert linkedin.company_ok(lead['name'], 'HWG', lead)
+    # (c) token of the Impressum company name
+    lead = {'id': 'L1', 'name': 'Muster Verwaltung', 'city': 'Dortmund', 'website': 'https://muster.de'}
+    db = _short_db(None, ['Impressum · Angaben gemäß § 5 TMG: KSA Hausverwaltung GmbH · Weg 1'])
+    assert linkedin.short_paths(lead, db).get('ksa') == 'c'
+    assert linkedin.company_ok(lead['name'], 'KSA', lead, db)
+    assert not linkedin.company_ok(lead['name'], 'KSA', lead)                                  # no pages -> no path c
+    # (d) initials of the first >=3 words
+    lead = {'id': 'L1', 'name': 'Berliner Kunst Messe GmbH', 'city': 'Dortmund', 'website': None}
+    assert linkedin.short_paths(lead) == {'bkm': 'd'}
+    assert linkedin.company_ok(lead['name'], 'BKM Gruppe', lead)
+
+
+def test_short_acronym_rejections():
+    lead = {'id': 'L1', 'name': 'Berliner Kunst Messe GmbH', 'city': 'Dortmund', 'website': 'https://bkm-messe.de'}
+    assert not linkedin.company_ok(lead['name'], 'XYZ Beratung', lead)                         # made-up acronym
+    assert not linkedin.company_ok(lead['name'], 'Vonovia SE', lead)
+    stop = {'id': 'L1', 'name': 'WEG Verwaltung Muster', 'city': 'Dortmund', 'website': 'https://hv-muster.de'}
+    assert 'weg' not in linkedin.short_tokens(stop) and 'hv' not in linkedin.short_tokens(stop)
+    assert not linkedin.company_ok(stop['name'], 'WEG Service', stop)
+    assert not linkedin.company_ok(stop['name'], 'IT Services', stop)
+    # substring of a longer word never counts
+    assert not linkedin.company_ok(lead['name'], 'Bkmann Consulting', lead)
+    # city initials never count (Hamburg Immobilien Hausverwaltung -> HIH is fine, but HH for Hamburg is not)
+    city = {'id': 'L1', 'name': 'Hanse Haus Verwaltung', 'city': 'Hamburg Harburg', 'website': None}
+    assert 'hh' not in linkedin.short_tokens(city)

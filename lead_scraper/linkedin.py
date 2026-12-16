@@ -103,19 +103,130 @@ def match_tokens(lead: dict) -> set[str]:
     return out
 
 
-def company_ok(company: str, profile_company: str, lead: dict | None = None) -> bool:
+SHORT_STOP = {
+    'gmbh', 'mbh', 'ug', 'ag', 'kg', 'eg', 'ev', 'ek', 'ohg', 'gbr', 'kgaa', 'se', 'ltd', 'inc', 'llc', 'corp', 'cie',
+    'weg', 'hv', 'wev', 'sev', 'it', 'edv', 'pr', 'hr', 'ceo', 'cfo', 'coo', 'cto', 'mba', 'dr', 'prof', 'dipl',
+    'hrb', 'hra', 'tmg', 'ihk', 'dsgvo', 'www', 'com', 'net', 'org', 'info', 'mail', 'tel', 'fax', 'team', 'und',
+    'der', 'die', 'das', 'den', 'dem', 'des', 'ein', 'fuer', 'von', 'vom', 'zur', 'zum', 'mit', 'the', 'and', 'for',
+    'bau', 'haus', 'immo', 'wohn', 'miet', 'hausv', 'ivd', 'rdm', 'vdiv', 'bfw', 'gdw', 'vdm',
+    'home', 'life', 'plus', 'best', 'top', 'neu', 'neue', 'alt', 'nord', 'sued', 'west', 'ost', 'bank', 'invest',
+    'bremen', 'kiel', 'trier', 'hamm', 'jena', 'gera', 'bonn', 'essen', 'ulm', 'hof', 'fulda', 'celle',
+}
+_SHORT_SKIP_WORDS = {'und', 'der', 'die', 'das', 'de', 'von', 'vom', 'fuer', 'the', 'of', 'and', 'zu', 'zur', 'in',
+                     'an', 'am', 'im', 'gmbh', 'mbh', 'kg', 'ag', 'ug', 'eg', 'ev', 'ek', 'ohg', 'gbr', 'kgaa', 'se',
+                     'co', 'e', 'k', 'v', 'ltd', 'inc', 'inh', 'inhaber', 'haftungsbeschraenkt', 'partg', 'mbb'}
+_DOM_REST = ('immobilien', 'immo', 'hausverwaltung', 'hausverwaltungen', 'verwaltung', 'verwaltungen', 'hv', 'wohnen',
+             'wohnungsbau', 'gruppe', 'group', 'invest', 'real', 'property', 'management', 'makler', 'service')
+_IMP_RX = re.compile(r'(?:angaben\s+gem(?:ae|\u00e4)(?:ss|\u00df)[^:]{0,20}:|anbieter:|firma:|verantwortlich[^:]{0,40}:)'
+                     r'\s*([^\u00b7|\n]{3,90})|\u00a9\s*(?:\d{4}\s*[-\u2013]?\s*)?(?:\d{4}\s*)?([^\u00b7|\n]{3,70})', re.I)
+
+
+SHORT_MIN = 3        # 2 would also catch 'EQ Immobilien'; only literal name/domain tokens (a/b) could carry it
+_DOTTED = re.compile(r'(?<![a-z])(?:[a-z]\.\s?){2,5}(?![a-z])', re.I)
+
+
+def _short_words(profile_company: str | None) -> set[str]:
+    """Whole-token candidates of a profile company; dotted acronyms (S.K.E.T.) collapse to one token."""
+    s = _DOTTED.sub(lambda m: re.sub(r'[^a-z]', '', m.group(0).lower()) + ' ', unicodedata.normalize('NFKD', fold(profile_company)))
+    return {t for t in re.split(r'[^a-z]+', s) if SHORT_MIN <= len(t) <= 4}
+
+
+def _short_ok(t: str, skip: set[str]) -> bool:
+    return SHORT_MIN <= len(t) <= 4 and t.isalpha() and t not in SHORT_STOP and t not in skip and t not in GENERIC_TOKENS
+
+
+def _word_list(text: str | None) -> list[str]:
+    return [w for w in re.sub(r'[^a-z0-9]+', ' ', fold(text)).split() if w not in _SHORT_SKIP_WORDS]
+
+
+def _initials(words: list[str]) -> set[str]:
+    return {''.join(w[0] for w in words[:n]) for n in (3, 4) if len(words) >= n and all(w[0].isalpha() for w in words[:n])}
+
+
+def imprint_names(db, lead_id: str) -> list[str]:
+    """Company-name snippets of the lead's stored Impressum/footer texts ('Angaben gemaess ...: <Firma>', '(c) <Firma>')."""
+    out = []
+    for kind, bj in db.execute("select kind, blocks_json from pages where lead_id=? and kind in "
+                               "('impressum','home','kontakt','about','other') limit 40", (lead_id,)):
+        try:
+            blocks = json.loads(bj or '[]')
+        except ValueError:
+            continue
+        for b in blocks[:80]:
+            for m in _IMP_RX.finditer((b.get('text') or '')[:4000]):
+                out.append((m.group(1) or m.group(2) or '').strip())
+    return out
+
+
+def short_paths(lead: dict, db=None, imprint: list[str] | None = None) -> dict[str, str]:
+    """Short (3-4 letter) firm acronyms that are plausible abbreviations of THIS lead -> validity path:
+    a = literal token of the lead name, b = website-domain stem, c = token of an Impressum/footer company name,
+    d = initials of the first 3/4 words of the lead name or Impressum company name. The pages table is only read
+    when a db is given (or a precomputed `imprint` list)."""
+    skip = set(STATE_TOKENS)
+    city_words = re.sub(r'[^a-z0-9]+', ' ', fold(lead.get('city'))).split()
+    skip.update(city_words)
+    skip.update(_initials(city_words) | {w[0] for w in city_words})
+    out: dict[str, str] = {}
+    name_words = _word_list(lead.get('name'))
+    for w in name_words:
+        if _short_ok(w, skip):
+            out.setdefault(w, 'a')
+    dom = core.domain(lead.get('website'))
+    if dom:
+        label = dom.rsplit('.', 1)[0].split('.')[-1]
+        parts = [x for x in re.split(r'[^a-z0-9]+', fold(label)) if x]
+        for x in parts[:2]:
+            if _short_ok(x, skip):
+                out.setdefault(x, 'b')
+        joined = ''.join(parts)
+        for n in (3, 4):
+            t = joined[:n]
+            if _short_ok(t, skip) and any(joined[n:].startswith(r) for r in _DOM_REST):
+                out.setdefault(t, 'b')
+    for t in _initials(name_words):
+        if _short_ok(t, skip):
+            out.setdefault(t, 'd')
+    if imprint is None and db is not None and lead.get('id'):
+        imprint = imprint_names(db, lead['id'])
+    for txt in imprint or []:
+        words = _word_list(txt)
+        for w in words:
+            if _short_ok(w, skip):
+                out.setdefault(w, 'c')
+        for t in _initials(words):
+            if _short_ok(t, skip):
+                out.setdefault(t, 'd')
+    return out
+
+
+def short_tokens(lead: dict, db=None, imprint: list[str] | None = None) -> set[str]:
+    return set(short_paths(lead, db, imprint))
+
+
+def company_ok(company: str, profile_company: str, lead: dict | None = None, db=None,
+               short: set[str] | dict | None = None) -> bool:
     """Existing rule (first distinctive word of the lead name in the profile company); with `lead` also any other
     distinctive name/website token. An empty profile company stays rejected."""
     pc = ' '.join(_tokens(profile_company))
-    if not pc:
-        return False
     stem = name_stem(company)
     if lead is None:
-        return bool(stem) and stem in pc
-    if stem and stem in pc and stem not in fold(lead.get('city')).split() and stem not in STATE_TOKENS:
+        return bool(pc) and bool(stem) and stem in pc
+    cands = _short_words(profile_company)                   # whole-token acronym match only, never a substring
+    if not pc and not cands:
+        return False
+    if pc and stem and stem in pc and stem not in fold(lead.get('city')).split() and stem not in STATE_TOKENS:
         return True
     words = pc.split()
-    return any(w.startswith(t) for t in match_tokens(lead) for w in words)
+    if any(w.startswith(t) for t in match_tokens(lead) for w in words):
+        return True
+    if not cands:
+        return False
+    if cands & match_tokens(lead):                           # dotted acronym (S.K.E.T.) equal to a distinctive token
+        return True
+    if short is None:
+        short = short_tokens(lead, db)
+    return bool(cands & set(short))
 
 
 def find_profile(db, lead: dict, contact: dict, *, client=None) -> str | None:
@@ -130,17 +241,17 @@ def find_profile(db, lead: dict, contact: dict, *, client=None) -> str | None:
         if not search._seen_match(url, seen):
             continue
         if name_ok(contact['person'], it.get('name_on_profile') or '', url) and \
-                company_ok(lead['name'], it.get('company_on_profile') or '', lead):
+                company_ok(lead['name'], it.get('company_on_profile') or '', lead, db):
             return url
     return None
 
 
-def _accept(contact: dict, lead: dict, it: dict, seen: set) -> str | None:
+def _accept(contact: dict, lead: dict, it: dict, seen: set, db=None) -> str | None:
     url = search.clean_url(it.get('url') or '').rstrip('/')
     if not PROFILE_RX.match(url + '/') or not search._seen_match(url, seen):
         return None
     if name_ok(contact['person'], it.get('name_on_profile') or '', url) and \
-            company_ok(lead['name'], it.get('company_on_profile') or '', lead):
+            company_ok(lead['name'], it.get('company_on_profile') or '', lead, db):
         return url
     return None
 
@@ -153,7 +264,7 @@ def find_profiles_lead(db, lead: dict, contacts: list[dict], *, client=None) -> 
     seen = search._seen(rec)
     out = {}
     for c in contacts:
-        out[c['person']] = next((u for it in rec.get('items') or [] if (u := _accept(c, lead, it, seen))), None)
+        out[c['person']] = next((u for it in rec.get('items') or [] if (u := _accept(c, lead, it, seen, db))), None)
     return out
 
 
