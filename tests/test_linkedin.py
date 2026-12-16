@@ -292,3 +292,135 @@ def test_company_ok_alnum_and_containment():
     l = L('Hausverwaltung Muster')
     assert linkedin.alnum_or_contain_path(l, 'Hausverwaltung Muster', 'Max Muster') is None
     assert linkedin.alnum_or_contain_path(L('ABC Hausverwaltung'), 'ABC Hausverwaltung GmbH') == 'a'
+
+
+# ---------------------------------------------------------------- verify-not-reject classifier (16 Dec 2026)
+def test_name_class_tolerance():
+    n = linkedin.name_class
+    assert n('Jürgen Beispiel', '', 'https://de.linkedin.com/in/juergenbeispiel') == 'full'          # ue
+    assert n('Jürgen Beispiel', '', 'https://de.linkedin.com/in/jurgen-beispiel-1a2b3c4d') == 'full'  # umlaut dropped
+    assert n('Anna Maria Weiß', 'Anna Weiss', '') == 'full'                                          # ss, middle name
+    assert n('Dr. Hans-Peter Beispiel-Muster', 'Hans Beispiel', '') == 'full'                       # hyphens
+    assert n('Dipl.-Kfm. Jan Beispiel', 'Jan Beispiel', '') == 'full'                               # title
+    assert n('Beispiel, Philipp Benedict', 'Philipp Benedikt Beispiel', '') == 'full'               # 'Last, First'
+    assert n('Erich Beispiel junior', 'Erich Beispiel', '') == 'full'
+    assert n('Sabrina Beispiel Gallardo', 'Sabrina Beispiel', '') == 'full'                         # double surname
+    assert n('Erman Altinbas', 'Erman Altınbaş', '') == 'full'                                      # dotless i, cedilla
+    assert n('Chris Beispiel', 'Christian Beispiel', '') == 'full'                                  # first-name short form
+    assert n('Tanja Beispiel, geb. Muster', 'Tanja Beispiel', '') == 'full'
+    assert n('Emanuel Beispiel', 'Emanuel B.', '') == 'lastinit'
+    assert n('Jennifer Beispiel', 'Jenny Beispiel', '') == 'partial'                                # nickname: same 3 letters
+    assert n('Anna Beispiel', '', 'https://www.linkedin.com/in/abeispiel') == 'partial'
+    assert n('Martin Sakraschinsky', 'Martin Sakraschinsgy', '') == 'partial'                       # one-letter typo
+    assert n('Mike Beispiel', 'Mike Muster', '') == 'first'                                         # other person at the firm
+    assert n('Arash Beispiel', 'Arian Beispiel', '') == 'none'
+    assert n('Anna Weber', 'Hanna Weber', '') == 'none'
+    assert n('Herr Henschel M.Sc.', 'Matthias Henschel', '') == 'none'                              # surname only: no candidate
+
+
+def _cl(lead=None):
+    return lead or {'id': 'L1', 'name': 'Muster Hausverwaltung GmbH', 'city': 'Hamburg', 'website': 'https://muster-hv.de'}
+
+
+def test_classify_verified_plausible_contradicted():
+    c = linkedin.classify_candidate
+    url = 'https://de.linkedin.com/in/anna-beispiel-123abc'
+    cls, ev = c(_cl(), 'Anna Beispiel', url, profile_name='Anna Beispiel', profile_company='Muster Hausverwaltung GmbH')
+    assert cls == 'verified' and {'NP', 'NS', 'CO'} <= set(ev) and linkedin.write_decision(cls, ev) == 'sure'
+    # company of a related lead of the same person counts as evidence (parent / group firm)
+    cls, ev = c(_cl(), 'Anna Beispiel', url, profile_name='Anna Beispiel', profile_company='Zorbonia Gruppe GmbH',
+                related=['Zorbonia Gruppe'])
+    assert cls == 'verified' and 'CL' in ev
+    # impressum company only counts when the website is plausibly the lead's own
+    cls, ev = c(_cl(), 'Anna Beispiel', url, profile_name='Anna Beispiel', profile_company='Muster Holding AG',
+                imprint=['Muster Holding AG'])
+    assert cls == 'verified' and 'CI' in ev
+    lead = {'id': 'L2', 'name': 'Feldweg Immobilienverwaltung', 'city': 'Kiel', 'website': 'https://quarz.com'}
+    cls, ev = c(lead, 'Anna Beispiel', url, profile_name='Anna Beispiel', profile_company='Quarz Group', imprint=['Quarz Group'])
+    assert cls == 'plausible' and 'CI' not in ev                      # wrong website: its Impressum verifies nothing
+    # company absent: plausible; written as unsure only with an independent line
+    cls, ev = c(_cl(), 'Anna Beispiel', url)
+    assert cls == 'plausible' and ev == ['NS', 'C0'] and linkedin.write_decision(cls, ev) is None
+    cls, ev = c(_cl(), 'Anna Beispiel', url, ties={'XL'})
+    assert cls == 'plausible' and linkedin.write_decision(cls, ev) == 'unsure'
+    # another firm: no hard reject; contradicted only when the profile city is known and differs
+    cls, ev = c(_cl(), 'Anna Beispiel', url, profile_name='Anna Beispiel', profile_company='Vonovia SE')
+    assert cls == 'plausible' and 'CD' in ev and linkedin.write_decision(cls, ev) is None
+    cls, ev = c(_cl(), 'Anna Beispiel', url, profile_name='Anna Beispiel', profile_company='Vonovia SE', location='Muenchen')
+    assert cls == 'contradicted'
+    cls, ev = c(_cl(), 'Anna Beispiel', url, profile_name='Anna Beispiel', profile_company='Vonovia SE', location='Hamburg')
+    assert cls == 'plausible'
+    cls, ev = c(_cl(), 'Anna Beispiel', url, profile_name='Anna Beispiel', profile_company='Vonovia SE', location='Deutschland')
+    assert cls == 'plausible'                                          # country only
+    # another person on the profile, or only a surname: contradicted / not a candidate
+    assert c(_cl(), 'Anna Beispiel', 'https://www.linkedin.com/in/julia-beispiel', profile_name='Julia Beispiel')[0] == 'contradicted'
+    assert c(_cl(), 'Anna Beispiel', 'https://www.linkedin.com/in/klaus-meier')[0] == 'none'
+    # generic company words and the person's own surname never verify
+    assert c(_cl(), 'Anna Beispiel', url, profile_name='Anna Beispiel', profile_company='Hausverwaltung GmbH')[1][-1] == 'CG'
+    cls, ev = c(_cl(), 'Anna Muster', 'https://www.linkedin.com/in/anna-muster-9', profile_name='Anna Muster',
+                profile_company='Muster Consulting')
+    assert cls == 'plausible' and 'CO' not in ev
+    # partial name needs the lead's own company; abbreviated surname likewise
+    cls, ev = c(_cl(), 'Anna Beispiel', 'https://www.linkedin.com/in/anna-b-77', profile_name='Anna B.',
+                profile_company='Muster Hausverwaltung GmbH')
+    assert cls == 'verified' and 'NL' in ev
+    cls, ev = c(_cl(), 'Anna Beispiel', 'https://www.linkedin.com/in/anna-b-77', profile_name='Anna B.', ties={'XL'})
+    assert cls == 'plausible' and linkedin.write_decision(cls, ev) is None
+
+
+def test_classify_lead_person_trace_candidates_and_ambiguity():
+    lead = _cl()
+    rec = {'items': [], 'citations': [{'url': 'https://de.linkedin.com/in/anna-beispiel-1', 'title': 'Anna Beispiel - Muster Hausverwaltung | LinkedIn'}],
+           'sources': ['https://de.linkedin.com/in/anna-beispiel-1', 'https://www.linkedin.com/company/muster'], 'opened': []}
+    url, cls, ev = linkedin.classify_lead_person(None, lead, 'Anna Beispiel', rec)
+    assert cls == 'verified' and 'CT' in ev                                # citation title names the firm
+    rec['citations'] = []
+    url, cls, ev = linkedin.classify_lead_person(None, lead, 'Anna Beispiel', rec)
+    assert cls == 'plausible' and linkedin.write_decision(cls, ev) is None  # slug alone
+    rec['sources'].append('https://www.linkedin.com/in/anna-beispiel-2')
+    url, cls, ev = linkedin.classify_lead_person(None, lead, 'Anna Beispiel', rec)
+    assert 'AMB' in ev and linkedin.write_decision(cls, ev) is None        # two different profiles fit the name
+    assert linkedin.classify_lead_person(None, lead, 'Kurt Zufall', rec) is None
+
+
+def test_find_profiles_lead_classifier_flag(monkeypatch):
+    lead = _cl()
+    cs = [{'person': 'Anna Beispiel', 'role_text': 'Geschaeftsfuehrerin'}, {'person': 'Ben Probe', 'role_text': None}]
+    item = {'person': 'Anna Beispiel', 'url': 'https://de.linkedin.com/in/anna-beispiel-1', 'name_on_profile': 'Anna Beispiel',
+            'company_on_profile': 'Zorbonia Gruppe GmbH'}
+    rec = {'items': [item], 'sources': ['https://de.linkedin.com/in/anna-beispiel-1', 'https://de.linkedin.com/in/ben-probe-5'],
+           'opened': [], 'citations': []}
+    monkeypatch.setattr(linkedin.search, 'run_search', lambda *a, **k: rec)
+    # old rules: other company -> rejected
+    assert linkedin.find_profiles_lead(None, lead, cs, classify=False) == {'Anna Beispiel': None, 'Ben Probe': None}
+    # new rules: no reject on company text, but not written as sure either; slug-only candidate goes to unsure_out only with evidence
+    unsure = {}
+    assert linkedin.find_profiles_lead(None, lead, cs, classify=True, unsure_out=unsure) == {'Anna Beispiel': None, 'Ben Probe': None}
+    assert unsure == {}
+    item['company_on_profile'] = 'Muster Hausverwaltung GmbH'
+    assert linkedin.find_profiles_lead(None, lead, cs, classify=True)['Anna Beispiel'] == 'https://de.linkedin.com/in/anna-beispiel-1'
+
+
+def test_match_public_classifier_flag(tmp_path):
+    db = _db(tmp_path)
+    lead = {'id': 'L1', 'name': 'Muster Hausverwaltung GmbH', 'city': 'Hamburg'}
+    db.execute("UPDATE contacts SET person='Jürgen Klein' WHERE person='Ben Klein'")
+    links = {'https://www.linkedin.com/in/jurgen-klein-9'}
+    assert linkedin.match_public(db, lead, links, classify=False) == 0           # old name_ok: 'juergen' is not in 'jurgen'
+    assert linkedin.match_public(db, lead, links, classify=True) == 1
+
+
+def test_profile_url_language_suffix_and_compact_company():
+    assert linkedin.canon_profile('https://de.linkedin.com/in/anna-beispiel-1/de') == 'https://de.linkedin.com/in/anna-beispiel-1'
+    assert linkedin.canon_profile('https://www.linkedin.com/in/anna-beispiel-1') == 'https://www.linkedin.com/in/anna-beispiel-1'
+    assert linkedin.canon_profile('https://www.linkedin.com/company/muster') is None
+    lead = {'id': 'L3', 'name': 'Beamten-Wohnungs-Verein zu Beispielstadt', 'city': 'Beispielstadt', 'website': None}
+    st, cc = linkedin.company_evidence(lead, 'Anna Beispiel', 'BWV Beamtenwohnungsverein zu Beispielstadt eG')
+    assert st == 'match' and cc == ['CO']
+    st, cc = linkedin.company_evidence(lead, 'Anna Beispiel', 'Hausverwaltungsmanagement GmbH')
+    assert st == 'weak'
+    rec = {'items': [{'person': 'Anna Beispiel', 'url': 'https://de.linkedin.com/in/anna-beispiel-1/de', 'name_on_profile': 'Anna Beispiel',
+                      'company_on_profile': 'Muster Hausverwaltung GmbH', 'location_on_profile': 'Hamburg'}],
+           'sources': ['https://de.linkedin.com/in/anna-beispiel-1/de'], 'opened': [], 'citations': []}
+    url, cls, ev = linkedin.classify_lead_person(None, _cl(), 'Anna Beispiel', rec)
+    assert cls == 'verified' and url == 'https://de.linkedin.com/in/anna-beispiel-1'

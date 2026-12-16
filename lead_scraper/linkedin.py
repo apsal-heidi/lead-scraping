@@ -68,6 +68,39 @@ def lead_prompt(people: list[tuple[str, str | None]], company: str, city: str | 
             'shown. Leave out people you cannot find.')
 
 
+PILOT_FMT = search._schema('linkedin_pilot_search', {
+    'person': {'type': 'string'},
+    'url': {'type': 'string'},
+    'name_on_profile': {'type': 'string'},
+    'company_on_profile': {'type': 'string'},
+    'location_on_profile': {'type': 'string'},
+})
+_PILOT_OUT = ('Return every LinkedIn profile whose name matches this person: person (as written above), url (the full '
+              'linkedin.com/in/<slug> address exactly as it appeared in the search results), name_on_profile, '
+              'company_on_profile (current employer or headline company as shown) and location_on_profile (city or region as '
+              'shown, empty if not shown). Never guess or construct a url. If nothing is found return an empty list.')
+
+
+def prompt_exact(lead: dict, people: list[tuple[str, str | None]]) -> str:
+    """Pilot variant 1 (16 Dec 2026): exact-name queries, no city; the firm name only as a second query term; related or
+    parent firms allowed on the profile; umlaut spelling variants."""
+    who = '; '.join(f'{p}{" (" + r + ")" if r else ""}' for p, r in people)
+    return (f'Find the LinkedIn profile (linkedin.com/in/...) of {who}, who runs or works for {lead["name"]}. '
+            'Run exact-name searches such as "<full name>" LinkedIn, "<full name>" "<company>" and "<full name>" '
+            'site:linkedin.com/in, also with ue/oe/ae for umlauts and without titles or middle names. Do not add the city. '
+            'The profile may show a related, parent, group or former name of the company: that is fine. ' + _PILOT_OUT)
+
+
+def prompt_domain(lead: dict, people: list[tuple[str, str | None]]) -> str:
+    """Pilot variant 2 (16 Dec 2026): firm website domain and city as context, explicit request for the profile slug."""
+    who = '; '.join(f'{p}{" (" + r + ")" if r else ""}' for p, r in people)
+    dom = core.domain(lead.get('website'))
+    return (f'Find the LinkedIn profile URL (the exact linkedin.com/in/<slug> address) of {who}, a manager or owner of '
+            f'{lead["name"]}{" in " + lead["city"] if lead.get("city") else ""}{", website " + dom if dom else ""}. '
+            'Search the person\'s name together with the company name' + (f' and with the domain {dom}' if dom else '')
+            + ', and look for the profile slug (e.g. linkedin.com/in/first-last-1a2b3c). ' + _PILOT_OUT)
+
+
 def _tokens(s: str | None) -> list[str]:
     s = unicodedata.normalize('NFKD', fold(s))
     return [t for t in re.split(r'[^a-z]+', s) if len(t) >= 3 and t not in {'dr', 'herr', 'frau', 'prof', 'dipl'}]
@@ -353,13 +386,24 @@ def _accept(contact: dict, lead: dict, it: dict, seen: set, db=None) -> str | No
     return None
 
 
-def find_profiles_lead(db, lead: dict, contacts: list[dict], *, client=None) -> dict[str, str | None]:
-    """One search call for all given (senior) contacts of a lead. Returns {person: url or None}."""
+def find_profiles_lead(db, lead: dict, contacts: list[dict], *, client=None, classify: bool | None = None,
+                       unsure_out: dict | None = None, prompt_fn=None, fmt=None, step: str = 'search.linkedin') -> dict[str, str | None]:
+    """One search call for all given (senior) contacts of a lead. Returns {person: url or None}.
+    classify (default LS_LINKEDIN_CLASSIFY=1): verify-not-reject: only 'verified' candidates are returned; 'plausible'
+    ones with an independent evidence line are put into `unsure_out` {person: (url, evidence)}."""
     people = [(c['person'], c.get('role_text')) for c in contacts]
-    rec = search.run_search(db, 'search.linkedin', lead['id'], lead_prompt(people, lead['name'], lead.get('city')),
-                            LINKEDIN_LEAD_FMT, city=lead.get('city'), client=client, model=MODEL)
+    rec = search.run_search(db, step, lead['id'], (prompt_fn(lead, people) if prompt_fn else lead_prompt(people, lead['name'], lead.get('city'))),
+                            fmt or LINKEDIN_LEAD_FMT, city=lead.get('city'), client=client, model=MODEL)
     seen = search._seen(rec)
     out = {}
+    if CLASSIFY if classify is None else classify:
+        for c in contacts:
+            best = classify_lead_person(db, lead, c['person'], rec)
+            dec = write_decision(best[1], best[2]) if best else None
+            out[c['person']] = best[0] if dec == 'sure' else None
+            if dec == 'unsure' and unsure_out is not None:
+                unsure_out[c['person']] = (best[0], best[2])
+        return out
     for c in contacts:
         out[c['person']] = next((u for it in rec.get('items') or [] if (u := _accept(c, lead, it, seen, db))), None)
     return out
@@ -432,6 +476,276 @@ def verify_candidates_lead(db, lead: dict, cands: list[tuple[str, str]], client=
                     res = 'contradicted'
         out[url] = res
     return out
+
+
+# ---------------------------------------------------------------- verify, do not reject (16 Dec 2026)
+# Principle: no hard reject on company text. A candidate is a profile url seen in the search trace whose name plausibly is
+# the person (tolerant: umlaut/oe/ue, ss/ss, hyphens, middle names and initials, titles). It is then VERIFIED with evidence:
+#   verified      strong evidence that the profile is this person at this firm  -> written as sure
+#   plausible     name matches, company absent / related / ambiguous            -> written as unsure only with an independent line
+#   contradicted  profile of another person, or company clearly another firm AND another city
+# Evidence codes: NP/NS = full name on the profile / in the slug, NI = surname + first initial only, NX = profile name is
+# another person; CO/CA/CI/CL = profile company matches the lead name+website / alnum brand / Impressum company / a related
+# lead of the same person; CW = weak company overlap, CG = only generic words, C0 = no company shown, CD = a different firm;
+# PL = the firm's own pages link the profile, CT = citation title names the firm, SF = slug carries a firm token,
+# GS = profile seen in another (firm-focused) search trace of the lead, CQ = the firm's LinkedIn company page is in the
+# same traces, PT/PC = slug recovered from a post url tied to the firm by title/own link or by company page, XL = same
+# profile already on the same person at another lead, AMB = several different verified profiles (never written).
+CLASSIFY = os.environ.get('LS_LINKEDIN_CLASSIFY') == '1'
+_TITLE_TOK = {'dr', 'prof', 'herr', 'frau', 'dipl', 'ing', 'mag', 'mba', 'rer', 'nat', 'jur', 'med', 'phd', 'ra', 'rae',
+              'bsc', 'msc', 'bwl', 'ba', 'ma', 'jun', 'sen', 'kfm', 'oec', 'betriebsw', 'volksw', 'wirt', 'pol', 'soz',
+              'arch', 'techn', 'phil', 'habil', 'fh', 'univ', 'cpa', 'mrics', 'rics', 'cfa', 'cmc', 'ius', 'iur', 'hons',
+              'pastor', 'pfarrer', 'assessor', 'assessorin', 'rechtsanwaeltin', 'architektin', 'doktor', 'notar', 'rechtsanwalt', 'steuerberater', 'architekt', 'dekan', 'junior', 'senior', 'sr'}
+_XLIT = str.maketrans({'\u0131': 'i', '\u0142': 'l', '\u00f8': 'o', '\u0111': 'd', '\u00e6': 'ae', '\u00f0': 'd', '\u0153': 'oe'})
+
+
+def _fx(s: str | None) -> str:
+    return fold((s or '').translate(_XLIT))
+_GENERIC_STEMS = ('verwalt', 'immobil', 'haus', 'wohn', 'manage', 'bau', 'invest', 'gruppe', 'group', 'real', 'estate',
+                  'propert', 'makler', 'service', 'consult', 'gmbh', 'holding', 'partner')
+_PARTICLE = {'von', 'van', 'de', 'der', 'den', 'zu', 'zur', 'vom', 'la', 'le', 'di', 'da', 'ten', 'ter'}
+STRONG_EV = {'CO', 'CA', 'CI', 'CL', 'PL', 'CT'}
+INDEP_EV = {'GS', 'CQ', 'PC', 'PT', 'SF', 'XL', 'CW', 'CJ'}
+
+
+def _variants(tok: str) -> set[str]:
+    """Spelling variants of a folded name token: umlaut written ue/oe/ae or dropped, ss/s."""
+    v = {tok, re.sub(r'ae|oe|ue', lambda m: m.group(0)[0], tok), re.sub(r'ae|oe|ue', '', tok)}
+    v |= {x.replace('ss', 's') for x in list(v)}
+    return {x for x in v if len(x) >= 2}
+
+
+def _edit1(a: str, b: str) -> bool:
+    """True when a and b differ by exactly one substitution, insertion or deletion."""
+    if a == b or abs(len(a) - len(b)) > 1:
+        return False
+    if len(a) == len(b):
+        return sum(x != y for x, y in zip(a, b)) == 1
+    a, b = (a, b) if len(a) < len(b) else (b, a)
+    return any(a == b[:i] + b[i + 1:] for i in range(len(b)))
+
+
+def _name_parts(person: str | None) -> tuple[list[str], list[str]]:
+    """(first-name parts, last-name parts) of a person: titles dropped, hyphen parts split, middle names ignored."""
+    txt = re.split(r'\b(?:geb|geborene|nee)\b', _fx(person))[0].strip(' ,')      # 'Tanja Amm, geb. Hertel'
+    if txt.count(',') == 1:                                  # 'Last, First' register order
+        left, right = txt.split(',')
+        rt = [t for t in re.split(r'[^a-z\-]+', right) if t.strip('-') and t not in _TITLE_TOK]
+        if rt and 1 <= len(left.split()) <= 3 and not set(rt) <= {'jr', 'sen', 'jun', 'mba', 'msc', 'bsc'}:
+            txt = right + ' ' + left
+    toks = [t.strip('-') for t in re.split(r'[^a-z\-]+', txt) if t.strip('-')]
+    toks = [t for t in toks if t not in _TITLE_TOK]
+    while len(toks) > 1 and (toks[-1] in _PARTICLE or len(toks[-1]) <= 2):      # 'von', 'M.Sc.' at the end
+        toks.pop()
+    if len(toks) < 2:
+        return [], []
+    return [p for p in toks[0].split('-') if p], [p for p in toks[-1].split('-') if p]
+
+
+def _name_tokens(person: str | None) -> list[str]:
+    txt = _fx(person)
+    return [t.strip('-') for t in re.split(r'[^a-z\-]+', txt) if t.strip('-') and t.strip('-') not in _TITLE_TOK]
+
+
+def _slug_hay(url: str) -> tuple[set[str], str]:
+    slug = _fx(unquote(re.sub(r'[?#].*$', '', url.rsplit('/in/', 1)[-1])).strip('/'))
+    slug = re.sub(r'-?(?=[0-9a-f]*\d)[0-9a-f]{6,}$', '', slug)
+    return {t for t in re.split(r'[^a-z]+', slug) if t}, re.sub(r'[^a-z]', '', slug)
+
+
+def name_class(person: str, profile_name: str = '', url: str = '') -> str:
+    """'full' (first and last name found in the profile name and/or the url slug), 'partial' (surname plus the first
+    name's initial only), 'lastinit' (first name plus the surname's initial only), 'first' (first name only: another
+    surname) or 'none'. Tolerant to umlaut spelling, ss, hyphenated names, middle names, titles."""
+    first, last = _name_parts(person)
+    if not last:
+        return 'none'
+    ntoks = {t for t in re.split(r'[^a-z0-9]+', _fx(profile_name)) if t}
+    stoks, compact = _slug_hay(url) if url else (set(), '')
+
+    def hit(part: str) -> bool:
+        return any(v in ntoks or v in stoks or (len(v) >= 4 and v in compact) for v in _variants(part))
+
+    last_hit = all(hit(p) for p in last) or any(len(p) >= 3 and hit(p) for p in last)
+
+    def first_hit() -> bool:
+        if not first or len(first[0]) < 2:
+            return False
+        if hit(first[0]) or all(hit(p) for p in first) or hit(''.join(first)):
+            return True
+        f0 = first[0]                                          # Chris / Christian, Alex / Alexander
+        return len(f0) >= 5 and any(len(t) >= 4 and (f0.startswith(t) or t.startswith(f0)) for t in ntoks | stoks)
+
+    if not last_hit:
+        if len(toks_all := _name_tokens(person)) >= 3 and first_hit() and any(len(p) >= 3 and hit(p) for p in toks_all[-2].split('-')):
+            return 'full'                                      # double surname / middle name used as surname
+        if first and len(ntoks) >= 2 and ntoks <= {first[0][:1], last[-1][:1]} and len(ntoks) == 2:
+            return 'partial'                                   # initials only ('J. Z.')
+        if first_hit() and any(len(v) >= 7 and any(len(t) >= 7 and _edit1(v, t) for t in ntoks | stoks) for p in last for v in _variants(p)):
+            return 'partial'                                   # one-letter typo in a long surname (register or profile)
+        li = last[-1][:1]
+        one = {t for t in ntoks | stoks if len(t) == 1}        # surname abbreviated on the profile: 'Emanuel L.'
+        return 'lastinit' if first_hit() and li in one else 'first' if first_hit() else 'none'
+    if first_hit():
+        return 'full'
+    ini = fold(first[0])[:1] if first else ''
+    lastv = {v for p in last for v in _variants(p)}
+    pref = lambda t: (len(first[0]) == 1 or len(t) >= 3 and len(os.path.commonprefix([first[0], t])) >= 3) and t.startswith(ini)  # noqa: E731
+    if ini and (ini in {t for t in ntoks | stoks if len(t) == 1} or any(pref(t) for t in ntoks | stoks if t not in lastv)
+                or any(compact.startswith(ini + v) or compact.endswith(v + ini) for p in last for v in _variants(p) if len(v) >= 4)):
+        return 'partial'                                       # initial, or a short form / nickname with the same first letter
+    return 'none'
+
+
+_GENERIC_CO = GENERIC_TOKENS | SECTOR_WORDS | set(_LEGAL_DROP) | NO_COMPANY | {'gmbh', 'mbh'}
+
+
+def company_evidence(lead: dict, person: str, profile_company: str | None, db=None, imprint: list[str] | None = None,
+                     related: list[str] | tuple = ()) -> tuple[str, list[str]]:
+    """-> (state, codes). state: 'match' | 'weak' | 'none' (no company shown) | 'diff' (clearly another firm)."""
+    pc = (profile_company or '').strip()
+    if not pc or fold(pc).strip(' .') in NO_COMPANY:
+        return 'none', ['C0']
+    codes = []
+    strict = company_match_strict(lead, person, pc, db)
+    if strict == 'ok':
+        codes.append('CO')
+    if alnum_or_contain_path(lead, pc, person):
+        codes.append('CA')
+    name_w = {w for w in re.sub(r'[^a-z0-9]+', ' ', fold(lead.get('name'))).split() if len(w) >= 4 and w not in GENERIC_TOKENS}
+    dom = core.domain(lead.get('website'))
+    label = set(re.sub(r'[^a-z0-9]+', ' ', fold(dom.rsplit('.', 1)[0])).split()) if dom else set()
+    for tag, names in (('CI', imprint or []), ('CL', related)):
+        for n in names:
+            if n and company_match_strict({'name': n, 'city': lead.get('city'), 'website': None}, person, pc, None, set()) == 'ok':
+                if tag == 'CI':      # Impressum text only counts when the lead's website is plausibly its own (label or Impressum name shares a name token)
+                    itok = {w for w in re.sub(r'[^a-z0-9]+', ' ', fold(n)).split() if len(w) >= 4 and w not in GENERIC_TOKENS}
+                    tag = 'CI' if (itok | label) & name_w else 'CJ'
+                codes.append(tag)
+                break
+    if set(codes) - {'CJ'}:
+        return 'match', codes
+    if codes:
+        return 'weak', codes
+    cl = ''.join(w for w in _alnum_words(lead.get('name')) if w not in _LEGAL_DROP)
+    cp = ''.join(w for w in _alnum_words(pc) if w not in _LEGAL_DROP)
+    if len(cp) >= 8 and len(cl) >= 8 and (cp in cl or cl in cp) and min(len(cp), len(cl)) / max(len(cp), len(cl)) >= 0.6 and cp not in _GENERIC_CO:
+        return 'match', ['CO']                                  # same name, other word breaks: 'Beamten-Wohnungs-Verein' / 'Beamtenwohnungsverein'
+    words = [w for w in re.split(r'[^a-z0-9]+', fold(pc)) if w]
+    if all(w in _GENERIC_CO or len(w) < 3 or any(g in w for g in _GENERIC_STEMS) for w in words):
+        return 'weak', ['CG']
+    cw = [w for w in re.split(r'[^a-z0-9]+', fold(lead.get('city'))) if len(w) >= 4]
+    if any(w.startswith(c) or c.startswith(w) for w in words for c in cw):
+        return 'weak', ['CW']                                   # firm named after its city / region: only that overlaps
+    return ('weak', ['CW']) if strict == 'weak' else ('diff', ['CD'])
+
+
+def classify_candidate(lead: dict, person: str, url: str, *, profile_name: str = '', profile_company: str = '',
+                       title: str = '', location: str = '', db=None, imprint: list[str] | None = None,
+                       related: list[str] | tuple = (), own_links: set[str] | frozenset = frozenset(),
+                       ties: set[str] | frozenset = frozenset()) -> tuple[str, list[str]]:
+    """Classify one candidate profile of `person` at `lead` -> (class, evidence codes); class is 'verified' | 'plausible' |
+    'contradicted' | 'none' (name does not fit: not a candidate). Never rejects on company text alone: a company that is
+    clearly another firm only contradicts when the profile location is known and differs from the lead's city."""
+    pn = name_class(person, profile_name, '') if profile_name.strip() else None
+    sn = name_class(person, '', url)
+    state, cc = company_evidence(lead, person, profile_company, db, imprint, related)
+    if pn in ('none', 'first'):                         # the name shown on the profile is another person
+        return 'contradicted', ['NX']
+    nc = ('full' if 'full' in (pn, sn) else 'partial' if 'partial' in (pn, sn)
+          else 'lastinit' if 'lastinit' in (pn, sn) else 'none')
+    if nc == 'none':
+        return 'none', []
+    ev = ['NP'] if pn == 'full' else []
+    ev += ['NS'] if sn == 'full' else []
+    ev += ['NI'] if nc == 'partial' else ['NL'] if nc == 'lastinit' else []
+    ev += cc
+    slug = _slug(url)
+    if any(_slug(u) == slug for u in own_links):
+        ev.append('PL')
+    if title and company_match_strict(lead, person, title, db) == 'ok':
+        ev.append('CT')
+    own = set(_tokens(person))
+    _, compact = _slug_hay(url)
+    if any(len(t) >= 5 and t in compact for t in match_tokens(lead) - own):
+        ev.append('SF')
+    ev += sorted(ties)
+    ev = list(dict.fromkeys(ev))
+    city = fold(lead.get('city'))
+    loc = re.sub(r'\b(?:deutschland|germany|austria|oesterreich|schweiz|switzerland)\b', '', fold(location)).strip(' ,')
+    if state == 'diff' and loc and city and city not in loc:        # a country-only location contradicts nothing
+        return 'contradicted', ev
+    strong = bool(STRONG_EV & set(ev)) or ('SF' in ev and bool({'GS', 'CQ', 'PC'} & set(ev)))
+    if (nc == 'full' and strong) or (nc in ('lastinit', 'partial') and {'CO', 'CA'} & set(ev)) or (nc == 'lastinit' and 'CI' in ev):
+        return 'verified', ev
+    return 'plausible', ev
+
+
+def write_decision(cls: str, ev: list[str]) -> str | None:
+    """'sure' (verified), 'unsure' (plausible with an independent evidence line, full name, company not another firm), else None."""
+    if cls == 'verified':
+        return 'sure'
+    if cls == 'plausible' and not ({'NI', 'NL', 'NX', 'CD', 'AMB'} & set(ev)) and INDEP_EV & set(ev):
+        return 'unsure'
+    return None
+
+
+_PROFILE_LOC_RX = re.compile(r'^(https?://(?:[a-z]{2,3}\.)?(?:www\.)?linkedin\.com/in/[^/?#]+?)(?:/[a-z]{2}(?:[-_][A-Za-z]{2})?)?/?$', re.I)
+
+
+def canon_profile(url: str | None) -> str | None:
+    """Profile url without the language suffix LinkedIn appends (.../in/<slug>/de), None when it is not a personal profile."""
+    m = _PROFILE_LOC_RX.match(search.clean_url(url or '').rstrip('/') + '/')
+    return m.group(1) if m else None
+
+
+def _trace_candidate_urls(rec: dict, person: str) -> dict[str, str]:
+    """{profile url: citation title} of /in/ urls in the record's trace whose slug carries the person's full name."""
+    titles = {c.get('url'): c.get('title') or '' for c in rec.get('citations') or [] if isinstance(c, dict)}
+    out = {}
+    for u in list(rec.get('sources') or []) + list(rec.get('opened') or []) + list(titles):
+        cu = canon_profile(u) if isinstance(u, str) else None
+        if cu and name_class(person, '', cu) == 'full':
+            out.setdefault(cu, titles.get(u, ''))
+    return out
+
+
+def classify_lead_person(db, lead: dict, person: str, rec: dict, *, related=(), ties=frozenset()):
+    """Best candidate of one search record for a person: -> (url, class, evidence) or None. Candidates are the model's
+    returned items (seen in the trace) and any /in/ url of the trace with the person's full name in the slug."""
+    seen = search._seen(rec)
+    cands: dict[str, dict] = {}
+    for it in rec.get('items') or []:
+        raw = search.clean_url(it.get('url') or '').rstrip('/')
+        url = canon_profile(raw)
+        if url and (search._seen_match(raw, seen) or search._seen_match(url, seen)):
+            if name_class(person, it.get('name_on_profile') or '', url) != 'none':
+                cands[url] = it
+            elif it.get('person') and name_class(person, it['person'], '') != 'none':
+                cands[url] = it                                   # attributed to this person but the profile is another name
+    for url, title in _trace_candidate_urls(rec, person).items():
+        cands.setdefault(url, {'title': title})
+    if not cands:
+        return None
+    imprint = imprint_names(db, lead['id']) if db is not None and lead.get('id') else []
+    own = None
+    found = []
+    rank = {'verified': 3, 'plausible': 2, 'contradicted': 1, 'none': 0}
+    for url, it in cands.items():
+        if own is None:
+            own = {search.clean_url(u).rstrip('/') for u in page_links(db, lead['id'])} if db is not None else set()
+        cls, ev = classify_candidate(lead, person, url, profile_name=it.get('name_on_profile') or '',
+                                     profile_company=it.get('company_on_profile') or '', title=it.get('title') or '',
+                                     location=it.get('location_on_profile') or '', db=db, imprint=imprint, related=related,
+                                     own_links=own, ties=ties)
+        if cls != 'none':
+            found.append((url, cls, ev))
+    if not found:
+        return None
+    best = max(found, key=lambda x: (rank[x[1]], len(x[2])))
+    if best[1] in ('verified', 'plausible') and sum(x[1] == best[1] for x in found) > 1:
+        return best[0], 'plausible', best[2] + ['AMB']             # several different profiles fit: never written
+    return best
 
 
 def page_links(db, lead_id: str) -> set[str]:
@@ -582,17 +896,18 @@ def post_candidates(db, lead: dict, people: list[str], posts: dict[str, str] | N
 AUTO_TIES = ('own', 'title')
 
 
-def match_public(db, lead: dict, links: set[str] | None = None) -> int:
+def match_public(db, lead: dict, links: set[str] | None = None, classify: bool | None = None) -> int:
     """Set LinkedIn URLs from public links for every named contact (all roles) still without one.
     A link is used only when exactly one link carries the contact's first and last name."""
     if links is None:
         links = page_links(db, lead['id']) | trace_links(lead['id'])
-    links = {search.clean_url(u).rstrip('/') for u in links if PROFILE_RX.match(search.clean_url(u).rstrip('/') + '/')}
+    links = {u for u in (canon_profile(x) for x in links) if u}
     n = 0
     cs = core.rows(db, "SELECT DISTINCT person FROM contacts WHERE lead_id=? AND COALESCE(status,'found')='found' "
                        "AND person IS NOT NULL AND person<>'' AND COALESCE(linkedin,'')=''", (lead['id'],))
     for c in cs:
-        hits = [u for u in links if name_ok(c['person'], '', u)]
+        hits = [u for u in links if (name_class(c['person'], '', u) == 'full' if (CLASSIFY if classify is None else classify)
+                                     else name_ok(c['person'], '', u))]
         if not hits:                                        # profile slug from a post/pulse url, tied to the firm
             hits = [u for _, u, tied in post_candidates(db, lead, [c['person']]) if tied in AUTO_TIES]
         if len(hits) == 1:
