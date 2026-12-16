@@ -37,7 +37,8 @@ CONTEXT_SIZE = 'low'
 MAX_TOOL_CALLS = 3
 STEP_CAPS = {step: int(os.environ.get(f'LS_CAP_{step.split(".")[-1].upper()}', cap))
              for step, cap in {'search.gap': 1, 'search.gap2': 1, 'search.gap3': 1,
-                                'search.find_website': 3, 'search.linkedin': 2}.items()}
+                                'search.find_website': 3, 'search.linkedin': 2,
+                                'search.linkedin_verify': 3}.items()}
 
 # Directory hosts that list a company but are not its own site (single-company lookups only, 4.2).
 DIRECTORY_HOSTS = ('gelbeseiten.de', '11880.com', 'dasoertliche.de', 'dastelefonbuch.de',

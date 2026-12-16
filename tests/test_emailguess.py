@@ -123,11 +123,12 @@ def test_plan_skip_reasons():
     base = [{'id': 'x', 'person': 'Max Chef', 'role': 'CEO_owner', 'role_text': None, 'email': None}]
     plan = lambda extra, mx=lambda d: True: eg.plan_lead(base + extra, None, mx)[1]
     assert plan([]) == [{'contact_id': 'x', 'reason': 'no_domain'}]
-    assert plan([{'id': 'g', 'person': None, 'email': 'info@hv.de'}])[0]['reason'] == 'generic_only'
+    assert plan([{'id': 'g', 'person': None, 'email': 'info@hv.de'}]) == []        # fallback guess instead of generic_only
+    assert plan([{'id': 'g', 'person': None, 'email': 'info@hv.de'}], mx=lambda d: False)[0]['reason'] == 'no_mx'
     ex = {'id': 'e', 'person': 'Eva Muster', 'email': 'eva.muster@hv.de'}
     assert plan([ex], mx=lambda d: False)[0]['reason'] == 'no_mx'
     assert plan([ex, {'id': 'f', 'person': 'Jan Ott', 'email': 'ott@hv.de'}])[0]['reason'] == 'contradicting'
-    assert plan([{'id': 'u', 'person': None, 'email': 'eva.muster@hv.de'}])[0]['reason'] == 'no_example'
+    assert plan([{'id': 'u', 'person': None, 'email': 'eva.muster@hv.de'}]) == []  # fallback guess instead of no_example
     assert plan([ex]) == []
 
 
@@ -237,3 +238,46 @@ def test_rule_umlaut_and_sz_without_example():
     ceo['person'] = 'Jürgen Müller-Weiß'
     out, _ = eg.plan_lead([{'id': 'a', 'person': 'Anna Alt', 'email': 'anna.alt@hv.de'}] + [ceo], None, lambda d: True)
     assert out[0]['address'] == 'juergen.mueller-weiss@hv.de' and out[0]['rule_classes'] == ['umlaut', 'sz', 'hyphen']
+
+
+def test_no_example_fallback_guess():
+    chef = {'id': 'x', 'person': 'Jörg Müller', 'role': 'CEO_owner', 'role_text': None, 'email': None}
+    for extra in ([{'id': 'g', 'person': None, 'email': 'info@hv.de'}],                 # generic_only
+                  [{'id': 'u', 'person': None, 'email': 'eva.muster@hv.de'}]):          # no_example
+        out, sk = eg.plan_lead([chef] + extra, None, lambda d: True)
+        assert sk == [] and len(out) == 1
+        g = out[0]
+        assert g['address'] == 'joerg.mueller@hv.de' and g['confidence'] == 'fallback' and g['pattern'] == 'first.last'
+        assert g['basis'] == 'rule' and g['no_example'] and g['unsure'] and g['share'] == eg.FALLBACK_SHARE
+    # no fallback: no domain / no MX / no full name / name published / examples contradict
+    assert eg.plan_lead([chef], None, lambda d: True)[0] == []
+    assert eg.plan_lead([chef, {'id': 'g', 'person': None, 'email': 'info@hv.de'}], None, lambda d: False)[0] == []
+    noname = dict(chef, person='Ohne')
+    assert eg.plan_lead([noname, {'id': 'g', 'person': None, 'email': 'info@hv.de'}], None, lambda d: True)[0] == []
+    pub = dict(chef, email='joerg.mueller@gmx.de')
+    assert eg.plan_lead([pub, {'id': 'g', 'person': None, 'email': 'info@hv.de'}], None, lambda d: True)[0] == []
+    bad = [{'id': 'e', 'person': 'Eva Muster', 'email': 'eva.muster@hv.de'}, {'id': 'f', 'person': 'Jan Ott', 'email': 'ott@hv.de'}]
+    assert eg.plan_lead([chef] + bad, None, lambda d: True)[0] == []
+    # a domain with an example never gets the fallback
+    ex = [{'id': 'e', 'person': 'Eva Muster', 'email': 'e.muster@hv.de'}]
+    g = eg.plan_lead([chef] + ex, None, lambda d: True)[0][0]
+    assert g['confidence'] == 'single' and g['address'] == 'j.mueller@hv.de' and not g.get('no_example')
+
+
+def test_no_example_fallback_cap_and_order(tmp_path):
+    rows_ = [('s0', None, 'staff', 'info@hv.de')]
+    rows_ += [(f'c{i}', f'Chef{"abcdefg"[i]} Mustermann', 'CEO_owner', None) for i in range(7)]
+    db = _senior_db(tmp_path, rows_)
+    out = eg.run_lead(db, 'L1', {}, mx=lambda d: True)
+    assert len(out) == 5 and all(o['confidence'] == 'fallback' for o in out)
+    assert core.rows(db, "SELECT count(*) n FROM channels")[0]['n'] == 0
+    assert core.rows(db, "SELECT count(*) n FROM contacts WHERE email IS NULL")[0]['n'] == 7
+    plan, sk = eg.plan_lead([{'id': 'a', 'person': 'Max Chef', 'role': 'CEO_owner', 'role_text': None, 'email': None},
+                             {'id': 'i', 'person': None, 'email': 'info@hv.de'}], None, lambda d: True)
+    assert len(plan) == 1
+
+
+def test_no_example_fallback_with_umlaut_rule():
+    chef = {'id': 'x', 'person': 'Jörg Müller-Lang', 'role': 'CEO_owner', 'role_text': None, 'email': None}
+    g = eg.plan_lead([chef, {'id': 'g', 'person': None, 'email': 'info@hv.de'}], None, lambda d: True)[0][0]
+    assert g['address'] == 'joerg.mueller-lang@hv.de' and g['rule_classes'] == ['umlaut', 'hyphen'] and g['unsure']

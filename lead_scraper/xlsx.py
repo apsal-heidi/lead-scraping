@@ -19,6 +19,16 @@ from openpyxl.worksheet.hyperlink import Hyperlink
 from lead_scraper.erklaerung import ROWS as ERKLAERUNG_ROWS
 
 URL = re.compile(r'https?://\S+')
+UNSURE_RX = re.compile(r'(https?://\S+) \(unsicher\)')       # LinkedIn line '<url> (unsicher)': only the URL is the link
+
+
+def link_runs(line: str) -> tuple[str | None, str]:
+    """(url, plain text) of one cell line: a line starting with 'http' links only its first token; a trailing
+    ' (unsicher)' is plain text. (None, line) for a line without a link."""
+    if not line.startswith('http'):
+        return None, line
+    url, _, rest = line.partition(' ')
+    return url, (' ' + rest if rest else '')
 BLUE = PatternFill('solid', fgColor='E8EDF7')
 YELLOW = PatternFill('solid', fgColor='FFF2CC')
 LINK = Font(color='1155CC', underline='single')
@@ -62,6 +72,9 @@ def _add_sheet(wb, name: str, data: list[list], row_links: dict | None = None, y
         for c, v in enumerate(r):
             if URL.fullmatch(v.strip()) and rows[0][c] in LINK_COLS:
                 links[(i, c)] = v.strip()
+                r[c] = v.strip()
+            elif rows[0][c] == 'LinkedIn' and (m := UNSURE_RX.fullmatch(v.strip())):
+                links[(i, c)] = m.group(1)                  # text stays '<url> (unsicher)', link = the URL only
                 r[c] = v.strip()
     px = []
     for c in range(ncol):

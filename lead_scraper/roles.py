@@ -506,6 +506,7 @@ def dedupe_contacts(db, lead_ids=None, commit: bool = True, snapshot: list | Non
                         v = next((o['linkedin'] for o in others if _http(o['linkedin'])), None)
                         if v:
                             upd['linkedin'] = v
+                            upd['linkedin_unsure'] = next((o.get('linkedin_unsure') for o in others if o['linkedin'] == v), None)
                         elif sv['linkedin'] is None and any(o['linkedin'] is not None for o in others):
                             upd['linkedin'] = ''
                     oids = [o['id'] for o in others]

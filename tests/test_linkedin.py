@@ -220,3 +220,46 @@ def test_short_acronym_rejections():
     # city initials never count (Hamburg Immobilien Hausverwaltung -> HIH is fine, but HH for Hamburg is not)
     city = {'id': 'L1', 'name': 'Hanse Haus Verwaltung', 'city': 'Hamburg Harburg', 'website': None}
     assert 'hh' not in linkedin.short_tokens(city)
+
+
+def test_verify_candidates_outcomes(tmp_path, monkeypatch):
+    db = _db(tmp_path)
+    lead = {'id': 'L1', 'name': 'Muster Hausverwaltung GmbH', 'city': 'Hamburg'}
+    cands = [('Anna Muster', 'https://de.linkedin.com/in/anna-muster-1'), ('Ben Klein', 'https://www.linkedin.com/in/ben-klein-2'),
+             ('Carla Weiss', 'https://www.linkedin.com/in/carla-weiss-3'), ('Dirk Nord', 'https://www.linkedin.com/in/dirk-nord-4')]
+    items = [{'person': 'Anna Muster', 'url': 'https://www.linkedin.com/in/anna-muster-1', 'name_on_profile': 'Anna Muster',
+              'company_on_profile': 'Geschäftsführerin, Muster Hausverwaltung'},
+             {'person': 'Ben Klein', 'url': 'https://www.linkedin.com/in/ben-klein-2', 'name_on_profile': 'Ben Klein',
+              'company_on_profile': 'Beispiel Podcast'},
+             {'person': 'Carla Weiss', 'url': 'https://www.linkedin.com/in/carla-weiss-3', 'name_on_profile': 'Carla Weiss',
+              'company_on_profile': 'Selbstständig'}]
+    rec = {'items': items, 'sources': [i['url'] for i in items], 'opened': [], 'citations': []}
+    monkeypatch.setattr(linkedin.search, 'run_search', lambda *a, **k: rec)
+    out = linkedin.verify_candidates_lead(db, lead, cands)
+    assert out == {cands[0][1]: 'verified', cands[1][1]: 'contradicted', cands[2][1]: 'inconclusive'}   # 4th candidate not asked
+    rec['sources'] = []                                       # profile not in the search trace: nothing is verified
+    assert set(linkedin.verify_candidates_lead(db, lead, cands[:2]).values()) == {'inconclusive'}
+
+
+def test_verify_budget_cap(tmp_path, monkeypatch):
+    import pytest
+    db = _db(tmp_path)
+    db.execute("INSERT INTO usage(at, step, lead_id, model, input_tokens, output_tokens, cost_usd) "
+               "VALUES('t', 'search.linkedin_verify', 'L1', 'm', 1, 1, 8.0)")
+    db.commit()
+    called = []
+    monkeypatch.setattr(linkedin.search, 'run_search', lambda *a, **k: called.append(1))
+    with pytest.raises(linkedin.VerifyBudgetExceeded):
+        linkedin.verify_candidates_lead(db, {'id': 'L1', 'name': 'Muster', 'city': None}, [('Anna Muster', 'https://www.linkedin.com/in/a-1')])
+    assert not called
+
+
+def test_unsure_column_migration_and_link_runs(tmp_path):
+    from lead_scraper import core, xlsx
+    db = core.connect(tmp_path / 'm.sqlite')
+    assert 'linkedin_unsure' in {r[1] for r in db.execute('PRAGMA table_info(contacts)')}
+    db.close()
+    assert 'linkedin_unsure' in {r[1] for r in core.connect(tmp_path / 'm.sqlite').execute('PRAGMA table_info(contacts)')}   # idempotent
+    assert xlsx.link_runs('https://www.linkedin.com/in/anna-1 (unsicher)') == ('https://www.linkedin.com/in/anna-1', ' (unsicher)')
+    assert xlsx.link_runs('https://www.linkedin.com/in/anna-1') == ('https://www.linkedin.com/in/anna-1', '')
+    assert xlsx.link_runs('–') == (None, '–')

@@ -203,9 +203,19 @@ def other_contacts(an: dict, k: int = MAX_OTHER_CONTACTS) -> str:
         elif phone_key(c.get('phone')) and phone_key(c.get('phone')) != phone_key(an['lead'].get('main_phone')):
             parts.append(f"{norm(c['phone'])} (bei Name angegeben)")     # not confirmed as personal line
         if c.get('linkedin'):
-            parts.append(c['linkedin'])                                   # senior contacts only (step 8b)
+            parts.append(linkedin_text(c))                                # senior contacts only (step 8b)
         lines.append(' – '.join(parts))
     return '\n'.join(lines)
+
+
+UNSURE_LABEL = ' (unsicher)'
+
+
+def linkedin_text(c: dict) -> str:
+    """LinkedIn cell text of a contact: '<url>' or '<url> (unsicher)' (link from indirect evidence, below 80% sure).
+    URL first, then the label, so a line is split into link and plain text at the first space."""
+    v = c.get('linkedin') or ''
+    return v + UNSURE_LABEL if v.startswith('http') and c.get('linkedin_unsure') else v
 
 
 def _zentrale_lines(lead: dict, c: dict | None, an: dict) -> list[str]:
@@ -317,7 +327,7 @@ def contact_cells(an: dict, ranked: list[dict]) -> list:
             [norm(c.get('phone')) if _personal_phone(c, an['lead']) else '' for c in ranked],
             [_direct_email(an, c) for c in ranked],                # published personal e-mail only, never a guess
             [email_guess_text(c.get('email_guess')) for c in ranked],   # always labelled as a guess
-            [c.get('linkedin') or '' for c in ranked]]
+            [linkedin_text(c) for c in ranked]]
     return ['\n'.join(v or NO_VALUE for v in col) if any(col) else '' for col in cols]
 
 
@@ -454,11 +464,11 @@ def email_guess_text(raw) -> str:
         g = None
     if not g:
         return ''
-    if g.get('confidence') in ('single', 'multi'):                # 15 Dec 2026: 1 example vs 2 or more
-        tags = (['1 Beispiel'] if g['confidence'] == 'single' else [])
+    if g.get('confidence') in ('single', 'multi', 'fallback'):    # 15 Dec 2026: 1 example vs 2 or more; fallback = no example
+        tags = (['1 Beispiel'] if g['confidence'] == 'single' else ['unsicher', 'kein Beispiel'] if g['confidence'] == 'fallback' else [])
         rules = [{'umlaut': 'Umlaut-Regel', 'sz': 'ß-Regel', 'hyphen': 'Bindestrich-Regel'}.get(x, x)
                  for x in g.get('rule_classes') or []]
-        if rules and g.get('unsure'):
+        if rules and g.get('unsure') and g['confidence'] != 'fallback':
             rules[-1 if 'Bindestrich-Regel' not in rules else rules.index('Bindestrich-Regel')] += ' unsicher'
         label = ', '.join(['geraten'] + tags + rules)
         alt = f"; Alternative: {g['alt_address']}" if g.get('alt_address') else ''
@@ -569,7 +579,7 @@ def full_from_views(views: list[dict]):
                              norm(c.get('phone')) if personal else '',
                              (c.get('phone_type') or '') if personal else '',
                              an['contact_access'].get(c['id'], ''), email_guess_text(c.get('email_guess')),
-                             c.get('linkedin') or '', c.get('url') or '',
+                             linkedin_text(c), c.get('url') or '',
                              _direct_email(an, c)])
         for f in an['facts']:
             if f['status'] == 'rejected':          # kept in the DB, removed from the sheet (PLAN 2.2)

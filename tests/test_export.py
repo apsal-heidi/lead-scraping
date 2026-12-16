@@ -518,3 +518,21 @@ def test_email_guess_text_labels():
         == 'a@b.de (geraten, Bindestrich-Regel unsicher; Alternative: a@c.de)'
     assert export.email_guess_text('{"address": "a@b.de", "confidence": "multi", "basis": "domain", "rule_classes": []}') == 'a@b.de (geraten)'
     assert export.email_guess_text(None) == ''
+
+
+def test_email_guess_text_no_example_fallback():
+    base = '{"address": "a@b.de", "confidence": "fallback", "basis": "rule", "no_example": true, "unsure": true, "rule_classes": %s}'
+    assert export.email_guess_text(base % '[]') == 'a@b.de (geraten, unsicher, kein Beispiel)'
+    assert export.email_guess_text(base % '["umlaut"]') == 'a@b.de (geraten, unsicher, kein Beispiel, Umlaut-Regel)'
+
+
+def test_linkedin_unsure_label(fx):
+    an = _an(fx)
+    c = an['best_contact']
+    c['linkedin'] = 'https://linkedin.com/in/anna'
+    assert export.linkedin_text(c) == 'https://linkedin.com/in/anna'
+    c['linkedin_unsure'] = 1
+    assert export.linkedin_text(c) == 'https://linkedin.com/in/anna (unsicher)'
+    assert _cell(an, 'LinkedIn') == 'https://linkedin.com/in/anna (unsicher)'
+    c['linkedin'] = ''
+    assert export.linkedin_text(c) == ''

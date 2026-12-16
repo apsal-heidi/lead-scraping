@@ -112,6 +112,7 @@ CREATE TABLE IF NOT EXISTS contacts (
   page_id TEXT, url TEXT, block_id TEXT, quote TEXT,
   status TEXT DEFAULT 'found',
   linkedin TEXT,                   -- senior contacts: profile URL from web search; '' = not found
+  linkedin_unsure INTEGER,         -- 1 = link from indirect evidence (<80% sure), shown as '(unsicher)'; NULL/0 = sure
   created_at TEXT
 );
 CREATE TABLE IF NOT EXISTS scores (
@@ -336,6 +337,8 @@ def connect(path: Path | str = DB_PATH, isolation_level: str | None = '') -> sql
     ccols = {r[1] for r in db.execute('PRAGMA table_info(contacts)')}
     if 'linkedin' not in ccols:                    # profile URL, '' = searched, not found (PLAN 5.1 step 8b)
         db.execute('ALTER TABLE contacts ADD COLUMN linkedin TEXT')
+    if 'linkedin_unsure' not in ccols:             # 1 = unsure link (indirect evidence), NULL/0 = sure (16 Dec 2026)
+        db.execute('ALTER TABLE contacts ADD COLUMN linkedin_unsure INTEGER')
     if 'email_guess' not in ccols:                 # guessed e-mail JSON, never evidence (PLAN 5.1 step 8b)
         db.execute('ALTER TABLE contacts ADD COLUMN email_guess TEXT')
     if 'seen' not in {r[1] for r in db.execute('PRAGMA table_info(channels)')}:

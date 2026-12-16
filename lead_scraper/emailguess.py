@@ -45,6 +45,11 @@ FREEMAIL = re.compile(r'^(?:gmx\.(?:de|net|at)|web\.de|t-online\.de|gmail\.com|g
                       r'mail\.de|online\.de|live\.\w+|email\.de|vodafone\.de|kabelmail\.de)$')
 MIN_EXAMPLES = 1      # personal addresses of other staff that must agree before any guess
 MAX_GUESSES = 5       # per lead
+# Global fallback for domains without any usable personal example (no_example / generic_only). first.last is the most common
+# pattern over 5,573 domains with a derived pattern (35%; last 28%, f.last 27%); senior persons alone: 36%, so no role-specific one.
+FALLBACK_PATTERN = 'first.last'
+FALLBACK_SHARE = 0.35
+NO_EXAMPLE_REASONS = ('no_example', 'generic_only')
 # Shared role addresses: a contact with only one of these still gets a guess (7 Dec 2026, M4b run).
 GENERIC_LOCAL = re.compile(r'^(?:info|kontakt|contact|office|mail|post|service|verwaltung|hausverwaltung|'
                            r'zentrale|empfang|team|hallo|hello|anfrage|immobilien|vermietung|buero|büro)\d*$')
@@ -327,13 +332,15 @@ def plan_lead(contacts: list[dict], access_by_type: dict | None = None, mx=has_m
     """(guesses, skipped) for one lead's contact rows (id, person, role, role_text, same_as_owner, email, mgmt_type).
     skipped: {'contact_id', 'reason'} for senior candidates without a guess; reason one of has_name_published,
     no_full_name, no_domain, generic_only, no_example, contradicting (also: the domain's examples of a umlaut / ss /
-    hyphen style the name needs disagree), ambiguous, no_mx, cap."""
+    hyphen style the name needs disagree), ambiguous, no_mx, cap. no_example / generic_only with MX: fallback guess
+    (confidence 'fallback', no_example, unsure; global pattern FALLBACK_PATTERN), listed after the domain-evidence guesses."""
     from .score import hierarchy_key
     by_id = {c['id']: c for c in contacts}
     domains = Counter(d for d in ((c['email'] or '').lower().split('@')[-1] for c in contacts if c.get('email'))
                       if d and not FREEMAIL.match(d))
     shared = shared_mailboxes(contacts)
     published = {name_parts(c['person']) for c in contacts if published_personal(c, shared)} - {None}
+    deferred = []                                                  # no-example fallback guesses, appended after the rest
     targets: dict = {}                                             # name parts -> (contact, access type)
     for c in sorted((c for c in contacts if senior(c)), key=hierarchy_key):
         targets.setdefault(name_parts(c['person']) or ('', c['id']), (c, None))
@@ -357,9 +364,13 @@ def plan_lead(contacts: list[dict], access_by_type: dict | None = None, mx=has_m
             skip('no_domain')
         else:
             reason = 'no_domain'
+            reasons, fb_domain = [], None
             for domain, _ in domains.most_common():
                 pat, reason = derive_pattern([x for x in contacts if x['id'] != c['id']], domain)
                 if not pat:
+                    reasons.append(reason)
+                    if reason in NO_EXAMPLE_REASONS and fb_domain is None:
+                        fb_domain = domain
                     continue
                 addr, info = plan_guess(c['person'], domain, pat)
                 if info.get('contradicting'):
@@ -373,8 +384,25 @@ def plan_lead(contacts: list[dict], access_by_type: dict | None = None, mx=has_m
                 else:
                     reason = 'no_mx'
                 break
+            if reason and fb_domain and all(r in NO_EXAMPLE_REASONS for r in reasons) and reason in NO_EXAMPLE_REASONS:
+                if sen and mx(fb_domain):
+                    deferred.append((c, t, fb_domain, key))
+                    continue
+                reason = 'no_mx' if sen else reason
             if reason:
                 skip(reason)
+    for c, t, domain, key in deferred:                             # domain-evidence guesses first, then the fallbacks
+        if len(out) >= MAX_GUESSES:
+            skipped.append({'contact_id': c['id'], 'reason': 'cap'})
+            continue
+        addr, info = plan_guess(c['person'], domain, {'pattern': FALLBACK_PATTERN, 'evidence': {}})
+        if not addr:
+            skipped.append({'contact_id': c['id'], 'reason': 'no_full_name'})
+            continue
+        out.append({'contact_id': c['id'], 'address': addr, 'confidence': 'fallback', 'pattern': FALLBACK_PATTERN,
+                    'examples': 0, 'example_addresses': [], 'type': t or c.get('mgmt_type') or 'all',
+                    **{**info, 'basis': 'rule', 'unsure': True}, 'no_example': True, 'share': FALLBACK_SHARE,
+                    'person_key': key})
     return out, skipped
 
 

@@ -268,6 +268,71 @@ def find_profiles_lead(db, lead: dict, contacts: list[dict], *, client=None) -> 
     return out
 
 
+VERIFY_STEP = 'search.linkedin_verify'
+VERIFY_CAP_USD = float(os.environ.get('LS_LINKEDIN_VERIFY_CAP', '8.00'))      # hard cap of the verification run (16 Dec 2026)
+VERIFY_MAX_CANDS = 3
+
+
+# 'company' values that name no employer: neither confirm nor contradict
+NO_COMPANY = {'selbststaendig', 'selbstaendig', 'self-employed', 'self employed', 'freelance', 'freiberuflich',
+              'freelancer', 'not shown in the search result', 'not shown', 'n/a', 'unknown', 'none'}
+
+
+class VerifyBudgetExceeded(RuntimeError):
+    pass
+
+
+def verify_spent(db) -> float:
+    """USD recorded in the usage table for the verification step (all runs, so a restart cannot reset the cap)."""
+    return float(db.execute('SELECT COALESCE(SUM(cost_usd),0) FROM usage WHERE step=?', (VERIFY_STEP,)).fetchone()[0] or 0)
+
+
+def verify_prompt(cands: list[tuple[str, str]], company: str, city: str | None) -> str:
+    who = '; '.join(f'{p}: {u}' for p, u in cands)
+    return (f'Look up these exact LinkedIn profile URLs (linkedin.com/in/<slug>), each claimed to belong to a person of '
+            f'{company}{" in " + city if city else ""}: {who}. For every URL return: person (as written above), url '
+            '(exactly as given), the name as shown on that profile, and the headline / current company as shown on '
+            'that profile. Return an entry only for profiles you actually found in the search results; leave out the others.')
+
+
+def _slug(url: str) -> str:
+    m = re.search(r'/in/([^/?#]+)', url or '')
+    return unquote(m.group(1)).lower() if m else ''
+
+
+def verify_candidates_lead(db, lead: dict, cands: list[tuple[str, str]], client=None) -> dict[str, str]:
+    """One search call for up to 3 (person, candidate profile url) pairs of a lead. -> {url: outcome}:
+    'verified' (url in the search trace, name and company as shown on the profile match the lead),
+    'contradicted' (the profile is shown with another company), 'inconclusive' (profile not found / no company shown).
+    LinkedIn itself is never fetched. Raises VerifyBudgetExceeded once the verification spend reached the cap."""
+    cands = cands[:VERIFY_MAX_CANDS]
+    if verify_spent(db) >= VERIFY_CAP_USD:
+        raise VerifyBudgetExceeded(f'verification spend >= ${VERIFY_CAP_USD:.2f}')
+    rec = search.run_search(db, VERIFY_STEP, lead['id'], verify_prompt(cands, lead['name'], lead.get('city')),
+                            LINKEDIN_LEAD_FMT, city=lead.get('city'), client=client, model=MODEL)
+    seen = search._seen(rec)
+    seen_slugs = {_slug(u) for u in seen if PROFILE_RX.match(search.clean_url(u).rstrip('/') + '/')}
+    out = {}
+    for person, url in cands:
+        res = 'inconclusive'
+        for it in rec.get('items') or []:
+            iu = search.clean_url(it.get('url') or '').rstrip('/')
+            if _slug(iu) != _slug(url) or not PROFILE_RX.match(iu + '/'):
+                continue
+            if not (search._seen_match(iu, seen) or _slug(iu) in seen_slugs):
+                continue
+            pcomp = it.get('company_on_profile') or ''
+            if not name_ok(person, it.get('name_on_profile') or '', iu):
+                res = 'contradicted'
+            elif company_ok(lead['name'], pcomp, lead, db):
+                res = 'verified'
+                break
+            elif pcomp.strip() and fold(pcomp).strip(' .') not in NO_COMPANY:
+                res = 'contradicted'
+        out[url] = res
+    return out
+
+
 def page_links(db, lead_id: str) -> set[str]:
     """linkedin.com/in/ links in the raw HTML of the lead's crawled pages (fetch cache, no network)."""
     from lead_scraper import crawl
@@ -303,7 +368,7 @@ def trace_links(lead_id: str) -> set[str]:
             except (OSError, ValueError):
                 continue                           # half-written: picked up on a later call
             _TRACE_FILES.add(path.name)
-            if not rec.get('lead_id') or rec.get('step') == 'search.linkedin' or 'sources' not in rec:
+            if not rec.get('lead_id') or str(rec.get('step')).startswith('search.linkedin') or 'sources' not in rec:
                 continue
             links = {u for u in search._seen(rec) if LINK_RX.match(u)}
             if links:
