@@ -129,3 +129,71 @@ def test_plan_skip_reasons():
     assert plan([ex, {'id': 'f', 'person': 'Jan Ott', 'email': 'ott@hv.de'}])[0]['reason'] == 'contradicting'
     assert plan([{'id': 'u', 'person': None, 'email': 'eva.muster@hv.de'}])[0]['reason'] == 'no_example'
     assert plan([ex]) == []
+
+
+def _staff(n, fmt='{f}.{l}'):
+    names = [('Anna', 'Alt'), ('Bernd', 'Bach'), ('Carla', 'Cord'), ('Dieter', 'Dorn'), ('Emma', 'Eck')][:n]
+    return [{'id': f's{i}', 'person': f'{a} {b}', 'email': fmt.format(f=a[0].lower(), l=b.lower()) + '@hv.de'}
+            for i, (a, b) in enumerate(names)]
+
+
+def test_role_mailbox_on_three_persons_does_not_veto():
+    c = _staff(2)
+    c += [{'id': f'r{i}', 'person': p, 'email': 'haustechnik@hv.de'} for i, p in enumerate(['Jan Ott', 'Eva Ruhe', 'Max Neu'])]
+    p, why = eg.derive_pattern(c, 'hv.de')
+    assert p and p['pattern'] == 'f.last' and p['examples'] == 2
+    # a role mailbox on ONE named person (no name token) is no veto either
+    assert eg.derive_pattern(_staff(2) + [{'id': 'q', 'person': 'Jan Ott', 'email': 'ausbildung@hv.de'}], 'hv.de')[0]
+
+
+def test_majority_tolerance_and_strict_with_few_votes():
+    outlier = {'id': 'o', 'person': 'Jan Ott', 'email': 'ott.jan.x@hv.de'}      # name-bearing, fits no pattern
+    p, _ = eg.derive_pattern(_staff(5) + [outlier], 'hv.de')                   # 5 votes, 1 outlier = 16.7%
+    assert p and p['pattern'] == 'f.last' and p['examples'] == 5
+    p, _ = eg.derive_pattern(_staff(3) + [outlier], 'hv.de')                   # 25% > 20%
+    assert p is None
+    assert eg.derive_pattern(_staff(2) + [outlier], 'hv.de') == (None, 'contradicting')
+    # outlier of a different pattern counts as outlier too
+    mixed = {'id': 'm', 'person': 'Jan Ott', 'email': 'ott@hv.de'}
+    assert eg.derive_pattern(_staff(5) + [mixed], 'hv.de')[0]['pattern'] == 'f.last'
+
+
+def test_shared_mailbox_ignored_even_if_it_fits():
+    c = _staff(1) + [{'id': 'a', 'person': 'Jan Ott', 'email': 'j.ott@hv.de'},
+                     {'id': 'b', 'person': 'Eva Ott', 'email': 'j.ott@hv.de'}]
+    p, _ = eg.derive_pattern(c, 'hv.de')
+    assert p and p['examples'] == 1
+
+
+def test_role_mailbox_on_ceo_is_not_published():
+    base = _staff(2) + [{'id': 'x', 'person': 'Max Chef', 'role': 'CEO_owner', 'email': 'haustechnik@hv.de'},
+                        {'id': 'y', 'person': 'Eva Chefin', 'role': 'CEO_owner', 'email': 'haustechnik@hv.de'}]
+    out, skipped = eg.plan_lead(base, None, lambda d: True)
+    assert {g['address'] for g in out} == {'m.chef@hv.de', 'e.chefin@hv.de'} and not skipped
+
+
+def test_hyphen_skip_and_mimic():
+    ceo = {'id': 'x', 'person': 'Eva Thiele-Lorenzen', 'role': 'CEO_owner', 'email': None}
+    fl = [{'id': 'p1', 'person': 'Anna Alt', 'email': 'anna.alt@hv.de'}, {'id': 'p2', 'person': 'Bernd Bach', 'email': 'bernd.bach@hv.de'}]
+    out, sk = eg.plan_lead(fl + [ceo], None, lambda d: True)    # first.last, no hyphen example
+    assert not out and sk == [{'contact_id': 'x', 'reason': 'ambiguous_hyphen'}]
+    keep = {'id': 'h', 'person': 'Uwe Meyer-Lang', 'email': 'uwe.meyer-lang@hv.de'}
+    out, _ = eg.plan_lead(fl[:1] + [keep, ceo], None, lambda d: True)
+    assert out[0]['address'] == 'eva.thiele-lorenzen@hv.de'
+    drop = {'id': 'h', 'person': 'Uwe Meyer-Lang', 'email': 'uwe.meyerlang@hv.de'}
+    out, _ = eg.plan_lead(fl[:1] + [drop, ceo], None, lambda d: True)
+    assert out[0]['address'] == 'eva.thielelorenzen@hv.de'
+    # first-initial pattern does not render the hyphen of the first name
+    ceo2 = {'id': 'z', 'person': 'Anne-Marie Chef', 'role': 'CEO_owner', 'email': None}
+    out, _ = eg.plan_lead(_staff(2) + [ceo2], None, lambda d: True)
+    assert out[0]['address'] == 'a.chef@hv.de'
+
+
+def test_transliteration_forms():
+    assert eg.guess('Jörg Müller-Weiß', 'hv.de', {'pattern': 'first.last', 'style': 'ae', 'hyphen': 'keep'}) == 'joerg.mueller-weiss@hv.de'
+    assert eg.guess('Jörg Müller', 'hv.de', {'pattern': 'first.last', 'style': 'a'}) == 'jorg.muller@hv.de'
+    assert eg.guess('José Álvarez', 'hv.de', {'pattern': 'first.last', 'style': 'ae'}) == 'jose.alvarez@hv.de'
+    assert eg.guess("Tom O'Brien", 'hv.de', {'pattern': 'f.last', 'style': 'ae'}) == 't.obrien@hv.de'
+    assert eg.match_pattern('Hans Groß', 'h.gross@hv.de') == ('f.last', 'ae')
+    assert eg.match_pattern('Eva Thiele-Lorenzen', 'e.thielelorenzen@hv.de') == ('f.last', 'ae')
+    assert eg.match_pattern('Eva Thiele-Lorenzen', 'e.thiele-lorenzen@hv.de') == ('f.last', 'ae')

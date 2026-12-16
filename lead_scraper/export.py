@@ -23,11 +23,9 @@ EXPORTS = DATA / 'exports'
 SALES_HEADER = [
     'Tier', 'Firma', 'Bezirk/PLZ', 'Weitere Städte', 'Website', 'Segment', 'Wohnungen', 'Ablesung', 'Abrechnung',
     'Messdienst', 'Vertragsende', 'Software',
-    # rank 1: the most senior contact (hierarchy_key), then ranks 2 and 3 (15 Dec 2026)
+    # up to SALES_RANKS senior people per lead (hierarchy_key), one per line; line i of each column is person i
     'Ansprechpartner', 'Rolle', 'Verwaltungsart', 'Zuständigkeit', 'Telefon direkt', 'E-Mail direkt',
     'E-Mail (geraten)', 'LinkedIn',
-    'Ansprechpartner 2', 'Rolle 2', 'Telefon direkt 2', 'E-Mail direkt 2', 'E-Mail (geraten) 2', 'LinkedIn 2',
-    'Ansprechpartner 3', 'Rolle 3', 'Telefon direkt 3', 'E-Mail direkt 3', 'E-Mail (geraten) 3', 'LinkedIn 3',
     'Telefon Zentrale', 'E-Mail Zentrale', 'Weitere Kontakte',
     'Gesprächsnotizen', 'Fragen', 'Muttergesellschaft / Gruppe', 'Ereignisse', 'Verband',
     'Fit', 'Access', 'Quellen',
@@ -36,7 +34,8 @@ SALES_HEADER = [
     'Demo gebucht? (ja/nein)', 'Notizen',
 ]
 FEEDBACK_COLS = 5
-SALES_RANKS = 3        # contacts with their own column block in the Sales tab; Weitere Kontakte = rank 4+
+SALES_RANKS = 5        # people listed (one per line) in the Sales contact columns; Weitere Kontakte = rank 6+
+NO_VALUE = '–'         # line of a person without a value in a column (keeps the lines aligned)
 OWNERSHIP_DE = {'independent': 'Unabhängig', 'group': 'Gruppe', 'vc_pe_owned': 'VC/PE-Eigentümer'}
 EVENT_DE = {'takeover': 'Übernahme', 'merger': 'Fusion', 'shareholder_change': 'Gesellschafterwechsel',
             'new_managing_director': 'Neuer GF', 'renaming': 'Umfirmierung', 'seat_change': 'Sitzverlegung',
@@ -185,7 +184,7 @@ def ranked_contacts(an: dict) -> list[dict]:
 
 
 def other_contacts_list(an: dict, k: int = MAX_OTHER_CONTACTS) -> list[dict]:
-    """The contacts shown in Weitere Kontakte: up to k named people after the first SALES_RANKS (rank 4+), by hierarchy."""
+    """The contacts shown in Weitere Kontakte: up to k named people after the first SALES_RANKS (rank 6+), by hierarchy."""
     return ranked_contacts(an)[SALES_RANKS:SALES_RANKS + k]
 
 
@@ -303,26 +302,29 @@ def kpi_cells(an: dict) -> list[str]:
     return [meter, billing, provider, end, norm(f['v']['erp']) if f else '']
 
 
-def contact_cells(an: dict, c: dict | None, extra=None) -> list:
-    """Sales cells of one ranked contact: Name, Rolle, [Verwaltungsart, Zuständigkeit (rank 1 only)], Telefon direkt,
-    E-Mail direkt (published personal address only), E-Mail (geraten) (the only place a guess appears), LinkedIn."""
-    n = 6 + (len(extra) if extra else 0)
-    if not c:
-        return [''] * n
-    return [norm(c.get('person')), _role_text(c), *(extra or []),
-            norm(c.get('phone')) if _personal_phone(c, an['lead']) else '',
-            _direct_email(an, c),                                  # published personal e-mail only, never a guess
-            email_guess_text(c.get('email_guess')),                # always labelled as a guess
-            c.get('linkedin') or '']
+def contact_cells(an: dict, ranked: list[dict]) -> list:
+    """The 8 Sales cells of the listed people (hierarchy order, one line per person, line i = person i in every column):
+    Ansprechpartner, Rolle, Verwaltungsart, Zuständigkeit, Telefon direkt, E-Mail direkt (published personal address
+    only), E-Mail (geraten) (the only place a guess appears), LinkedIn. A person without a value gets '–'; a column
+    where nobody has a value stays empty."""
+    def vart(c):
+        t = c.get('mgmt_type')
+        return TYPE_LABEL.get(t, t) if t else 'alle'
+    cols = [[norm(c.get('person')) for c in ranked],
+            [_role_text(c) for c in ranked],
+            [vart(c) for c in ranked],
+            [norm(c.get('responsibility')) for c in ranked],
+            [norm(c.get('phone')) if _personal_phone(c, an['lead']) else '' for c in ranked],
+            [_direct_email(an, c) for c in ranked],                # published personal e-mail only, never a guess
+            [email_guess_text(c.get('email_guess')) for c in ranked],   # always labelled as a guess
+            [c.get('linkedin') or '' for c in ranked]]
+    return ['\n'.join(v or NO_VALUE for v in col) if any(col) else '' for col in cols]
 
 
 def sales_row(an: dict) -> list:
     lead, s = an['lead'], an['score']
     ranked = ranked_contacts(an)[:SALES_RANKS]
     c = ranked[0] if ranked else None
-    t = c.get('mgmt_type') if c else None
-    vart = (TYPE_LABEL.get(t, t) if t else 'alle') if c else ''
-    zust = norm(c.get('responsibility')) if c else ''
     gaps = (s.get('research_gaps') or '').removeprefix('Fragen: ')
     return [
         s['tier'], lead['name'], _bezirk_text(an),
@@ -331,9 +333,7 @@ def sales_row(an: dict) -> list:
         ', '.join(SEGMENT_DE[x] for x in an['segments']),
         units_text(an['portfolio']['v']) if an['portfolio'] else '',
         *kpi_cells(an),
-        *contact_cells(an, c, extra=[vart, zust]),
-        *contact_cells(an, ranked[1] if len(ranked) > 1 else None),
-        *contact_cells(an, ranked[2] if len(ranked) > 2 else None),
+        *contact_cells(an, ranked),
         '\n'.join(_zentrale_lines(lead, c, an)),
         '\n'.join([x for x in [lead.get('general_email') or ''] if x]
                   + [x['value'] for x in office_values(an, 'email', lead.get('general_email') or '')]),
