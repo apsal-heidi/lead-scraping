@@ -963,3 +963,77 @@ def run(db, pairs: list[tuple[dict, dict]], *, client=None, mode: str | None = N
             found += bool(url)
         db.commit()
     return {'looked_up': looked, 'found': found}
+
+
+# --- route 3 (18 Dec 2026): second search by employer to turn 'unsicher' candidates into verified ---
+EMPLOYER_STEP = 'search.linkedin_employer'
+EMPLOYER_FMT = search._schema('linkedin_employer_search', {
+    'person': {'type': 'string'},
+    'url': {'type': 'string'},
+    'name_on_profile': {'type': 'string'},
+    'headline': {'type': 'string'},
+    'company_on_profile': {'type': 'string'},
+    'location_on_profile': {'type': 'string'},
+})
+
+
+def prompt_employer(lead: dict, people: list[tuple[str, str | None]]) -> str:
+    """Route 3: search each person together with the employer (firm name and city) and read employer, headline and location
+    from the search result."""
+    who = '; '.join(f'{p}{" (" + r + ")" if r else ""}' for p, r in people)
+    city = lead.get('city')
+    return (f'Find the LinkedIn profile (linkedin.com/in/...) of {who}, who works for {lead["name"]}'
+            f'{" in " + city if city else ""}. Search the person together with the employer, e.g. '
+            f'"<full name>" "{lead["name"]}" and site:linkedin.com/in <full name> {lead["name"]}{" " + city if city else ""}. '
+            'For each person return: person (as written above), url (the full linkedin.com/in/<slug> address exactly as it '
+            'appeared in the search results), name_on_profile, headline (position text as shown), company_on_profile (current '
+            'employer as shown) and location_on_profile (as shown, empty if not shown). Never guess or construct a url. '
+            'If nothing is found return an empty list.')
+
+
+def employer_verdict(db, lead: dict, person: str, cand_url: str, rec: dict, *, imprint: list[str] | None = None,
+                     related=()) -> tuple[str, list[str], dict | None]:
+    """Route 3 verdict for one person from the employer search record -> (verdict, evidence, item).
+    verified: the returned profile url equals the candidate url and its company/headline names this firm (EQ) and the location
+    (if shown) does not name another city. inconclusive: same url but no company text, another firm or another city.
+    different: another profile of this name whose company names this firm. none: no usable item."""
+    seen = search._seen(rec)
+    cu = canon_profile(cand_url)
+    city = fold(lead.get('city'))
+    same, other = None, None
+    for it in rec.get('items') or []:
+        raw = search.clean_url(it.get('url') or '').rstrip('/')
+        url = canon_profile(raw)
+        if not url or not (search._seen_match(raw, seen) or search._seen_match(url, seen)):
+            continue
+        if name_class(person, it.get('name_on_profile') or '', url) == 'none' and not (
+                it.get('person') and name_class(person, it['person'], '') != 'none'):
+            continue
+        if url == cu:
+            same = it
+        elif other is None and name_class(person, it.get('name_on_profile') or '', url) == 'full':
+            other = it
+
+    def texts(it):
+        return [t for t in (it.get('company_on_profile'), it.get('headline')) if (t or '').strip()]
+
+    def firm(it):
+        codes = []
+        for t in texts(it):
+            state, cc = company_evidence(lead, person, t, db, imprint, related)
+            if state == 'match':
+                codes += cc
+        return list(dict.fromkeys(codes))
+
+    if same is not None:
+        codes = firm(same)
+        loc = re.sub(r'\b(?:deutschland|germany|austria|oesterreich|schweiz|switzerland)\b', '',
+                     fold(same.get('location_on_profile'))).strip(' ,')
+        loc_ok = not loc or not city or city in loc
+        if codes and loc_ok:
+            return 'verified', ['EQ'] + codes, same
+        return 'inconclusive', (['EQ'] if codes else []) + (['LX'] if codes and not loc_ok else []) + \
+            ([] if texts(same) else ['C0']), same
+    if other is not None and firm(other):
+        return 'different', firm(other), other
+    return 'none', [], None

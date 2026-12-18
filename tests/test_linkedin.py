@@ -424,3 +424,17 @@ def test_profile_url_language_suffix_and_compact_company():
            'sources': ['https://de.linkedin.com/in/anna-beispiel-1/de'], 'opened': [], 'citations': []}
     url, cls, ev = linkedin.classify_lead_person(None, _cl(), 'Anna Beispiel', rec)
     assert cls == 'verified' and url == 'https://de.linkedin.com/in/anna-beispiel-1'
+
+
+def test_employer_verdict():
+    lead = {'id': 'x', 'name': 'Beispiel Hausverwaltung GmbH', 'city': 'Hannover', 'website': None}
+    url = 'https://de.linkedin.com/in/anna-muster-1a2b3c'
+    rec = lambda items: {'items': items, 'sources': [url, 'https://www.linkedin.com/in/anna-muster-99'], 'opened': [], 'citations': []}
+    it = {'person': 'Anna Muster', 'url': url, 'name_on_profile': 'Anna Muster', 'headline': 'Geschaeftsfuehrerin',
+          'company_on_profile': 'Beispiel Hausverwaltung GmbH', 'location_on_profile': 'Hannover'}
+    assert linkedin.employer_verdict(None, lead, 'Anna Muster', url, rec([it]))[0] == 'verified'
+    assert linkedin.employer_verdict(None, lead, 'Anna Muster', url, rec([dict(it, company_on_profile='')]))[0] == 'inconclusive'
+    assert linkedin.employer_verdict(None, lead, 'Anna Muster', url, rec([dict(it, location_on_profile='Berlin')]))[0] == 'inconclusive'
+    other = dict(it, url='https://www.linkedin.com/in/anna-muster-99')
+    assert linkedin.employer_verdict(None, lead, 'Anna Muster', url, rec([other]))[0] == 'different'
+    assert linkedin.employer_verdict(None, lead, 'Anna Muster', url, {'items': [it], 'sources': [], 'opened': [], 'citations': []})[0] == 'none'

@@ -21,20 +21,21 @@ from .score import (ROLE_LABEL, _closeness, hierarchy_key, is_decision, TIER_ORD
 EXPORTS = DATA / 'exports'
 
 SALES_HEADER = [
-    'Tier', 'Firma', 'Bezirk/PLZ', 'Weitere Städte', 'Website', 'Segment', 'Wohnungen', 'Ablesung', 'Abrechnung',
-    'Messdienst', 'Vertragsende', 'Software',
-    # up to SALES_RANKS senior people per lead (hierarchy_key), one per line; line i of each column is person i
-    'Ansprechpartner', 'Rolle', 'Verwaltungsart', 'Zuständigkeit', 'Telefon direkt', 'E-Mail direkt',
-    'E-Mail (geraten)', 'LinkedIn',
-    'Telefon Zentrale', 'E-Mail Zentrale', 'Weitere Kontakte',
-    'Gesprächsnotizen', 'Fragen', 'Muttergesellschaft / Gruppe', 'Ereignisse', 'Verband',
-    'Fit', 'Access', 'Quellen',
+    # first view: who and where, then the people (one per line, line i of each column is person i), then the central
+    # numbers; the monday column (after Rechtsform) and 'Alle Kontakte' (after Weitere Kontakte) are inserted by state_tables
+    'Tier', 'Firma', 'Rechtsform', 'Adresse',
+    'Ansprechpartner', 'Rolle', 'Telefon direkt', 'E-Mail direkt', 'E-Mail (geraten)', 'LinkedIn',
+    'Telefon Zentrale', 'E-Mail Zentrale',
+    'Website', 'Segment', 'Wohnungen', 'Ablesung', 'Abrechnung', 'Messdienst', 'Vertragsende', 'Software', 'Digital',
+    'Verwaltungsart', 'Zuständigkeit', 'Weitere Städte', 'Weitere Kontakte',
+    'Muttergesellschaft / Gruppe', 'Ereignisse', 'Verband', 'Fit', 'Access', 'Quellen',
+    'Gesprächsnotizen', 'Fragen',
     # feedback, filled in by sales
     'Angerufen am', 'Richtige Person erreicht? (ja/nein)', 'Lead wie beschrieben? (ja/nein)',
     'Demo gebucht? (ja/nein)', 'Notizen',
 ]
 FEEDBACK_COLS = 5
-SALES_RANKS = 5        # people listed (one per line) in the Sales contact columns; Weitere Kontakte = rank 6+
+SALES_RANKS = 5        # people listed (one per line) in the Sales contact columns; Weitere Kontakte = the named people not listed
 NO_VALUE = '–'         # line of a person without a value in a column (keeps the lines aligned)
 OWNERSHIP_DE = {'independent': 'Unabhängig', 'group': 'Gruppe', 'vc_pe_owned': 'VC/PE-Eigentümer'}
 EVENT_DE = {'takeover': 'Übernahme', 'merger': 'Fusion', 'shareholder_change': 'Gesellschafterwechsel',
@@ -183,9 +184,26 @@ def ranked_contacts(an: dict) -> list[dict]:
     return out
 
 
+def has_direct(an: dict, c: dict) -> bool:
+    """A personal phone (mobile / Durchwahl) or a published personal e-mail. Guesses, LinkedIn and central numbers never count."""
+    return bool(_personal_phone(c, an['lead']) or _direct_email(an, c))
+
+
+def listed_contacts(an: dict) -> list[dict]:
+    """People of the Ansprechpartner block (max SALES_RANKS): named decision makers first, by hierarchy. Staff (everyone
+    else with a name) follow only when NO decision maker has a direct contact, and only those with a direct contact."""
+    ranked = ranked_contacts(an)
+    dms = [c for c in ranked if is_decision(c)]
+    if any(has_direct(an, c) for c in dms):
+        return dms[:SALES_RANKS]
+    staff = [c for c in ranked if not is_decision(c) and has_direct(an, c)]
+    return (dms + staff)[:SALES_RANKS]
+
+
 def other_contacts_list(an: dict, k: int = MAX_OTHER_CONTACTS) -> list[dict]:
-    """The contacts shown in Weitere Kontakte: up to k named people after the first SALES_RANKS (rank 6+), by hierarchy."""
-    return ranked_contacts(an)[SALES_RANKS:SALES_RANKS + k]
+    """The contacts shown in Weitere Kontakte: up to k named people not listed under Ansprechpartner, by hierarchy."""
+    shown = {c['id'] for c in listed_contacts(an)}
+    return [c for c in ranked_contacts(an) if c['id'] not in shown][:k]
 
 
 def other_contacts(an: dict, k: int = MAX_OTHER_CONTACTS) -> str:
@@ -312,47 +330,75 @@ def kpi_cells(an: dict) -> list[str]:
     return [meter, billing, provider, end, norm(f['v']['erp']) if f else '']
 
 
-def contact_cells(an: dict, ranked: list[dict]) -> list:
-    """The 8 Sales cells of the listed people (hierarchy order, one line per person, line i = person i in every column):
+def contact_cells(an: dict, ranked: list[dict]) -> dict:
+    """The 8 Sales cells of the listed people ({column: text}; one line per person, line i = person i in every column):
     Ansprechpartner, Rolle, Verwaltungsart, Zuständigkeit, Telefon direkt, E-Mail direkt (published personal address
     only), E-Mail (geraten) (the only place a guess appears), LinkedIn. A person without a value gets '–'; a column
     where nobody has a value stays empty."""
     def vart(c):
         t = c.get('mgmt_type')
         return TYPE_LABEL.get(t, t) if t else 'alle'
-    cols = [[norm(c.get('person')) for c in ranked],
-            [_role_text(c) for c in ranked],
-            [vart(c) for c in ranked],
-            [norm(c.get('responsibility')) for c in ranked],
-            [norm(c.get('phone')) if _personal_phone(c, an['lead']) else '' for c in ranked],
-            [_direct_email(an, c) for c in ranked],                # published personal e-mail only, never a guess
-            [email_guess_text(c.get('email_guess')) for c in ranked],   # always labelled as a guess
-            [linkedin_text(c) for c in ranked]]
-    return ['\n'.join(v or NO_VALUE for v in col) if any(col) else '' for col in cols]
+    cols = {'Ansprechpartner': [norm(c.get('person')) for c in ranked],
+            'Rolle': [_role_text(c) for c in ranked],
+            'Verwaltungsart': [vart(c) for c in ranked],
+            'Zuständigkeit': [norm(c.get('responsibility')) for c in ranked],
+            'Telefon direkt': [norm(c.get('phone')) if _personal_phone(c, an['lead']) else '' for c in ranked],
+            'E-Mail direkt': [_direct_email(an, c) for c in ranked],          # published personal e-mail only, never a guess
+            'E-Mail (geraten)': [email_guess_text(c.get('email_guess')) for c in ranked],   # always labelled as a guess
+            'LinkedIn': [linkedin_text(c) for c in ranked]}
+    return {h: '\n'.join(v or NO_VALUE for v in col) if any(col) else '' for h, col in cols.items()}
+
+
+LEGAL_FORM_RX = re.compile(
+    r'(?<![\w.])(?:gGmbH|GmbH\s*&\s*Co\.?\s*KG|GmbH|UG\s*\(haftungsbeschr[äa]nkt\)|mbH|AG|KG|OHG|GbR|eG|e\.\s?V\.|eV|SE|Stiftung|KöR|AöR)(?![\w])')
+
+
+def legal_form_text(name: str | None) -> str:
+    """Legal form literally present in the firm name (several joined with ' / ' in order); empty otherwise. Never inferred."""
+    out = [re.sub(r'\s+', ' ', m.group(0)) for m in LEGAL_FORM_RX.finditer(name or '')]
+    return ' / '.join(dict.fromkeys(out))
+
+
+def digital_text(an: dict, k: int = 3) -> str:
+    """'ja: Mieter-App, ...' from the digital signals (KPI 12; tools and processes before wording), empty when none."""
+    dig = (an.get('context') or {}).get('digital_all') or []
+    order = {'tool': 0, 'process': 1}
+    dig = sorted(dig, key=lambda f: order.get((f.get('v') or {}).get('kind'), 2))
+    terms = list(dict.fromkeys(norm(f['v'].get('term')) for f in dig if norm(f['v'].get('term'))))
+    return 'ja: ' + ', '.join(terms[:k]) if terms else ''
+
+
+def address_text(an: dict) -> str:
+    """'<Straße>, <PLZ> <Ort>' of the discovery address; no street -> '<PLZ> <Ort>'."""
+    lead = an['lead']
+    place = ' '.join(x for x in (norm(lead.get('postcode')), norm(lead.get('city'))) if x)
+    return ', '.join(x for x in (norm(lead.get('street')), place) if x)
 
 
 def sales_row(an: dict) -> list:
     lead, s = an['lead'], an['score']
-    ranked = ranked_contacts(an)[:SALES_RANKS]
-    c = ranked[0] if ranked else None
+    ranked = listed_contacts(an)
+    c = (ranked_contacts(an) or [None])[0]
     gaps = (s.get('research_gaps') or '').removeprefix('Fragen: ')
-    return [
-        s['tier'], lead['name'], _bezirk_text(an),
-        _cities_text(an),
-        lead.get('website') or '',
-        ', '.join(SEGMENT_DE[x] for x in an['segments']),
-        units_text(an['portfolio']['v']) if an['portfolio'] else '',
-        *kpi_cells(an),
-        *contact_cells(an, ranked),
-        '\n'.join(_zentrale_lines(lead, c, an)),
-        '\n'.join([x for x in [lead.get('general_email') or ''] if x]
-                  + [x['value'] for x in office_values(an, 'email', lead.get('general_email') or '')]),
-        other_contacts(an),
-        '\n'.join(l for l in (s.get('call_notes') or '').splitlines() if not l.lstrip('• ').startswith('Fragen:')),
-        gaps, _parent_text(an), _events_text(an), _association_text(an),
-        s['fit'], s['access'],
-        '\n'.join(_source_urls(an)),
-    ] + [''] * FEEDBACK_COLS
+    meter, billing, provider, end, erp = kpi_cells(an)
+    v = {
+        'Tier': s['tier'], 'Firma': lead['name'], 'Rechtsform': legal_form_text(lead['name']), 'Adresse': address_text(an),
+        **contact_cells(an, ranked),
+        'Telefon Zentrale': '\n'.join(_zentrale_lines(lead, c, an)),
+        'E-Mail Zentrale': '\n'.join([x for x in [lead.get('general_email') or ''] if x]
+                                     + [x['value'] for x in office_values(an, 'email', lead.get('general_email') or '')]),
+        'Website': lead.get('website') or '',
+        'Segment': ', '.join(SEGMENT_DE[x] for x in an['segments']),
+        'Wohnungen': units_text(an['portfolio']['v']) if an['portfolio'] else '',
+        'Ablesung': meter, 'Abrechnung': billing, 'Messdienst': provider, 'Vertragsende': end, 'Software': erp,
+        'Digital': digital_text(an),
+        'Weitere Städte': _cities_text(an), 'Weitere Kontakte': other_contacts(an),
+        'Gesprächsnotizen': '\n'.join(l for l in (s.get('call_notes') or '').splitlines() if not l.lstrip('• ').startswith('Fragen:')),
+        'Fragen': gaps, 'Muttergesellschaft / Gruppe': _parent_text(an), 'Ereignisse': _events_text(an),
+        'Verband': _association_text(an), 'Fit': s['fit'], 'Access': s['access'],
+        'Quellen': '\n'.join(_source_urls(an)),
+    }
+    return [v.get(h, '') for h in SALES_HEADER]
 
 
 def site_guess(db, lead_id: str) -> str:
@@ -773,17 +819,18 @@ def state_tables(db, ids: list[str], excluded: list[dict], names: dict, smap: di
     for i, r in enumerate(contacts[1:], 2):
         first.setdefault(r[0], i)
         count[r[0]] = count.get(r[0], 0) + 1
-    k = SALES_HEADER.index('Weitere Kontakte') + 1
-    new = [sales[0][:2] + ['monday'] + sales[0][2:]]
-    new[0].insert(k + 1, 'Alle Kontakte')
+    k = SALES_HEADER.index('Weitere Kontakte') + 2          # +1 for the monday column; the link column follows Weitere Kontakte
+    mi = SALES_HEADER.index('Rechtsform') + 1
+    new = [sales[0][:mi] + ['monday'] + sales[0][mi:]]
+    new[0].insert(k, 'Alle Kontakte')
     links = {}
     for n, (r, an) in enumerate(zip(sales[1:], views), 2):
         lid = an['lead']['id']
-        row = r[:2] + [monday_cell(db, an['lead'], monday_idx)] + r[2:]
+        row = r[:mi] + [monday_cell(db, an['lead'], monday_idx)] + r[mi:]
         c = count.get(lid, 0)
-        row.insert(k + 1, f'Alle {c} Kontakte →' if c else '')
+        row.insert(k, f'Alle {c} Kontakte →' if c else '')
         if c:
-            links[(n, k + 1)] = f'Contacts!A{first[lid]}:{get_col(len(contacts[0]))}{first[lid] + c - 1}'
+            links[(n, k)] = f'Contacts!A{first[lid]}:{get_col(len(contacts[0]))}{first[lid] + c - 1}'
         new.append(row)
     tabs = {'Sales': new, 'Contacts': contacts, 'Evidence': evidence, 'Full': leads,
             'Excluded': excluded_rows(excluded, names, smap)}

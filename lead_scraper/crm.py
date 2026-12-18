@@ -137,7 +137,7 @@ def filter_sales(path, sales_csv) -> tuple[list[list], list[dict]]:
             pk = core.phone_key(_re.sub(r'\(.*?\)', '', ph))
             hit = hit or (pk and pk in idx['phone'] and (idx['phone'][pk], 'phone'))
         nk = name_key(get(r, 'Firma'))
-        pc = (_re.search(r'\b\d{5}\b', get(r, 'Bezirk/PLZ')) or [''])[0]
+        pc = (_re.search(r'\b\d{5}\b', get(r, 'Bezirk/PLZ') or get(r, 'Adresse')) or [''])[0]
         if not hit and nk and (nk, pc) in idx['name_pc']:
             hit = (idx['name_pc'][(nk, pc)], 'name + postcode')
         if hit:

@@ -51,7 +51,7 @@ TYPES = [
     ('gruppe', 'Muttergesellschaft / Gruppe', 14, 'kpi', 'Is the named parent / owner really the parent or owner of this firm?'),
     ('ereignisse', 'Ereignisse', 15, 'kpi', 'Did this takeover / merger / change happen as stated, at about that date?'),
     ('staedte', 'Weitere Städte', 13, 'kpi', 'Does the firm have an office in these other cities?'),
-    ('bezirk', 'Bezirk/PLZ', None, 'kpi', 'Is the postcode and city the real office address of this firm?'),
+    ('bezirk', 'Adresse', None, 'kpi', 'Is the postcode and city the real office address of this firm?'),
     ('ansprechpartner', 'Ansprechpartner', None, 'contact', 'Does this person work at this firm, with this role, type of management and area?'),
     ('telefon_direkt', 'Telefon direkt', None, 'contact', 'Is this number the personal direct line or mobile of this person?'),
     ('email_direkt', 'E-Mail direkt', None, 'contact', 'Is this e-mail address this person\'s own published address?'),
@@ -201,7 +201,7 @@ def _fact_detail(f: dict) -> dict:
 def lead_candidates(db, an: dict, cache: dict) -> list[dict]:
     """All checkable facts of one lead, with shown text and evidence (empty cells and cells without a URL are skipped)."""
     lead, s = an['lead'], an['score']
-    c = (export.ranked_contacts(an) or [None])[0]          # rank 1 of the Sales tab
+    c = (export.listed_contacts(an) or [None])[0]          # first listed person of the Sales tab
     row = export.sales_row(an)
     cell = lambda h: row[HEADER[h]]
     base = {'lead_id': lead['id'], 'firma': lead['name'], 'website': lead.get('website') or '', 'tier': s['tier'],
@@ -242,7 +242,7 @@ def lead_candidates(db, an: dict, cache: dict) -> list[dict]:
     # address: the discovery address; checked against the Impressum (or the firm's own site)
     hq = an.get('hq') or {}
     src = S({'url': hq.get('url'), 'quote': hq.get('quote')}) if hq.get('url') else S({'url': lead.get('website')})
-    add('bezirk', cell('Bezirk/PLZ'), [src], {'source_kind': 'impressum' if hq.get('url') else 'website',
+    add('bezirk', cell('Adresse'), [src], {'source_kind': 'impressum' if hq.get('url') else 'website',
                                               'street': lead.get('street') or '', 'discovery_source': lead.get('source')})
     # contacts
     if c:

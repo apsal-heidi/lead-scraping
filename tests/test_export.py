@@ -6,13 +6,8 @@ import pytest
 from lead_scraper import export, score
 from test_score import TODAY, Fx
 
-SALES_COLS = ['Tier', 'Firma', 'Bezirk/PLZ', 'Weitere Städte', 'Website', 'Segment', 'Wohnungen', 'Ablesung', 'Abrechnung',
-              'Messdienst', 'Vertragsende', 'Software', 'Ansprechpartner', 'Rolle',
-              'Verwaltungsart', 'Zuständigkeit', 'Telefon direkt', 'E-Mail direkt', 'E-Mail (geraten)', 'LinkedIn',
-              'Telefon Zentrale', 'E-Mail Zentrale', 'Weitere Kontakte', 'Gesprächsnotizen', 'Fragen',
-              'Muttergesellschaft / Gruppe', 'Ereignisse', 'Verband', 'Fit', 'Access', 'Quellen', 'Angerufen am', 'Richtige Person erreicht? (ja/nein)',
-              'Lead wie beschrieben? (ja/nein)', 'Demo gebucht? (ja/nein)',
-              'Notizen']
+SALES_COLS = list(export.SALES_HEADER)
+assert SALES_COLS[:4] == ['Tier', 'Firma', 'Rechtsform', 'Adresse'] and SALES_COLS[-5] == 'Angerufen am'
 
 
 @pytest.fixture
@@ -60,7 +55,7 @@ def test_sales_header_and_order(fx):
 def test_sales_row_content(fx):
     row = dict(zip(SALES_COLS, export.sales_rows(fx.db, 'b1', today=TODAY)[1]))
     assert row['Tier'] == 'A' and row['Segment'] == 'WEG' and row['Wohnungen'] == 'ca. 2.400'
-    assert row['Bezirk/PLZ'] == '22765 Hamburg'
+    assert row['Adresse'].endswith('22765 Hamburg')
     assert row['Ansprechpartner'] == 'Anna Schulz' and row['Rolle'] == 'Objektbetreuerin'
     assert row['Verwaltungsart'] == 'WEG' and row['Zuständigkeit'] == 'Altona'
     assert row['Telefon direkt'] == '040 1234567-22' and row['Telefon Zentrale'] == '040 1234567'
@@ -182,10 +177,11 @@ def test_other_contacts_column():
           ]}
     an['contact_access'].update({'c6': 40, 'c7': 10})
     lines = export.other_contacts(an).split('\n')
-    # ranks 1-5 are listed in the contact columns; rank 6+ stay here
+    # decision makers (Ben has a direct line) are listed in the contact columns, the staff are skipped there and stay here
     ranked = [c['person'] for c in export.ranked_contacts(an)]
     assert ranked[:3] == ['Eva Mai', 'Anna Schulz', 'Ben Ott'] and len(ranked) == 7
-    assert lines == [f'{n} – Mitarbeiter' for n in ranked[5:]]
+    assert [c['person'] for c in export.listed_contacts(an)] == ranked[:3]
+    assert [l.split(' – ')[0] for l in lines] == ranked[3:6]
 
 
 def test_full_view_context_columns(fx):
@@ -226,10 +222,10 @@ def test_sales_weitere_staedte_excludes_hq_city(fx):
     assert _cell(_an(fx, other_cities=[]), W) == ''
     assert _cell(_an(fx, other_cities=['Lübeck', 'Elmshorn']), W) == '2: Lübeck, Elmshorn'
     hq = {'postcode': '50667', 'city': 'Köln', 'url': 'https://x.de/impressum', 'quote': 'q'}
-    assert _cell(_an(fx, hq=hq, other_cities=['Hamburg']), 'Bezirk/PLZ') == '22765 Hamburg'     # always the discovery address
+    assert _cell(_an(fx, hq=hq, other_cities=['Hamburg']), 'Adresse').endswith('22765 Hamburg')     # always the discovery address
     assert _cell(_an(fx, hq=hq, other_cities=['Köln']), W) == '1: Köln'
-    assert _cell(_an(fx, hq=None, other_cities=[]), 'Bezirk/PLZ') == ' '.join(
-        x for x in (fx_lead(fx, 'postcode'), fx_lead(fx, 'city')) if x)
+    assert _cell(_an(fx, hq=None, other_cities=[]), 'Adresse').endswith(' '.join(
+        x for x in (fx_lead(fx, 'postcode'), fx_lead(fx, 'city')) if x))
 
 
 def fx_lead(fx, col):
@@ -432,7 +428,7 @@ def test_final_export_writes_all_leads_and_tiers_per_state(fx, tmp_path):
     assert wb.sheetnames == ['Sales', 'Contacts', 'Evidence', 'Full', 'Excluded', 'Erklärung']
     assert wb['Sales'].max_row == 5 and wb['Excluded'].max_row == nx + 1
     sales = [c.value for c in wb['Sales'][1]]
-    assert sales[:3] == ['Tier', 'Firma', 'monday'] and 'Alle Kontakte' in sales
+    assert sales[:5] == ['Tier', 'Firma', 'Rechtsform', 'monday', 'Adresse'] and 'Alle Kontakte' in sales
     assert wb['Contacts']['B1'].value == 'Firma'
     for tab in ('sales', 'contacts', 'evidence', 'full', 'excluded', 'erklaerung'):
         assert (out / f'hamburg-{tab}.csv').exists()
@@ -536,3 +532,52 @@ def test_linkedin_unsure_label(fx):
     assert _cell(an, 'LinkedIn') == 'https://linkedin.com/in/anna (unsicher)'
     c['linkedin'] = ''
     assert export.linkedin_text(c) == ''
+
+
+def test_legal_form_text_only_from_name():
+    f = export.legal_form_text
+    assert f('Muster Hausverwaltung GmbH') == 'GmbH' and f('Muster GmbH & Co. KG') == 'GmbH & Co. KG'
+    assert f('Muster UG (haftungsbeschränkt)') == 'UG (haftungsbeschränkt)' and f('Muster Wohnbau eG') == 'eG'
+    assert f('Muster Verwaltung mbH / Muster AG') == 'mbH / AG' and f('Muster e.V.') == 'e.V.'
+    assert f('Muster Hausverwaltung') == '' and f('Magdeburg Immobilien') == '' and f('') == '' and f(None) == ''
+
+
+def test_address_and_digital_text():
+    an = {'lead': {'street': 'Beispielweg 1', 'postcode': '22765', 'city': 'Hamburg'}}
+    assert export.address_text(an) == 'Beispielweg 1, 22765 Hamburg'
+    assert export.address_text({'lead': {'street': '', 'postcode': '22765', 'city': 'Hamburg'}}) == '22765 Hamburg'
+    mk = lambda t, k: {'v': {'term': t, 'kind': k}}
+    cx = {'context': {'digital_all': [mk('Digitalisierung', 'wording'), mk('Mieter-App', 'tool'), mk('Mieter-App', 'tool'),
+                                      mk('Eigentümerportal', 'tool'), mk('papierlos', 'process')]}}
+    assert export.digital_text(cx) == 'ja: Mieter-App, Eigentümerportal, papierlos'
+    assert export.digital_text({'context': {'digital_all': []}}) == '' and export.digital_text({}) == ''
+
+
+def _direct_an(rows):
+    """rows: (person, role, text, direct) -> an with contacts; direct = personal phone."""
+    cs = [{'id': f'c{i}', 'person': p, 'role': r, 'role_text': t, 'phone': '0171 5550199' if d else None,
+           'phone_type': 'direct_dial' if d else None} for i, (p, r, t, d) in enumerate(rows)]
+    return {'lead': {'main_phone': '040 1'}, 'contact_access': {}, 'contacts': cs, 'channels': []}
+
+
+def test_listed_contacts_staff_only_without_direct_decision_maker():
+    names = lambda an: [c['person'] for c in export.listed_contacts(an)]
+    # decision maker without direct contact: staff with direct contact follow, staff without are left out
+    an = _direct_an([('Gero G', 'CEO_owner', 'Geschäftsführer', False), ('Bea Bill', 'billing_staff', 'Abrechnung', True),
+                     ('Sam Staff', 'staff', 'Sachbearbeiter', False)])
+    assert names(an) == ['Gero G', 'Bea Bill']
+    # a decision maker with direct contact: staff skipped
+    an = _direct_an([('Gero G', 'CEO_owner', 'Geschäftsführer', True), ('Bea Bill', 'billing_staff', 'Abrechnung', True)])
+    assert names(an) == ['Gero G']
+    assert [c['person'] for c in export.other_contacts_list(an)] == ['Bea Bill']
+    # no decision maker at all: staff with direct contact alone; staff without: nobody listed
+    assert names(_direct_an([('Bea Bill', 'billing_staff', 'Abrechnung', True), ('Sam S', 'staff', 'x', False)])) == ['Bea Bill']
+    assert names(_direct_an([('Sam S', 'staff', 'x', False)])) == []
+    # a guess or a LinkedIn link is no direct contact
+    an = _direct_an([('Bea Bill', 'billing_staff', 'Abrechnung', False)])
+    an['contacts'][0].update(email_guess='{"address": "b@x.de"}', linkedin='https://linkedin.com/in/x')
+    assert names(an) == []
+    # cap of 5 in all
+    an = _direct_an([(f'P{i}', 'building_manager', 'Objektbetreuer', False) for i in range(4)]
+                    + [(f'S{i}', 'staff', 'x', True) for i in range(4)])
+    assert len(names(an)) == 5

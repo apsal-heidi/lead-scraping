@@ -455,7 +455,7 @@ def test_non_decision_never_above_decision_in_other_contacts(fx):
     assert an['best']['contact_id'] == best
     from lead_scraper.export import ranked_contacts
     assert [c['id'] for c in ranked_contacts(an)] == [ceo, best, bil]     # by hierarchy, not by Access
-    assert other_contacts_list(an) == []                                # all within the ranked three
+    assert [c['id'] for c in other_contacts_list(an)] == [bil]          # staff skipped in Ansprechpartner (decision makers have a direct contact)
 
 
 @pytest.mark.parametrize('text', ['Talent Acquisition Manager', 'Head of Communication', 'Leitung Abteilung Kommunikation',

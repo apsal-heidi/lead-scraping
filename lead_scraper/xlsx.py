@@ -1,7 +1,7 @@
 """Formatted xlsx workbook for the final export (moved from data/sheet_build/build_fmt.py, 10 Dec 2026).
 
 write_workbook(path, tabs) writes one sheet per tab: header colours, auto column width and row height, wrapped text,
-clickable Website / LinkedIn columns, formula-injection guard, Excel's 32,000-character cell cap, frozen header row.
+clickable Website / LinkedIn columns, formula-injection guard, Excel's 32,000-character cell cap, frozen header row (Sales: also Tier + Firma); feedback columns after Fragen are yellow.
 Google Sheets limits are checked by sheet_limits(): 10M cells per file, 50,000 characters per cell.
 """
 from __future__ import annotations
@@ -106,7 +106,7 @@ def _add_sheet(wb, name: str, data: list[list], row_links: dict | None = None, y
     for c in ws[1]:
         c.font = Font(bold=True)
         c.fill = YELLOW if yi is not None and c.column > yi else BLUE
-    ws.freeze_panes = 'A2'
+    ws.freeze_panes = 'C2' if name == 'Sales' else 'A2'      # Sales: Tier + Firma and the header row stay
 
 
 def write_workbook(path: Path | str, tabs: dict[str, list[list]], row_links: dict[str, dict] | None = None,
@@ -115,7 +115,7 @@ def write_workbook(path: Path | str, tabs: dict[str, list[list]], row_links: dic
     wb = Workbook()
     wb.remove(wb.active)
     for name, data in tabs.items():
-        _add_sheet(wb, name, data, (row_links or {}).get(name), 'Quellen' if name == 'Sales' else None)
+        _add_sheet(wb, name, data, (row_links or {}).get(name), 'Fragen' if name == 'Sales' else None)
     er = [ERKLAERUNG_HEADER] + [list(r) for r in (ERKLAERUNG_ROWS if erklaerung is None else erklaerung)]
     ws = wb.create_sheet('Erklärung')
     for r in er:
