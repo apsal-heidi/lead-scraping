@@ -42,7 +42,7 @@ def test_classifier_only_sends_names_without_management_term_and_excludes_clear_
     got = {r['id']: (r['name_label'], r['excluded']) for r in core.rows(db, 'SELECT * FROM leads')}
     assert got['b'] == ('unclear', None)
     assert got['c'] == ('broker', None)                  # brokers kept and flagged (7 Dec 2026)
-    assert core.rows(db, "SELECT broker FROM leads WHERE id='c'")[0]['broker'] == 'name_classifier'
+    assert core.rows(db, "SELECT broker, broker_state FROM leads WHERE id='c'")[0] == {'broker': 'name_classifier', 'broker_state': 'suspect'}
     assert got['d'] == ('not_property_manager', 'not_property_manager_name')
     assert got['a'] == (None, None)
     assert classify.candidates(db, 'hh') == []        # labelled leads are not sent again
@@ -89,3 +89,14 @@ def test_rathaus_in_name_can_be_excluded(tmp_path):
     got = classify.label_chunk(FakeClient({'Rathaus Düsseldorf-Benrath': ('not_property_manager', 'Rathaus'),
                                            'Haus Sonnenschein': ('not_property_manager', 'Haus')}), db, cands)
     assert got == {'r': 'not_property_manager', 'h': 'unclear'}
+
+
+def test_classifier_broker_without_strong_word_gets_no_flag(tmp_path):
+    db = _db(tmp_path)
+    cands = [c for c in classify.candidates(db, 'hh') if c['id'] == 'b']       # "Schmidt Immobilien"
+    got = classify.label_chunk(FakeClient({'Schmidt Immobilien': 'broker'}), db, cands)
+    assert got == {'b': 'unclear'}
+    for name in ('Müller Vermittlung', 'Meyer Verkauf', 'Agent Schulz', 'Krause Vermarktung'):
+        assert not classify.BROKER_WORDS.search(name)
+    for name in ('Krause Immobilienmakler', 'Schmidt Immobilienvermittlung', 'Engel & Völkers Hamburg'):
+        assert classify.BROKER_WORDS.search(name)

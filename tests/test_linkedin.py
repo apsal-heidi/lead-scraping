@@ -438,3 +438,15 @@ def test_employer_verdict():
     other = dict(it, url='https://www.linkedin.com/in/anna-muster-99')
     assert linkedin.employer_verdict(None, lead, 'Anna Muster', url, rec([other]))[0] == 'different'
     assert linkedin.employer_verdict(None, lead, 'Anna Muster', url, {'items': [it], 'sources': [], 'opened': [], 'citations': []})[0] == 'none'
+
+
+def test_company_evidence_uses_every_distinctive_lead_token():
+    # messy page-title lead name: the sibling word (not the first one) is the firm's group name on the profile
+    lead = {'name': 'Alpha Living, Betaworks Apartment Gmbh', 'city': 'Musterstadt', 'website': None}
+    for pc in ('Betaworks Gruppe', 'Betaworks'):
+        state, codes = linkedin.company_evidence(lead, 'Erika Muster', pc)
+        assert state == 'match' and 'CO' in codes
+    cls, ev = linkedin.classify_candidate(lead, 'Erika Muster', 'https://de.linkedin.com/in/erika-muster-1a2b3c',
+                                          profile_name='Erika Muster', profile_company='Betaworks Gruppe')
+    assert cls == 'verified' and linkedin.write_decision(cls, ev) == 'sure'
+    assert linkedin.company_evidence(lead, 'Erika Muster', 'Gamma Holding')[0] == 'diff'

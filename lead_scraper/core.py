@@ -74,6 +74,8 @@ CREATE TABLE IF NOT EXISTS leads (
   broker TEXT,                     -- NULL | how the broker flag was set: name | name_classifier | website (PLAN 4.3)
   broker_relation TEXT,            -- broker_pm_arm | broker_sister_pm | broker_only (PLAN 5.1 step 6b)
   broker_link TEXT,                -- JSON: linked lead (sister firm or broker) + evidence
+  broker_state TEXT,               -- NULL (not a broker) | proven | suspect (rule R9, 21 Dec 2026; broker set + NULL = suspect)
+  broker_evidence TEXT,            -- JSON {rule: 'R9', date, codes: [...]} written by broker.classify_state
   raw_json TEXT,
   updated_at TEXT
 );
@@ -350,7 +352,8 @@ def connect(path: Path | str = DB_PATH, isolation_level: str | None = '') -> sql
         db.execute('ALTER TABLE pages ADD COLUMN page_date_source TEXT')
     lcols = {r[1] for r in db.execute('PRAGMA table_info(leads)')}
     # name classifier label (4.4); research sample tag; broker flag source and relation (5.1 step 6b)
-    for col in ('name_label', 'sample', 'crm_match', 'broker', 'broker_relation', 'broker_link'):
+    for col in ('name_label', 'sample', 'crm_match', 'broker', 'broker_relation', 'broker_link',
+                'broker_state', 'broker_evidence'):
         if col not in lcols:
             db.execute(f'ALTER TABLE leads ADD COLUMN {col} TEXT')
     # per-batch lookups (discover / merge / cross-city: WHERE batch=? [AND excluded IS NULL]) were full scans of leads

@@ -53,7 +53,9 @@ PHRASES = {
     'digital_wording': 'Digital-affin: „{term}“ ({src})',
     'broker_sister': 'Makler; Schwesterfirma {name} ({src})',
     'broker_arm': 'Makler mit eigener Verwaltung ({src})',
-    'broker_only': 'Makler, keine eigene Verwaltung gefunden',
+    'broker_only': 'Makler (nur Maklertätigkeit laut Website)',
+    'broker_suspect': 'Makler-Hinweis, nicht bestätigt: {src}',
+    'broker_unclear': 'Kein Verwalter nachgewiesen, Makler-Hinweis unklar',
     'sister_of_broker': 'Schwesterfirma des Maklers {name} ({src})',
     'possible_duplicate': 'Mögliche Dublette / gleiche Firma wie „{name}“ ({why}) – im Gespräch klären',
     'historical': 'Historisch ({src}), bitte prüfen: {text}',
@@ -236,14 +238,24 @@ def build_notes(an: dict) -> str:
     link = cx.get('broker_link') or {}
     if cx.get('broker'):
         rel = cx.get('broker_relation')
+        state = cx.get('broker_state') or 'suspect'
+        if state == 'suspect':               # flag without clear proof (21 Dec 2026): a hint, not a verdict
+            fe = link.get('flag_evidence') or {}
+            quote = norm(fe.get('quote'))
+            quote = quote if len(quote) <= 120 else quote[:117].rstrip() + '...'
+            src = ('Website' if fe.get('url') or cx.get('broker') == 'website' else 'Firmenname') + (f', „{quote}“' if quote else '')
+            if an.get('tier_d') == 'non_manager':
+                points.append((0.6, _p('broker_unclear')))
+            else:
+                points.append((0.6, _p('broker_suspect', src=src)))
         if rel == 'broker_sister_pm' and link.get('sister'):
             sis = link['sister']
             src = 'Lead, ' + ('Website' if sis.get('source') == 'own_site' else sis.get('evidence') or 'Abgleich')
             points.append((0.6, _p('broker_sister', name=sis['name'], src=src)))
-        elif rel == 'broker_pm_arm':
+        elif rel == 'broker_pm_arm' and state == 'proven':
             points.append((0.6, _p('broker_arm', src=(link.get('pm_arm') or {}).get('kind') == 'segment'
                                    and 'Website' or 'Ansprechpartner')))
-        else:
+        elif state == 'proven':
             points.append((0.6, _p('broker_only')))
     elif link.get('broker_of'):
         b = link['broker_of']

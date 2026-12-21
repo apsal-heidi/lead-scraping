@@ -633,7 +633,7 @@ def apply(db, prep: Prepared, output: dict) -> dict:
                                                 'phone', 'phone_type', 'email')}, 'rejected', r, r['reason'])
 
     # lead updates: non-target website check, caretaker role, research status
-    lead = rows(db, 'SELECT excluded, exclusion_evidence, caretaker_check, research_status, broker, broker_link '
+    lead = rows(db, 'SELECT excluded, exclusion_evidence, caretaker_check, research_status, broker, broker_state, broker_link '
                     'FROM leads WHERE id=?', (lead_id,))[0]
     upd: dict = {'updated_at': t}
     website_broker = [w for w in website if w['verdict'] == 'broker_only']
@@ -643,6 +643,7 @@ def apply(db, prep: Prepared, output: dict) -> dict:
         link = json.loads(lead['broker_link'] or '{}')
         link['flag_evidence'] = {'quote': w['quote'], 'url': w['url']}
         upd['broker'] = lead['broker'] or 'website'
+        upd['broker_state'] = lead['broker_state'] or 'suspect'      # candidate only; broker.classify_state decides
         upd['broker_link'] = jdump(link)
     if website:
         w = website[0]

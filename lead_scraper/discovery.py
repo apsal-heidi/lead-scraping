@@ -1139,8 +1139,10 @@ def apply_cleanup(db, batch: str, fetch_impressum: bool = False, fetcher=None, o
             brk = brk or 'name'
         elif brk == 'name':
             brk = None
-        updates.append((rep, excl, cc, brk, core.now(), i))
-    db.executemany('UPDATE leads SET cluster_id=?, excluded=?, caretaker_check=?, broker=?, updated_at=? WHERE id=?',
+        # the name flag is a candidate only (21 Dec 2026): never `proven` here, broker.classify_state decides
+        bst = (r.get('broker_state') or 'suspect') if brk else None
+        updates.append((rep, excl, cc, brk, bst, core.now(), i))
+    db.executemany('UPDATE leads SET cluster_id=?, excluded=?, caretaker_check=?, broker=?, broker_state=?, updated_at=? WHERE id=?',
                    updates)
     db.commit()
     from lead_scraper import merge

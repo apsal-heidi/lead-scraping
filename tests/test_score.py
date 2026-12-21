@@ -385,7 +385,7 @@ def test_staff_contacts_never_count_for_access_or_best_contact(fx, role):
 def test_broker_that_is_vc_owned_is_tier_d(fx):
     fx.seg()
     fx.fact(14, {'ownership': 'vc_pe_owned', 'owner': 'Buena', 'source_type': 'news'})
-    fx.db.execute("UPDATE leads SET broker='name' WHERE id=?", ('L1',))
+    fx.db.execute("UPDATE leads SET broker='name', broker_state='proven' WHERE id=?", ('L1',))
     an = fx.an()
     assert an['tier'] == 'D' and an['tier_d'] == 'broker' and an['forced_c'] is None
 
@@ -623,13 +623,13 @@ def test_erp_alone_is_not_billing(fx):
 # ---------------------------------------------------------------- forced tier C (7 Dec 2026)
 def test_broker_forced_c_fit_kept(fx):
     fx.seg(); fx.meter('not_remote_readable')
-    fx.db.execute("UPDATE leads SET broker='name' WHERE id='L1'")
+    fx.db.execute("UPDATE leads SET broker='name', broker_state='proven' WHERE id='L1'")
     a = fx.an()
     assert a['tier'] == 'D' and a['tier_d'] == 'broker' and a['forced_c'] is None and a['fit'] >= 35
 
 
 def test_broker_tier_d_even_with_manager_name_and_any_relation(fx):
-    fx.db.execute("UPDATE leads SET broker='name', broker_relation='broker_sister_pm' WHERE id='L1'")
+    fx.db.execute("UPDATE leads SET broker='name', broker_state='proven', broker_relation='broker_sister_pm' WHERE id='L1'")
     assert fx.an()['tier'] == 'D'
 
 
@@ -790,3 +790,47 @@ def test_portfolio_single_normal_candidate_unchanged(fx):
     an = fx.an()
     assert an['units'] == 850 and an['fit'] == 7 and not an['portfolio_flag']
     assert 'unplausibel' not in an['research_gaps']
+
+
+# ---------------------------------------------------------------- broker state (21 Dec 2026)
+def test_suspect_broker_with_segment_scores_like_any_lead(fx):
+    fx.seg()
+    fx.billing('external_provider')                  # Fit >= 15 -> B
+    fx.db.execute("UPDATE leads SET broker='website', broker_state='suspect' WHERE id='L1'")
+    an = fx.an()
+    assert an['broker_state'] == 'suspect' and an['tier'] in ('A', 'B') and an['tier_d'] is None
+    fx.db.execute("UPDATE leads SET broker_state='proven' WHERE id='L1'")
+    an = fx.an()
+    assert an['broker_state'] == 'proven' and an['tier'] == 'D' and an['tier_d'] == 'broker'
+
+
+def test_suspect_broker_with_segment_only_is_c_and_keeps_kpis(fx):
+    fx.seg()
+    fx.db.execute("UPDATE leads SET broker='name', broker_state='suspect' WHERE id='L1'")
+    an = fx.an()
+    assert an['tier'] == 'C' and an['segments'] == ['WEG']
+
+
+def test_broker_flag_without_state_counts_as_suspect(fx):
+    fx.seg()
+    fx.db.execute("UPDATE leads SET broker='name' WHERE id='L1'")
+    an = fx.an()
+    assert an['broker_state'] == 'suspect' and an['tier'] != 'D'
+
+
+def test_suspect_without_segment_and_manager_signal_is_d_non_manager(fx):
+    fx.db.execute("UPDATE leads SET name='Schmidt Immobilienmakler', broker='name', broker_state='suspect' WHERE id='L1'")
+    an = fx.an()
+    assert an['tier'] == 'D' and an['tier_d'] == 'non_manager'
+
+
+def test_vc_owned_suspect_broker_is_forced_c(fx):
+    fx.seg()
+    fx.fact(14, {'ownership': 'vc_pe_owned', 'owner': 'Buena', 'source_type': 'news'})
+    fx.db.execute("UPDATE leads SET broker='name', broker_state='suspect' WHERE id='L1'")
+    an = fx.an()
+    assert an['tier'] == 'C' and an['forced_c'] == 'vc_pe_owned'
+
+
+def test_not_a_broker_has_no_state(fx):
+    assert fx.an()['broker_state'] is None

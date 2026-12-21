@@ -295,7 +295,8 @@ SEGMENT_TERMS = {
     'own_stock': r'genossenschaft|eigenbestand|eigenen? (wohnungs)?bestand|eigene[nrs]? (wohn|einheit)|unsere[nr]? wohnungen|wohnungsunternehmen|wohnungsbaugesellschaft|mitglieder|vermieter|bestand',
 }
 NONTARGET_TERMS = {
-    'broker_only': r'makler|verkauf|vermittlung|vermietung|immobilienvermittlung|kauf',
+    # strong words only (21 Dec 2026): a bare "Verkauf und Vermietung" quote no longer yields broker_only
+    'broker_only': r'makler|immobilienmakler|vermittlung|verkauf von|immobilienvermittlung',
     'commercial_only': r'gewerb|büro|einzelhandel|logistik|commercial|office',
     'cleaning_only': r'reinigung|cleaning|glasreinigung|unterhaltsreinigung',
     'metering_service': r'messdienst|ablese|ablesung|zähler|heizkostenabrechnung|submetering|heizkostenverteiler|verbrauchserfassung',

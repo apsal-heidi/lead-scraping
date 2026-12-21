@@ -397,6 +397,7 @@ def test_broker_website_flags_not_excludes(db):
     extract.extract_lead(db, 'L1', client=FakeClient(out), today=TODAY)
     lead = core.rows(db, 'SELECT * FROM leads')[0]
     assert lead['excluded'] is None and lead['broker'] == 'website'
+    assert lead['broker_state'] == 'suspect'                   # candidate only, never proven here (21 Dec 2026)
     ev = json.loads(lead['broker_link'])['flag_evidence']
     assert 'Makler für Verkauf' in ev['quote'] and ev['url'] == 'https://muster.de/ueber'
 

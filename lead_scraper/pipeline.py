@@ -523,9 +523,11 @@ def context_missing(db, lead, round_: int = 1) -> list[int]:
 
 
 def forced_c(db, lead) -> str | None:
-    row = core.rows(db, 'SELECT broker FROM leads WHERE id=?', (lead['id'],))[0]
+    """Light Deep round (7b). Suspect brokers (flag without clear proof, 21 Dec 2026) get it first; proven brokers
+    are tier D and are not researched (None)."""
+    row = core.rows(db, 'SELECT broker, broker_state FROM leads WHERE id=?', (lead['id'],))[0]
     if row['broker']:
-        return 'broker'
+        return None if row['broker_state'] == 'proven' else 'broker'
     for r in core.rows(db, "SELECT value_json FROM facts WHERE lead_id=? AND kpi=14 AND status='found' "
                            "AND COALESCE(historical, 0)=0", (lead['id'],)):
         if json.loads(r['value_json']).get('ownership') == 'vc_pe_owned':
@@ -900,9 +902,25 @@ def deep_pool(db, batch, limit=None, order=None, rerun=False, skip=None):
     if order not in (None, 'priority'):
         raise ValueError(f'unknown deep order {order!r}')
     stored_tier = {r['lead_id']: r['tier'] for r in core.rows(db, 'SELECT lead_id, tier FROM scores')}
+    # a suspect broker (21 Dec 2026) with stored tier D: the stored tier is stale (scored with the flag), so the fresh
+    # in-memory tier decides (nothing written); a proven broker stays out
+    suspects = {r['id'] for r in core.rows(db, "SELECT id FROM leads WHERE broker IS NOT NULL AND broker != '' "
+                                               "AND COALESCE(broker_state, '') != 'proven'")}
+    fresh: dict[str, dict] = {}
+
+    def fresh_of(lid):
+        if lid not in fresh:
+            from lead_scraper import score
+            an = score.analyse(db, lid)
+            fresh[lid] = {'tier': an['tier'], 'fit': an['fit'], 'access': an['access']}
+        return fresh[lid]
+
+    def tier_of(lid):
+        t = stored_tier.get(lid)
+        return fresh_of(lid)['tier'] if t == 'D' and lid in suspects else t
     if order is None and not rerun:          # tier D needs no Deep research (8 Dec 2026): skipped when scored D
         pool = [l for l in _leads(db, batch, status='qualify_done', skip=skip) + _deep_unfinished(db, batch, skip)
-                if stored_tier.get(l['id']) != 'D']
+                if tier_of(l['id']) != 'D']
         return pool[:int(limit)] if limit else pool
     pool = _leads(db, batch, status='qualify_done', skip=skip)
     if rerun:
@@ -915,14 +933,13 @@ def deep_pool(db, batch, limit=None, order=None, rerun=False, skip=None):
 
         def key(l):
             sc = stored.get(l['id'])
-            if not sc or sc['tier'] is None:
-                sc = score.analyse(db, l['id'])
-                sc = {'tier': sc['tier'], 'fit': sc['fit'], 'access': sc['access']}
+            if not sc or sc['tier'] is None or (sc['tier'] == 'D' and l['id'] in suspects):
+                sc = fresh_of(l['id'])
             return (score.TIER_ORDER.get(sc['tier'], 9), -(sc['fit'] or 0), -(sc['access'] or 0), l['id'])
         pool.sort(key=key)
         pool = [l for l in pool if key(l)[0] != score.TIER_ORDER['D']]      # tier D: no Deep research
     else:
-        pool = [l for l in pool if stored_tier.get(l['id']) != 'D']
+        pool = [l for l in pool if tier_of(l['id']) != 'D']
         pool.sort(key=lambda l: l['id'])
     return pool[:int(limit)] if limit else pool
 
@@ -966,6 +983,7 @@ def step_deep(db, batch, limit=None, workers=8, guard=None, retry_failed=False, 
            'with_new_pages': sum(1 for r in res if r.get('new_pages'))}
     if stages is not None:
         out['stages_seconds'] = stages
+    out['brokers'] = broker_after_deep(db, [r['id'] for r in done])
     if guard is not None:
         out['guard'] = guard.report()
     if todo:                                             # all leads of the run have channels now: shared-number rule
@@ -973,6 +991,21 @@ def step_deep(db, batch, limit=None, workers=8, guard=None, retry_failed=False, 
         out['phone_guard'] = phone_repair.safety_net(db, batch)
         out['site'] = step_site(db, batch)               # own-site pages stored by Deep -> website write-back
     return out
+
+
+def broker_after_deep(db, ids) -> dict:
+    """Step 6b again after Deep (21 Dec 2026): the website check can set the broker flag in the Deep pass, and Deep adds
+    facts that change the state (a segment found makes a proven broker a suspect). Relation and state for every flagged
+    lead of the run, then a rescore of those leads (the tier depends on the state)."""
+    from lead_scraper import broker, score
+    ids = [r['id'] for i in ids for r in core.rows(db, "SELECT id FROM leads WHERE id=? AND broker IS NOT NULL AND broker != ''", (i,))]
+    if not ids:
+        return {'brokers': 0}
+    res = broker.run(db, ids)
+    for i in ids:
+        score.score_lead(db, i, commit=False)
+    db.commit()
+    return res
 
 
 def step_site(db, batch, dry_run=False, workers=4):

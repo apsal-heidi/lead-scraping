@@ -176,6 +176,9 @@ def test_process_and_idempotent(tmp_path):
     assert rep['excluded_by_reason'] == {'closed': 1}
     assert rep['caretaker_flags'] == 1 and rep['kept'] == 3 and rep['broker_flags'] == 1
     rows = {r['id']: r for r in core.rows(db, 'SELECT * FROM leads')}
+    brk = rows[core.ident('overture', 'o3')]
+    assert brk['broker'] == 'name' and brk['broker_state'] == 'suspect'       # name flag = candidate, never proven here
+    assert rows[core.ident('overture', 'o2')]['broker_state'] is None
     l1 = rows[core.ident('overture', 'o1')]
     assert l1['website'] == 'https://www.mueller-hv.de' and l1['state'] == 'Hamburg' and l1['wave'] == 'pilot'
     assert json.loads(l1['source_ids'])[0]['id'] == 'o1'

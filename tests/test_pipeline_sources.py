@@ -64,11 +64,12 @@ def test_deep_rounds_skip_or_reuse_pages_already_held(tmp_path, monkeypatch):
 
 
 
-def _deep_setup(tmp_path, monkeypatch, broker=None, missing=(5, 1)):
+def _deep_setup(tmp_path, monkeypatch, broker=None, missing=(5, 1), state=None):
     from lead_scraper import core, crawl, extract, linkedin, pipeline, search
     dbp = tmp_path / 'd.sqlite'
     db = core.connect(dbp)
-    db.execute("INSERT INTO leads(id,name,website,broker) VALUES('L1','Muster','https://muster.de',?)", (broker,))
+    db.execute("INSERT INTO leads(id,name,website,broker,broker_state) VALUES('L1','Muster','https://muster.de',?,?)",
+               (broker, state))
     db.commit()
     connect = core.connect
     monkeypatch.setattr(core, 'connect', lambda *a, **k: connect(dbp))
@@ -111,6 +112,51 @@ def test_forced_c_broker_gets_one_light_round(tmp_path, monkeypatch):
     assert asked == [(1, [5, 8, 14, 16])]
 
 
+def test_light_round_for_suspects_only(tmp_path, monkeypatch):
+    pipeline, lead, asked = _deep_setup(tmp_path, monkeypatch, broker='website', missing=(5, 1, 2, 8), state='suspect')
+    assert pipeline.deep_lead(lead)['forced_c'] == 'broker'
+    assert asked == [(1, [5, 8, 14, 16])]
+
+
+def test_no_light_round_for_proven_broker(tmp_path, monkeypatch):
+    pipeline, lead, asked = _deep_setup(tmp_path, monkeypatch, broker='website', missing=(5, 1, 2, 8), state='proven')
+    assert pipeline.deep_lead(lead)['forced_c'] is None          # proven is tier D: the pool never selects it, no light round
+
+
+def test_broker_after_deep_sets_state_and_rescores(tmp_path):
+    from lead_scraper import core, pipeline
+    from test_score import Fx
+    f = Fx(tmp_path / 'ad.sqlite')
+    f.lead('L1', name='Schmidt Immobilienmakler', broker='name', broker_state='proven')
+    f.lead('L2', name='Muster Hausverwaltung')
+    f.seg(lead='L1')                                      # Deep found a segment: a proven broker becomes a suspect
+    f.db.commit()
+    assert pipeline.broker_after_deep(f.db, ['L1', 'L2'])['brokers'] == 1
+    row = core.rows(f.db, "SELECT l.broker_state, s.tier FROM leads l JOIN scores s ON s.lead_id=l.id WHERE l.id='L1'")[0]
+    assert row['broker_state'] == 'suspect' and row['tier'] == 'C'
+    assert f.db.execute("SELECT count(*) FROM scores WHERE lead_id='L2'").fetchone()[0] == 0
+    assert pipeline.broker_after_deep(f.db, ['L2']) == {'brokers': 0}
+
+
+def test_deep_pool_takes_former_d_suspect_with_fresh_tier_c(tmp_path):
+    from lead_scraper import pipeline, score
+    f = _prio_db(tmp_path)
+    # S1: suspect, segment found, stored tier D (stale, scored with the flag); P1: proven, stored D; S2: suspect, still non-manager
+    for lid, name, seg, st in (('s1', 'Iota Makler', True, 'suspect'), ('p1', 'Kappa Makler', True, 'proven'),
+                               ('s2', 'Lambda Makler', False, 'suspect')):
+        f.lead(lid, name=name, research_status='qualify_done', broker='website', batch='hamburg')
+        f.db.execute('UPDATE leads SET broker_state=? WHERE id=?', (st, lid))
+        if seg:
+            f.seg(lead=lid)
+        f.db.execute("INSERT INTO scores(lead_id, tier, fit, access) VALUES(?, 'D', 0, 0)", (lid,))
+    f.db.commit()
+    ids = [l['id'] for l in pipeline.deep_pool(f.db, 'hamburg')]
+    assert 's1' in ids and 'p1' not in ids and 's2' not in ids
+    pr = [l['id'] for l in pipeline.deep_pool(f.db, 'hamburg', order='priority')]
+    assert 's1' in pr and 'p1' not in pr and 's2' not in pr
+    assert f.db.execute("SELECT tier FROM scores WHERE lead_id='s1'").fetchone()[0] == 'D'     # nothing written
+
+
 # ---------------------------------------------------------------- priority deep run (8 Dec 2026)
 def _prio_db(tmp_path):
     from lead_scraper import core, score
@@ -130,6 +176,7 @@ def _prio_db(tmp_path):
         f.lead(lid, name=name, research_status=st, broker=br, batch='hamburg')
         if seg:
             f.seg(lead=lid)
+    f.db.execute("UPDATE leads SET broker_state='proven' WHERE id='k1'")       # proven broker: tier D
     f.fact(5, {'setup': 'not_remote_readable'}, lead='a1')
     f.fact(5, {'setup': 'not_remote_readable'}, lead='a2')
     f.billing('external_provider', lead='a2')

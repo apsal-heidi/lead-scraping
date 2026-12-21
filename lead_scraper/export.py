@@ -529,6 +529,9 @@ def context_cells(an: dict) -> list:
     if cx.get('broker'):
         sis = link.get('sister') or {}
         broker = cx.get('broker_relation') or 'broker'
+        if (cx.get('broker_state') or 'suspect') == 'suspect':       # flag without clear proof (21 Dec 2026)
+            broker = ('kein Verwalter nachgewiesen, Makler-Hinweis unklar' if an.get('tier_d') == 'non_manager'
+                      else 'Makler-Hinweis, nicht bestätigt') + f' ({broker})'
         if sis:
             broker += ': ' + ' | '.join(x for x in (sis.get('name'), sis.get('website'), sis.get('city'),
                                                     sis.get('lead_id') and f"Lead {sis['lead_id']}") if x)

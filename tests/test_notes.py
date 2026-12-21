@@ -227,3 +227,31 @@ def test_old_static_page_point(fx):
     text = notes.call_notes(fx.db, 'L1', TODAY)
     assert lines(text)[1] == '• Seite über 5 Jahre nicht geändert (Leistungen, 05/2017), bitte prüfen: Segment'
     assert score.analyse(fx.db, 'L1', TODAY)['segments'] == ['WEG']          # still scored
+
+
+# ---------------------------------------------------------------- broker notes per state (21 Dec 2026)
+def _flag(fx, state, quote='Wir sind Ihr Makler'):
+    import json
+    fx.db.execute("UPDATE leads SET broker='website', broker_state=?, broker_relation='broker_only', broker_link=? WHERE id='L1'",
+                  (state, json.dumps({'flag_evidence': {'quote': quote, 'url': 'https://muster-hv.de/'}})))
+
+
+def test_note_proven_broker(fx):
+    _flag(fx, 'proven')
+    assert '• Makler (nur Maklertätigkeit laut Website)' in notes.call_notes(fx.db, 'L1', TODAY)
+
+
+def test_note_suspect_broker_in_tier_abc(fx):
+    fx.seg()
+    _flag(fx, 'suspect')
+    text = notes.call_notes(fx.db, 'L1', TODAY)
+    assert '• Makler-Hinweis, nicht bestätigt: Website, „Wir sind Ihr Makler“' in text
+    assert 'nur Maklertätigkeit' not in text
+
+
+def test_note_suspect_broker_in_d_non_manager(fx):
+    fx.db.execute("UPDATE leads SET name='Schmidt Immobilienmakler' WHERE id='L1'")
+    _flag(fx, 'suspect')
+    text = notes.call_notes(fx.db, 'L1', TODAY)
+    assert '• Kein Verwalter nachgewiesen, Makler-Hinweis unklar' in text
+    assert 'nicht bestätigt' not in text

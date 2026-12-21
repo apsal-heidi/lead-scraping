@@ -186,7 +186,7 @@ def test_other_contacts_column():
 
 def test_full_view_context_columns(fx):
     import json
-    fx.db.execute("UPDATE leads SET broker='website', broker_relation='broker_sister_pm', broker_link=? WHERE id='L1'",
+    fx.db.execute("UPDATE leads SET broker='website', broker_state='proven', broker_relation='broker_sister_pm', broker_link=? WHERE id='L1'",
                   (json.dumps({'sister': {'lead_id': 'S1', 'name': 'Schmidt HV GmbH', 'website': 'https://s-hv.de',
                                           'city': 'Hamburg'}}),))
     fx.fact(14, {'ownership': 'vc_pe_owned', 'owner': 'Buena', 'source_type': 'news', 'publisher': 'KPMG Law'},
@@ -581,3 +581,17 @@ def test_listed_contacts_staff_only_without_direct_decision_maker():
     an = _direct_an([(f'P{i}', 'building_manager', 'Objektbetreuer', False) for i in range(4)]
                     + [(f'S{i}', 'staff', 'x', True) for i in range(4)])
     assert len(names(an)) == 5
+
+
+def test_context_cells_broker_text_per_state(fx):
+    from lead_scraper import score
+    fx.seg()
+    fx.db.execute("UPDATE leads SET broker='website', broker_state='suspect', broker_relation='broker_only' WHERE id='L1'")
+    assert export.context_cells(score.analyse(fx.db, 'L1', TODAY))[5].startswith('Makler-Hinweis, nicht bestätigt (broker_only)')
+    fx.db.execute("UPDATE leads SET broker_state='proven' WHERE id='L1'")
+    assert export.context_cells(score.analyse(fx.db, 'L1', TODAY))[5] == 'broker_only'
+    fx.db.execute("UPDATE leads SET broker_state='suspect' WHERE id='L1'")
+    fx.db.execute("DELETE FROM facts")
+    fx.db.execute("UPDATE leads SET name='Muster Makler GmbH' WHERE id='L1'")
+    an = score.analyse(fx.db, 'L1', TODAY)
+    assert an['tier_d'] == 'non_manager' and export.context_cells(an)[5].startswith('kein Verwalter nachgewiesen, Makler-Hinweis unklar')

@@ -21,8 +21,8 @@ from lead_scraper.discovery import MGMT_TERM_RX, fold
 LABELS = ('property_manager', 'broker', 'not_property_manager', 'unclear')
 EXCLUDE = {'not_property_manager': 'not_property_manager_name'}   # broker: flag only (7 Dec 2026)
 CHUNK = 50
-# A broker label needs sales wording in the name itself; "X Immobilien" alone is never enough.
-BROKER_WORDS = re.compile(r'makler|vermittl|verkauf|vermarktung|brokerage|\bagent|engel\s*&\s*v|von poll|re/?max|century\s?21|dahler|mcmakler|homeday', re.I)
+# A broker label needs a strong broker word in the name itself (21 Dec 2026: not vermittl/verkauf/agent alone); "X Immobilien" alone is never enough.
+BROKER_WORDS = re.compile(r'makler|immobilienvermittlung|brokerage|engel\s*&\s*v|von poll|re/?max|century\s?21|dahler|mcmakler|homeday', re.I)
 # The word that shows another business must be in the name and must not be a real-estate,
 # developer or generic word (those stay unclear and go to the website check).
 # "Haus" counts only on its own or as Haus-/Hausverwaltung/Hausverwalter(-en), not inside Rathaus, Autohaus, ... (10 Dec 2026).
@@ -37,7 +37,7 @@ INSTRUCTIONS = """You label German company names from a map listing (category fr
 Labels:
 - property_manager: name says it manages flats/buildings (Verwaltung, Hausverwaltung, Wohnungsbau,
   Genossenschaft, Bewirtschaftung, Property Management) or is a housing company.
-- broker: name clearly says it only sells or lets (Makler, Immobilienvermittlung, "Kauf & Verkauf",
+- broker: name clearly says it only sells or lets (Makler, Immobilienvermittlung,
   a brokerage franchise such as Engel & Völkers, von Poll, RE/MAX, Century 21, Dahler, McMakler, Homeday).
 - not_property_manager: clearly not a real-estate company at all (fashion, shop, restaurant, lawyer,
   architect, bank, insurance, software, construction trade, photographer, ...).
@@ -108,6 +108,7 @@ def apply(db, labels: dict[str, str]) -> None:
                    (lab, excl, excl, f'name classifier: {lab}' if excl else None, core.now(), lid))
         if lab == 'broker':                  # kept and flagged; an old broker exclusion is lifted
             db.execute("UPDATE leads SET broker=COALESCE(broker, 'name_classifier'), "
+                       "broker_state=CASE WHEN broker_state IS NULL THEN 'suspect' ELSE broker_state END, "
                        "excluded=CASE WHEN excluded='broker_name' THEN NULL ELSE excluded END, "
                        "exclusion_evidence=CASE WHEN excluded='broker_name' THEN NULL ELSE exclusion_evidence END "
                        "WHERE id=?", (lid,))

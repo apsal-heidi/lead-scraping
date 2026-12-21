@@ -687,7 +687,7 @@ def context_summary(an: dict) -> dict:
         pass
     return {'digital': dig[0] if dig else None, 'digital_all': dig, 'cities': cities, 'hq': hq if rel == 'same' else None, 'parent': parent,
             'other_cities': other, 'owner': owner,
-            'events': events, 'broker': lead.get('broker'), 'broker_relation': lead.get('broker_relation'),
+            'events': events, 'broker': lead.get('broker'), 'broker_state': broker_state(lead), 'broker_relation': lead.get('broker_relation'),
             'broker_link': link}
 
 
@@ -707,10 +707,19 @@ def forced_c(an: dict) -> str | None:
     return None
 
 
+def broker_state(lead: dict) -> str | None:
+    """None (not a broker) | 'proven' | 'suspect'. A lead with the broker flag but no state yet counts as suspect
+    until broker.classify_state has run (21 Dec 2026): only clear proof sends a broker to tier D."""
+    if not lead.get('broker'):
+        return None
+    return 'proven' if lead.get('broker_state') == 'proven' else 'suspect'
+
+
 def tier_d_reason(an: dict) -> str | None:
-    """Tier D (8 Dec 2026): brokers (any relation), and leads that are not property managers (do not look
-    like one and no segment found). A VC/PE-owned lead stays C unless it is also a broker (broker wins)."""
-    if an['lead'].get('broker'):
+    """Tier D (8 Dec 2026; changed 21 Dec 2026): brokers with clear proof (state `proven`), and leads that are not
+    property managers (do not look like one and no segment found). A suspect broker is scored like any lead.
+    A VC/PE-owned lead stays C unless it is a proven broker (broker wins)."""
+    if broker_state(an['lead']) == 'proven':
         return 'broker'
     if not an['segments'] and not likely_manager(an['lead'], an.get('dir_member', False)):
         return 'non_manager'
@@ -719,8 +728,9 @@ def tier_d_reason(an: dict) -> str | None:
 
 def _tier(an: dict) -> None:
     seg = bool(an['segments'])
-    broker = bool(an['lead'].get('broker'))
-    an['forced_c'] = None if broker else forced_c(an)          # a broker that is also VC/PE-owned stays tier D
+    proven = broker_state(an['lead']) == 'proven'
+    an['broker_state'] = broker_state(an['lead'])
+    an['forced_c'] = None if proven else forced_c(an)          # a proven broker that is also VC/PE-owned stays tier D
     an['tier_d'] = None if an['forced_c'] else tier_d_reason(an)
     if an['forced_c']:
         an['tier'] = 'C'

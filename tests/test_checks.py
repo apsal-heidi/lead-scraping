@@ -1,7 +1,7 @@
 """Offline tests for lead_scraper.checks (quote location, slicing and the PLAN section 6 rules)."""
 from datetime import date
 
-from lead_scraper.checks import (Ctx, Page, canon_erp, check_contact, check_fact, check_output, dates_in, locate,
+from lead_scraper.checks import (NONTARGET_TERMS, Ctx, Page, canon_erp, check_contact, check_fact, check_output, dates_in, locate,
                                  numbers_in, slice_unit, unit_words)
 
 TODAY = date(2026, 12, 2)
@@ -677,3 +677,15 @@ def test_kpi_patterns_are_lowercase_so_case_free_matching_is_exact():
         assert not any(c.isupper() for c in re.sub(r'\\.', '', rx.pattern))
     assert extract.kpi_score('HEIZKOSTEN und Betriebskosten, 120 Wohnungen') == \
         extract.kpi_score('heizkosten und betriebskosten, 120 wohnungen') > 0
+
+
+def test_broker_only_needs_strong_words():
+    import re
+    rx = re.compile(NONTARGET_TERMS['broker_only'], re.I)
+    assert not rx.search('Verkauf und Vermietung') and not rx.search('Kauf, Vermietung und Beratung')
+    assert rx.search('Immobilienmakler') and rx.search('Wir sind Ihr Makler') and rx.search('Immobilienvermittlung')
+    assert rx.search('Verkauf von Eigentumswohnungen')
+    p = page(b1='Verkauf und Vermietung von Wohnungen.')
+    acc, rej = check_output({'facts': [], 'contacts': [],
+                             'website_check': wc('broker_only', 'p1:b1', 'Verkauf und Vermietung')}, ctx(p))
+    assert not [a for a in acc if a['type'] == 'website'] and any('no broker_only wording' in r['reason'] for r in rej)
