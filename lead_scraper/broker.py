@@ -185,7 +185,8 @@ def run_lead(db, lead_id: str, commit: bool = True) -> dict:
         back = rows(db, 'SELECT broker_link FROM leads WHERE id=?', (sister['lead_id'],))
         blink = json.loads((back[0]['broker_link'] if back else None) or '{}')
         blink['broker_of'] = {'lead_id': lead_id, 'name': lead['name'], 'website': lead.get('website'),
-                              'city': lead.get('city'), 'evidence': sister['evidence'], 'url': sister['url']}
+                              'city': lead.get('city'), 'evidence': sister['evidence'], 'url': sister['url'],
+                              'source': sister['source']}
         db.execute('UPDATE leads SET broker_link=? WHERE id=?', (jdump(blink), sister['lead_id']))
     db.execute('UPDATE leads SET broker_relation=?, broker_link=?, updated_at=? WHERE id=?',
                (relation, jdump(link), now(), lead_id))
@@ -202,6 +203,19 @@ def run(db, lead_ids) -> dict:
     return {'brokers': len(res), **{k: sum(r['relation'] == k for r in res)
                                     for k in ('broker_pm_arm', 'broker_sister_pm', 'broker_only')},
             'proven': sum(r['state'] == 'proven' for r in res), 'suspect': sum(r['state'] == 'suspect' for r in res)}
+
+
+def own_page_term(db, lead_id: str) -> bool:
+    """Sister rule (b): a non-boilerplate management term on the lead's OWN pages (OWN_KINDS only; impressum,
+    privacy, news, job, search and pdf pages never count; blocks with referral/boilerplate or job wording are skipped)."""
+    for p in rows(db, 'SELECT kind, blocks_json FROM pages WHERE lead_id=?', (lead_id,)):
+        if p['kind'] not in OWN_KINDS:
+            continue
+        for b in json.loads(p['blocks_json'] or '[]'):
+            t = b['text']
+            if TERM.search(t) and not EXC.search(t) and not JOBS.search(t):
+                return True
+    return False
 
 
 def evaluate_state(db, lead_id: str) -> dict:

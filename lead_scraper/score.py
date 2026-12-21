@@ -340,6 +340,7 @@ def analyse(db, lead_id: str, today: date | None = None) -> dict:
     an['status'] = {k: kpi_status(an, k) for k in range(1, 12)}
     _gaps(an)
     an['dir_member'] = bool(rows(db, "SELECT 1 FROM facts WHERE lead_id=? AND pass='directory' LIMIT 1", (lead_id,)))
+    an['sister_codes'] = [] if an['segments'] else sister_codes(db, lead, contacts)   # only matters without a segment
     _tier(an)
     an['hq'] = hq_fact(lead, rows(db, "SELECT id, url, kind, page_date, blocks_json FROM pages WHERE lead_id = ? "
                                   "AND (kind = 'impressum' OR url LIKE '%impressum%')", (lead_id,)))
@@ -691,11 +692,38 @@ def context_summary(an: dict) -> dict:
             'broker_link': link}
 
 
-def likely_manager(lead: dict, dir_member: bool) -> bool:
+def sister_codes(db, lead: dict, contacts: list[dict] | None = None) -> list[str]:
+    """Sister rule (21 Dec 2026): evidence codes that make the linked sister of a broker a likely manager.
+    Only a lead whose broker_link has `broker_of` is looked at (else []). Codes: 'own_site' (firm named next to relation
+    wording on the broker's own page), 'own_term' (non-boilerplate management term on the sister's own pages),
+    'building_manager' (contact with that role). Address-, phone-, domain- and owner-only matches give no code.
+    Cheap: the contact list is reused; the pages are read only for a `match` sister without a code so far."""
+    try:
+        link = json.loads(lead.get('broker_link') or '{}')
+    except (TypeError, ValueError):
+        return []
+    bo = link.get('broker_of') if isinstance(link, dict) else None
+    if not bo:
+        return []
+    codes = []
+    if (bo.get('source') or ('own_site' if bo.get('url') else 'match')) == 'own_site':   # older links carry no source: a page url means own_site
+        codes.append('own_site')
+    if contacts is None:
+        contacts = _load_contacts(db, lead['id'])
+    if any(_role(c) == 'building_manager' for c in contacts):
+        codes.append('building_manager')
+    from .broker import own_page_term
+    if own_page_term(db, lead['id']):
+        codes.append('own_term')
+    return codes
+
+
+def likely_manager(lead: dict, dir_member: bool, sister: bool = False) -> bool:
     """Looks like a property manager: category, association member, management term in the name,
-    or name classifier (same rule as pipeline._likely_split)."""
+    name classifier (same rule as pipeline._likely_split), or sister of a broker with management evidence (`sister`,
+    from sister_codes)."""
     from .discovery import MGMT_TERM_RX, fold
-    return bool(lead.get('category') in MANAGER_CATEGORIES or dir_member
+    return bool(sister or lead.get('category') in MANAGER_CATEGORIES or dir_member
                 or MGMT_TERM_RX.search(fold(lead.get('name') or '')) or lead.get('name_label') == 'property_manager')
 
 
@@ -721,7 +749,7 @@ def tier_d_reason(an: dict) -> str | None:
     A VC/PE-owned lead stays C unless it is a proven broker (broker wins)."""
     if broker_state(an['lead']) == 'proven':
         return 'broker'
-    if not an['segments'] and not likely_manager(an['lead'], an.get('dir_member', False)):
+    if not an['segments'] and not likely_manager(an['lead'], an.get('dir_member', False), bool(an.get('sister_codes'))):
         return 'non_manager'
     return None
 

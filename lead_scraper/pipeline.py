@@ -906,6 +906,9 @@ def deep_pool(db, batch, limit=None, order=None, rerun=False, skip=None):
     # in-memory tier decides (nothing written); a proven broker stays out
     suspects = {r['id'] for r in core.rows(db, "SELECT id FROM leads WHERE broker IS NOT NULL AND broker != '' "
                                                "AND COALESCE(broker_state, '') != 'proven'")}
+    # a linked sister of a broker (21 Dec 2026, sister rule): stored D non_manager is stale when it has own-page evidence,
+    # so it is judged by its fresh in-memory tier as well (suspects set doubles as "fresh tier decides")
+    suspects |= {r['id'] for r in core.rows(db, "SELECT id FROM leads WHERE broker_link LIKE '%\"broker_of\"%'")}
     fresh: dict[str, dict] = {}
 
     def fresh_of(lid):
