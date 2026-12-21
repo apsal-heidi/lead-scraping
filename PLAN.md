@@ -55,7 +55,7 @@ Work runs in two stages, in this order:
 | Exclusions | One list, used everywhere (4.3): metering competitors, cleaning firms, commercial-only managers, closed businesses, and businesses that are not property managers at all (e.g. a fashion showroom filed under real estate). Managers with both apartments and commercial property are kept. Caretakers are kept and flagged, decided case by case. |
 | Research order | Collect and filter first, then research. The Deep pass runs on **every** non-excluded lead, in wave order, not Fit order. The budget is a safety stop only. |
 | Scores | Fit and Access (2.4). Fit order: meters read in person > contract end > billing method > rest. Tender = weakest contract-end signal (2 points). Billing: external 15 > mixed 12 > in-house 10; ERP named +5 (KPI 8b, 3 Dec 2026). Contract "hot" window: 12 months. Association scores once (VDIV 5, other 2); all memberships shown. Fit capped at 100. Tier A needs meters read in person or a contract signal. Access targets the **person with the most decision power we can reach directly** (8 Dec 2026), one best contact per type, no size dependence. |
-| Brokers (7 Dec 2026) | No longer excluded. Kept, flagged, checked for an own management arm or a sister management firm, and always tier D (2.4; was C until 8 Dec 2026). A sister management firm is its own lead, scored normally; both rows show the relation. |
+| Brokers (7 Dec 2026; changed 21 Dec 2026) | No longer excluded. Kept and flagged. A broker is tier D only with clear proof (state `proven`, 2.4). A flagged lead without clear proof is `suspect`: it is researched and scored like any other lead, and can reach tier B or C. A sister management firm is its own lead, scored normally; both rows show the relation. |
 | KPIs added (7 Dec 2026) | Digitalisation affinity (12), cities active (13), ownership (14), legal history (15). Flags, fields and call notes only: **0 Fit points**. A lead owned by a **VC- or private-equity-funded acquirer** (Buena, Theo, Erste Hausverwaltung/Odevo, COTINGA, …) is always tier C: these owners usually buy metering by tender, which Heidi doesn't want. Research for these KPIs is not limited to the company's own site: news, trade media and business pages count, always cited (2.2). |
 | Call notes | Per lead, in German: only valid, lead-specific points worth knowing before a call, built from evidence. No scripted sentences, no generic points, no fixed order (2.5). |
 
@@ -208,17 +208,29 @@ Notes on Fit:
 **Tiers (rule-based):**
 
 **Forced tier C** (7 Dec 2026): leads owned by a VC- or private-equity-funded acquirer (KPI 14
-`vc_pe_owned`) are always tier C, even with meter or contract signals. **Tier D** (8 Dec 2026):
-brokers (flag B, whatever the relation) and non-managers, below C; they get the same light Deep
+`vc_pe_owned`) are always tier C, even with meter or contract signals. **Tier D** (8 Dec 2026; changed 21 Dec 2026):
+brokers with clear proof (state `proven`) and non-managers, below C; they get the same light Deep
 pass as forced C and are researched last. Fit is still computed for sorting. A broker's sister management firm is its own
 lead and is tiered normally.
+
+**Broker state** (21 Dec 2026): a broker flag is a note, not a verdict. `leads.broker_state` is `proven` or `suspect`
+(NULL = not a broker); `broker_evidence` stores the evidence codes and the rule version. A lead is `proven` only
+when there is no management evidence (no KPI 1, 2 or 8 found, no building manager contact, no management term on
+its own pages), its own pages were read (at least 1,500 characters of text), and there is a strong broker word
+(Makler, Immobilienvermittlung, a brokerage brand) in the name or the website quote, or a weaker quote and no
+"Verwaltung" wording on its own pages (rule R9, evaluated 21 Dec 2026 on 150 hand-labelled leads: precision 80 of 80,
+recall 83 %). Every other flagged lead is `suspect`: it is scored without the flag (so it can be A, B or C, and
+may reach B only when its Fit earns it and the management label was verified in the research), gets the light Deep
+round (KPIs 5, 7, 8; 5.1 step 7b) first, and stays in D with all its KPIs and a "Makler-Hinweis unklar" note only if
+no management is shown after the research rounds. The state is recomputed after every step that can change the
+evidence; `proven` falls back to `suspect` when management evidence appears later.
 
 | Tier | Rule |
 |---|---|
 | **A** | Not forced C, segment found **and** either meters read in person (`not_remote_readable`) **or** a contract signal (ends in under 12 months, or `switch_intent`) |
 | **B** | Not forced C, segment found, Fit ≥ 15, not A |
 | **C** | Everything else, including segment not found and VC/PE-owned leads |
-| **D** | Brokers, and leads that are not property managers (no management signal in category, name or association list, and no segment found) (8 Dec 2026) |
+| **D** | Brokers with clear proof (state `proven`), and leads that are not property managers (no management signal in category, name or association list, and no segment found); suspect brokers that stay unclear after the research rounds (8 Dec 2026; changed 21 Dec 2026) |
 
 Expect a small A tier: in Berlin only ~2% had a meter-reading signal and under 1% a contract
 signal. Most leads sit in B or C until sales fills the gaps on calls.
@@ -470,8 +482,9 @@ honest User-Agent.
    (e.g. "XY Immobilien" that only sells, or only manages offices) are caught by the website
    check in the Qualify pass (5.1 step 5).
 
-   **Brokers (Makler) are kept** (7 Dec 2026), flagged `broker`, and always tier D (2.4, 8 Dec 2026). The
-   Qualify pass checks for an own management arm or a sister management firm (5.1 step 6b).
+   **Brokers (Makler) are kept** (7 Dec 2026) and flagged `broker`. The flag is a note, not an exclusion: state
+   `proven` (clear proof, tier D) or `suspect` (researched like any lead; 2.4, changed 21 Dec 2026). Evidence is stored
+   in `broker_evidence`. The Qualify pass checks for an own management arm or a sister management firm (5.1 step 6b).
 
    **Caretaker firms (Hausmeisterservice) are kept, flagged `caretaker_check`.** Some also manage
    buildings, or coordinate meter-reading access. The Qualify pass records which, and sales or the
@@ -613,7 +626,11 @@ scores, and sales decides whom to filter.
    firm from the Impressum or footer, or another lead with the same owner or managing director,
    phone, address or domain (`broker_sister_pm`, linked both ways, with the sister firm's name,
    website, city and evidence). Otherwise `broker_only`. A sister firm not yet in the database is
-   added as a lead (source `broker_sister`).
+   added as a lead (source `broker_sister`). Changed 21 Dec 2026: this step also sets the broker state
+   (`proven` | `suspect`, rule R9, 2.4) from the stored evidence; an own management arm (KPI 2 found or a building
+   manager contact) makes the lead `suspect`. The step runs after the Qualify pass and again after every Deep
+   round, because the broker flag can be set later by the website check (until 21 Dec 2026 it ran once, so 552 leads
+   flagged in the Deep pass never got a relation).
 6c. **Code-only signals from the crawled pages** (no model call): digitalisation wording and tools
    (KPI 12), parent or owner wording in the Impressum (KPI 14, matched against the acquirer list,
    4.2), branch addresses (KPI 13).
@@ -716,7 +733,9 @@ scores, and sales decides whom to filter.
        the cap (measured 7 Dec 2026: cap 1 → 2 searches, 2 → 3, 3 → 4); gpt-6-luna keeps to it. Each
        search costs $0.01 plus its content tokens, so the caps are set from the 33-lead test.
      - **Forced tier C and tier D leads** (VC/PE-owned, brokers, non-managers, 2.4) get a lighter gap call: only the broker
-       relation, ownership and the metering KPIs, with a lower cap. No lead is skipped.
+       relation, ownership and the metering KPIs, with a lower cap. No lead is skipped. Changed 21 Dec 2026: suspect
+       brokers (2.4) get this light round first; the Deep pool selects them by their fresh tier (scored without the
+       flag), not by the stored tier D, so a former tier D suspect that now scores A, B or C is researched.
    - **7c. LinkedIn profiles** (moved into the deep pass 3 Dec 2026; changed 7 Dec 2026):
      - **Public links first, for every named contact, no API cost:** linkedin.com/in/ links on the
        lead's own crawled pages (raw HTML in the fetch cache) and in the search traces already paid
